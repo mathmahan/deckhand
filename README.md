@@ -48,8 +48,7 @@ For Switch, pick Eden or Ryubing in Settings ▸ Playing ▸ *Emulator for each 
 firmware uploaded to RomM's Switch platform are put in place for it.
 
 For PlayStation 2, keep PCSX2 to one memory card, in slot 1, with slot 2 ejected. A folder card is
-best: PCSX2 shows each game only its own saves on one, so it doesn't fill up. A game whose save is on
-both inserted cards isn't synced until it's on just one, since there's no telling which copy is
+the recommended setup.A game with saves on both inserted cards isn't synced since there's no telling which copy is
 current. To move from a file card, convert it in PCSX2 (Settings ▸ Memory Cards) and put the new
 card in slot 1.
 
