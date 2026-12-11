@@ -902,23 +902,27 @@ pub enum ConflictReason {
 /// The device holding a snapshot, as RomM reports it.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HeldBy {
+    /// Whose device it is. Another user's arrives with every field null but `is_own`, so a holder
+    /// that is not this user's reads as a holder without an id rather than as nobody.
     #[serde(default)]
-    pub device_id: Option<String>,
+    pub device: Option<DeviceRef>,
     #[serde(default)]
-    pub device_name: Option<String>,
-    #[serde(default)]
-    pub user_id: Option<i64>,
-    #[serde(default)]
-    pub held_at: Option<String>,
+    pub synced_at: Option<String>,
 }
 
 /// The device that authored a snapshot.
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct DeviceRef {
+    /// None for another user's device: RomM never identifies one outside its owner.
     #[serde(default)]
     pub id: Option<String>,
     #[serde(default)]
     pub name: Option<String>,
+    /// The client that registered it — `deckhand` for this one.
+    #[serde(default)]
+    pub client: Option<String>,
+    #[serde(default)]
+    pub is_own: bool,
 }
 
 /// The save a snapshot carries. `hash` is what a later push names to reuse these bytes without
@@ -928,7 +932,17 @@ pub struct SnapshotSave {
     #[serde(default)]
     pub id: Option<i64>,
     #[serde(default)]
-    pub hash: Option<String>,
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub file_size_bytes: Option<i64>,
+    /// The hash of the bytes: what a [`Manifest`] names content by, and the test for whether this
+    /// device already holds what the snapshot holds.
+    #[serde(default)]
+    pub content_hash: Option<String>,
+    /// The hash of which save this is rather than of what it holds, by which RomM recognises the
+    /// same save packed two ways.
+    #[serde(default)]
+    pub identity_hash: Option<String>,
     /// RomM's `SaveShape` — `SINGLE`, `MULTI` or `FOLDER`.
     #[serde(default)]
     pub shape: Option<String>,
@@ -936,9 +950,19 @@ pub struct SnapshotSave {
     #[serde(default)]
     pub format: Option<String>,
     #[serde(default)]
-    pub file_name: Option<String>,
+    pub emulator: Option<String>,
     #[serde(default)]
-    pub file_size_bytes: Option<i64>,
+    pub emulator_version: Option<String>,
+    #[serde(default)]
+    pub core: Option<String>,
+    #[serde(default)]
+    pub core_version: Option<String>,
+    /// Where to fetch the bytes. A snapshot has no download route of its own: its save and states
+    /// are fetched as the assets they are.
+    #[serde(default)]
+    pub download_path: Option<String>,
+    #[serde(default)]
+    pub screenshot: Option<ScreenshotRef>,
 }
 
 /// One state in a snapshot's bank, under its core and slot.
@@ -947,11 +971,20 @@ pub struct SnapshotState {
     #[serde(default)]
     pub id: Option<i64>,
     #[serde(default)]
-    pub hash: Option<String>,
-    #[serde(default)]
     pub file_name: Option<String>,
     #[serde(default)]
     pub file_size_bytes: Option<i64>,
+    #[serde(default)]
+    pub content_hash: Option<String>,
+    #[serde(default)]
+    pub emulator_version: Option<String>,
+    #[serde(default)]
+    pub core_version: Option<String>,
+    /// Where to fetch the bytes — see [`SnapshotSave::download_path`].
+    #[serde(default)]
+    pub download_path: Option<String>,
+    #[serde(default)]
+    pub screenshot: Option<ScreenshotRef>,
 }
 
 /// A thumbnail RomM found for a snapshot: the save's screenshot, else the `auto` state's.
@@ -1031,7 +1064,7 @@ impl Snapshot {
     /// Whether `device_id` is recorded as holding this snapshot — the sync's "what is on this
     /// device" test.
     pub fn held_by_device(&self, device_id: &str) -> bool {
-        self.held_by.iter().any(|h| h.device_id.as_deref() == Some(device_id))
+        self.held_by.iter().any(|h| h.device.as_ref().and_then(|d| d.id.as_deref()) == Some(device_id))
     }
 
     /// Every core and slot the bank names, as a push has to list them again to carry them forward:
@@ -1042,7 +1075,7 @@ impl Snapshot {
             .iter()
             .flat_map(|(core, slots)| {
                 slots.iter().filter_map(move |(slot, state)| {
-                    Some((core.clone(), slot.clone(), state.hash.clone()?))
+                    Some((core.clone(), slot.clone(), state.content_hash.clone()?))
                 })
             })
             .collect()
@@ -1449,9 +1482,12 @@ mod tests {
                 "channel_id": "a-uuid",
                 "is_pinned": true,
                 "pin_count": 2,
-                "held_by": [{"device_id": "deck", "device_name": "Steam Deck"}],
-                "save": {"id": 5, "hash": "h", "shape": "MULTI", "format": "neutral"},
-                "states": {"snes9x": {"auto": {"id": 9, "hash": "sh"}}}
+                "held_by": [
+                    {"device": {"id": "deck", "name": "A Deck", "client": "deckhand", "is_own": true}, "synced_at": "2026-12-01T10:00:00+00:00"},
+                    {"device": {"id": null, "name": null, "client": null, "is_own": false}, "synced_at": "2026-12-02T10:00:00+00:00"}
+                ],
+                "save": {"id": 5, "file_name": "s.srm", "file_size_bytes": 8, "content_hash": "h", "identity_hash": "i", "shape": "MULTI", "format": "neutral", "download_path": "/api/saves/5/content/s.srm"},
+                "states": {"snes9x": {"auto": {"id": 9, "file_name": "s.state", "file_size_bytes": 4, "content_hash": "sh", "download_path": "/api/states/9/content/s.state"}}}
             }"#,
         )
         .unwrap();
@@ -1459,9 +1495,11 @@ mod tests {
         assert_eq!(snapshot.digest, "d1");
         assert_eq!(snapshot.kind(), SnapshotKind::Channel);
         assert!(snapshot.held_by_device("deck"));
-        assert!(!snapshot.held_by_device("someone-else"));
+        assert!(!snapshot.held_by_device("someone-else"), "another user's holder names no device, so it holds nothing here");
         assert_eq!(snapshot.state_hashes(), [("snes9x".to_string(), "auto".to_string(), "sh".to_string())]);
-        assert_eq!(snapshot.save.as_ref().and_then(|s| s.hash.as_deref()), Some("h"));
+        let save = snapshot.save.as_ref().expect("a save");
+        assert_eq!(save.content_hash.as_deref(), Some("h"));
+        assert_eq!(save.download_path.as_deref(), Some("/api/saves/5/content/s.srm"), "the bytes come from the asset route");
 
         let later: Snapshot = serde_json::from_str(r#"{"id": 1, "kind": "a-kind-from-later"}"#).unwrap();
         assert_eq!(later.kind(), SnapshotKind::Other, "an unknown kind loses the kind, not the snapshot");
