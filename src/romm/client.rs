@@ -1091,14 +1091,15 @@ impl RommClient {
 
     /// Push a snapshot (`POST /api/snapshots`): the manifest, plus whichever parts are carried.
     ///
-    /// The parts are named by content hash, which is how the manifest refers to them. A push that
-    /// carries none and names content the server lacks comes back as [`PushedSnapshot::Missing`]
-    /// listing those hashes — so the cheap path is to offer the manifest alone first and send only
-    /// what is actually wanted.
+    /// The manifest names content by hash, but a part is named by the *role* it fills — `save`, or
+    /// `state:<core>:<slot>` — and RomM refuses a part named anything else. A push that carries no
+    /// part for content the server does not already hold comes back as [`PushedSnapshot::Missing`]
+    /// naming those roles, so the cheap path is to offer the manifest alone and then send only the
+    /// parts it asked for. Content RomM already has never travels at all.
     ///
     /// Several statuses here are answers rather than failures, so this reads the response itself
     /// instead of going through [`RommClient::execute`].
-    pub async fn push_snapshot(&self, conn: &Connection, manifest: &Manifest, parts: Vec<(String, Vec<u8>)>) -> Result<PushedSnapshot> {
+    pub async fn push_snapshot(&self, conn: &Connection, manifest: &Manifest, parts: Vec<Part>) -> Result<PushedSnapshot> {
         let json = serde_json::to_string(manifest)
             .map_err(|e| ApiError::new(-1, format!("Could not build the manifest ({e}).")))?;
         let mut form = reqwest::multipart::Form::new().part(
@@ -1107,12 +1108,14 @@ impl RommClient {
                 .mime_str("application/json")
                 .map_err(|_| ApiError::new(-1, "Could not build the upload."))?,
         );
-        for (hash, bytes) in parts {
-            let part = reqwest::multipart::Part::bytes(bytes)
-                .file_name(hash.clone())
+        for carried in parts {
+            let key = carried.key();
+            let part = reqwest::multipart::Part::bytes(carried.bytes)
+                // RomM takes the save's name on the server from the part's file name.
+                .file_name(carried.file_name)
                 .mime_str("application/octet-stream")
                 .map_err(|_| ApiError::new(-1, "Could not build the upload."))?;
-            form = form.part(hash, part);
+            form = form.part(key, part);
         }
         let url = endpoint(conn, "/api/snapshots")?;
         let (status, body) = self.execute_raw(self.api(conn, reqwest::Method::POST, url).multipart(form)).await?;
@@ -1177,6 +1180,49 @@ pub enum Pushed {
     Refused,
 }
 
+/// One piece of content carried by a push — see [`RommClient::push_snapshot`].
+///
+/// Which role a part fills is its name in the form, so a push carries at most one save and at most
+/// one part per bank slot. RomM reads the save's file name from the part rather than the manifest.
+// Called by the channel engine, which lands in step 3 of the save-channels work.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct Part {
+    pub role: Role,
+    pub file_name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// What a [`Part`] is for.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Role {
+    Save,
+    State { core: String, slot: String },
+}
+
+#[allow(dead_code)]
+impl Part {
+    pub fn save(file_name: impl Into<String>, bytes: Vec<u8>) -> Self {
+        Self { role: Role::Save, file_name: file_name.into(), bytes }
+    }
+
+    pub fn state(core: impl Into<String>, slot: impl Into<String>, file_name: impl Into<String>, bytes: Vec<u8>) -> Self {
+        Self { role: Role::State { core: core.into(), slot: slot.into() }, file_name: file_name.into(), bytes }
+    }
+
+    /// The part's name in the form, which is also how [`PushedSnapshot::Missing`] asks for it.
+    ///
+    /// A core or slot holding a colon would make an unreadable name, but neither can: RomM's own
+    /// pattern for both is `[^:]+`, so a name with one is refused at the far end regardless.
+    pub fn key(&self) -> String {
+        match &self.role {
+            Role::Save => "save".to_string(),
+            Role::State { core, slot } => format!("state:{core}:{slot}"),
+        }
+    }
+}
+
 /// What `POST /api/snapshots` answered.
 ///
 /// `Missing` and `Branched` are answers, not failures: the first asks for the content the server
@@ -1189,8 +1235,8 @@ pub enum PushedSnapshot {
     Created(Box<Snapshot>),
     /// The channel already held exactly this; nothing was written.
     Unchanged(Box<Snapshot>),
-    /// The manifest named content the server lacks and the push carried none of it. These are the
-    /// hashes to send.
+    /// The manifest named content the server lacks and the push carried no part for it. These are
+    /// the part names to carry — [`Part::key`] values — not hashes.
     Missing(Vec<String>),
     /// The channel had a newer snapshot than the push expected, so the push is a branch.
     Branched(Box<SnapshotConflict>),
@@ -1404,6 +1450,18 @@ pub fn normalize_code(code: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// RomM names a push's parts by the role they fill and refuses any other name, so these strings
+    /// are the protocol — `^state:([^:]+):([^:]+)$` and the bare `save` in its `_read_push`. They
+    /// are also what a [`PushedSnapshot::Missing`] asks for, so a mismatch would have the client
+    /// answer a request for content by sending nothing it recognises.
+    #[test]
+    fn a_pushs_parts_are_named_for_the_role_they_fill() {
+        assert_eq!(Part::save("game.srm", vec![1]).key(), "save");
+        assert_eq!(Part::state("snes9x", "auto", "game.state", vec![1]).key(), "state:snes9x:auto");
+        assert_eq!(Part::state("snes9x", "state2", "game.state2", vec![1]).key(), "state:snes9x:state2");
+        assert_eq!(Part::save("game.srm", Vec::new()).role, Role::Save);
+    }
 
     /// A file server for the download tests: `answer` is given each request's `Range` start (0 for
     /// none) and how many requests came before, and says the status line, extra headers, the

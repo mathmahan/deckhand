@@ -863,6 +863,27 @@ pub enum SaveShape {
     Folder,
 }
 
+impl SaveShape {
+    /// What RomM sends it as, which is also what a manifest names it by.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "SINGLE",
+            Self::Multi => "MULTI",
+            Self::Folder => "FOLDER",
+        }
+    }
+
+    /// The shape RomM named, or None for one a later server added — see [`SnapshotSave::shape`].
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "SINGLE" => Some(Self::Single),
+            "MULTI" => Some(Self::Multi),
+            "FOLDER" => Some(Self::Folder),
+            _ => None,
+        }
+    }
+}
+
 /// Whether a save is sigil's neutral form or the emulator's own — RomM's `SaveFormat`.
 ///
 /// `Neutral` is refused for a platform with no neutral form (RomM's `NO_NEUTRAL_FORM`: the FDS and
@@ -873,6 +894,24 @@ pub enum SaveShape {
 pub enum SaveFormat {
     Neutral,
     Native,
+}
+
+impl SaveFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Neutral => "neutral",
+            Self::Native => "native",
+        }
+    }
+
+    /// The format RomM named, or None for one a later server added.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "neutral" => Some(Self::Neutral),
+            "native" => Some(Self::Native),
+            _ => None,
+        }
+    }
 }
 
 /// What a snapshot is to its channel.

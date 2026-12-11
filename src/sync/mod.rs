@@ -33,6 +33,10 @@
 
 mod index;
 pub(crate) mod names;
+// Until the channel engine calls it, nothing here has a caller outside its own tests. The engine
+// lands in step 3 of the save-channels work and takes this off with it.
+#[allow(dead_code)]
+pub mod channels;
 pub mod device;
 pub mod hash;
 pub mod progress;
