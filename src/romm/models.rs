@@ -493,6 +493,10 @@ pub struct RomFile {
     pub md5_hash: Option<String>,
     #[serde(default)]
     pub sha1_hash: Option<String>,
+    /// Whether RomM's last scan found this file gone from disk. One that is keys no channel — see
+    /// [`RomDetail::channel_file`].
+    #[serde(default)]
+    pub missing_from_fs: bool,
 }
 
 /// What a file of a game is to it, by RomM's category.
@@ -526,6 +530,24 @@ impl RomFile {
     /// Whether downloading the game brings this file: the game's own files, its update and its DLC.
     pub fn comes_with_game(&self) -> bool {
         self.part() != Part::Extra
+    }
+
+    /// Whether a save channel may key to this file — RomM's `channel_files`: one of the game's own
+    /// files, still on disk.
+    pub fn keys_a_channel(&self) -> bool {
+        self.is_game() && !self.missing_from_fs
+    }
+
+    /// Whether this is the descriptor an emulator loads for a multi-file disc set, which RomM's
+    /// `sync_file` takes ahead of the tracks it points at. `m3u` is deliberately not one of them:
+    /// RomM's `LOADER_EXTENSIONS` leaves it out, so a playlist does not win a game's channel.
+    fn is_loader(&self) -> bool {
+        // RomM reads the extension as `file_name.rsplit(".", 1)[-1]`, which for a name with no dot
+        // is the whole name, so a file called `cue` would count. Mirrored rather than corrected:
+        // the two have to agree on the same file or Deckhand keys to a channel RomM does not.
+        let name = &self.file_name;
+        let ext = name.rsplit_once('.').map_or(name.as_str(), |(_, ext)| ext).to_ascii_lowercase();
+        matches!(ext.as_str(), "cue" | "gdi" | "ccd" | "mds" | "toc")
     }
 
     /// How the file's category reads on a page: "Update", "DLC", "Manual".
@@ -580,6 +602,10 @@ pub struct RomDetail {
     pub platform_slug: Option<String>,
     #[serde(default)]
     pub files: Vec<RomFile>,
+    /// A game the user logged without files of their own — a cartridge or disc on a shelf. Its save
+    /// channels key by its rom id, there being no file to key to.
+    #[serde(default)]
+    pub is_physical: bool,
     /// See [`Rom::fs_size_bytes`] and [`Rom::md5_hash`]: what a download records as the version it
     /// took.
     #[serde(default)]
@@ -1186,6 +1212,44 @@ impl Manifest {
     }
 }
 
+/// Which game a channel belongs to. RomM takes exactly one of the two: a physical game has no files
+/// and is named by its rom id, and every other game by one of its files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelKey {
+    RomFile(i64),
+    PhysicalGame(i64),
+}
+
+impl RomDetail {
+    /// The one file this game's save channels key to — RomM's `sync_file`.
+    ///
+    /// Of the files a channel may key to, the descriptor an emulator loads, else the first by
+    /// lower-cased name. Every disc of a multi-disc set therefore keys to the same channel: the save
+    /// is one playthrough across them, and sigil already builds one unit spanning them, so keying to
+    /// whichever disc a launch happened to open would split one playthrough across channels.
+    ///
+    /// None for a game with no file a channel can key to, which is a physical game or one whose
+    /// files RomM's last scan found missing.
+    pub fn channel_file(&self) -> Option<&RomFile> {
+        let mut eligible: Vec<&RomFile> = self.files.iter().filter(|f| f.keys_a_channel()).collect();
+        // Sorted first, so "first by name" and "the first loader" are both read off one order, as
+        // RomM's own does it.
+        eligible.sort_by_key(|f| f.file_name.to_lowercase());
+        eligible.iter().copied().find(|f| f.is_loader()).or_else(|| eligible.first().copied())
+    }
+
+    /// How a channel of this game is keyed: its [`RomDetail::channel_file`], else the game itself
+    /// when it is a physical one. None when neither — a game whose files are all missing, which
+    /// RomM would refuse a channel for either way.
+    pub fn channel_key(&self) -> Option<ChannelKey> {
+        match self.channel_file() {
+            Some(file) => Some(ChannelKey::RomFile(file.id)),
+            None if self.is_physical => Some(ChannelKey::PhysicalGame(self.id)),
+            None => None,
+        }
+    }
+}
+
 /// What RomM's save sync can do, from the heartbeat's `SAVE_SYNC`.
 ///
 /// The block itself is the signal: RomM 5.5 reports it and nothing before does, and the design's
@@ -1234,6 +1298,93 @@ mod tests {
         assert_eq!(hashed(Some("ABC"), Some("def")).sum().as_deref(), Some("abc"));
         assert_eq!(hashed(Some(""), Some("def")).sum().as_deref(), Some("def"), "a blank one is none");
         assert_eq!(hashed(Some(""), None).sum(), None);
+    }
+
+    fn rom_file(id: i64, name: &str) -> RomFile {
+        RomFile { id, file_name: name.into(), category: Some("game".into()), ..Default::default() }
+    }
+
+    fn detail(files: Vec<RomFile>) -> RomDetail {
+        RomDetail { id: 1, files, ..Default::default() }
+    }
+
+    #[test]
+    fn a_multi_disc_games_channel_keys_to_its_first_disc_as_romms_sync_file_does() {
+        // A four-disc set with no descriptor among its files, the shape a RomM 5.5 migration keys to
+        // disc 1: one channel for the whole playthrough, not one per disc.
+        let discs = |ids: [i64; 4]| {
+            detail(ids.iter().enumerate().map(|(i, id)| rom_file(*id, &format!("A Game (Disc {}).chd", i + 1))).collect())
+        };
+        let set = discs([11, 12, 13, 14]);
+        assert_eq!(set.channel_file().map(|f| f.id), Some(11));
+        assert_eq!(set.channel_key(), Some(ChannelKey::RomFile(11)));
+
+        // Whatever order the files arrive in: the key is the game's, not the response's.
+        let shuffled = detail(vec![
+            rom_file(13, "A Game (Disc 3).chd"),
+            rom_file(11, "A Game (Disc 1).chd"),
+            rom_file(14, "A Game (Disc 4).chd"),
+        ]);
+        assert_eq!(shuffled.channel_file().map(|f| f.id), Some(11));
+    }
+
+    #[test]
+    fn a_disc_sets_descriptor_wins_its_channel_ahead_of_the_tracks_it_points_at() {
+        let game = detail(vec![
+            rom_file(1, "A Game (Track 01).bin"),
+            rom_file(2, "A Game.cue"),
+            rom_file(3, "A Game (Track 02).bin"),
+        ]);
+        assert_eq!(game.channel_file().map(|f| f.id), Some(2), "the cue sheet, not the first track by name");
+
+        for (ext, id) in [("gdi", 11), ("ccd", 12), ("mds", 13), ("toc", 14)] {
+            let set = detail(vec![rom_file(10, "aaa (Track 01).bin"), rom_file(id, &format!("zzz.{ext}"))]);
+            assert_eq!(set.channel_file().map(|f| f.id), Some(id), "{ext} loads the set");
+        }
+
+        // A playlist is deliberately not a loader: RomM's LOADER_EXTENSIONS leaves m3u out, so it
+        // must not take the channel from disc 1.
+        let playlist = detail(vec![rom_file(20, "Game (Disc 1).chd"), rom_file(21, "Game.m3u")]);
+        assert_eq!(playlist.channel_file().map(|f| f.id), Some(20), "an m3u does not win the channel");
+    }
+
+    #[test]
+    fn only_the_games_own_files_still_on_disk_can_key_a_channel() {
+        let gone = RomFile { missing_from_fs: true, ..rom_file(1, "Game (Disc 1).chd") };
+        let here = rom_file(2, "Game (Disc 2).chd");
+        assert_eq!(detail(vec![gone, here]).channel_file().map(|f| f.id), Some(2), "a file RomM lost keys nothing");
+
+        let update = RomFile { category: Some("update".into()), ..rom_file(3, "aaa patch.nsp") };
+        let dlc = RomFile { category: Some("dlc".into()), ..rom_file(4, "aab extra.nsp") };
+        let base = rom_file(5, "zzz base.nsp");
+        assert_eq!(
+            detail(vec![update, dlc, base]).channel_file().map(|f| f.id),
+            Some(5),
+            "an update or DLC sorts first by name but is not the game"
+        );
+
+        let uncategorised = RomFile { category: None, ..rom_file(6, "Game.sfc") };
+        assert_eq!(detail(vec![uncategorised]).channel_file().map(|f| f.id), Some(6), "a server too old to say");
+    }
+
+    #[test]
+    fn a_physical_game_keys_by_its_rom_and_a_game_with_nothing_on_disk_keys_by_nothing() {
+        let physical = RomDetail { id: 55, files: Vec::new(), is_physical: true, ..Default::default() };
+        assert!(physical.channel_file().is_none(), "there are no files to key to");
+        assert_eq!(physical.channel_key(), Some(ChannelKey::PhysicalGame(55)));
+
+        let lost = RomDetail {
+            id: 56,
+            files: vec![RomFile { missing_from_fs: true, ..rom_file(1, "Game.chd") }],
+            ..Default::default()
+        };
+        assert_eq!(lost.channel_key(), None, "not physical and nothing on disk: RomM would refuse either key");
+    }
+
+    #[test]
+    fn the_first_file_by_name_is_chosen_without_regard_to_case() {
+        let mixed = detail(vec![rom_file(1, "beta.chd"), rom_file(2, "Alpha.chd")]);
+        assert_eq!(mixed.channel_file().map(|f| f.id), Some(2), "Alpha before beta, as lower-cased names sort");
     }
 
     #[test]

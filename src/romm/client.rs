@@ -17,9 +17,9 @@ use futures::StreamExt;
 use serde_json::Value;
 
 use super::models::{
-    Channel, ClientSave, Collection, Firmware, InstallRequest, Manifest, Negotiation, PairedToken, Platform,
-    PlaySession, Rom, RomDetail, RomFile, RomPage, SaveAsset, SaveSync, Snapshot, SnapshotConflict, UserInfo,
-    VirtualCollection,
+    Channel, ChannelKey, ClientSave, Collection, Firmware, InstallRequest, Manifest, Negotiation, PairedToken,
+    Platform, PlaySession, Rom, RomDetail, RomFile, RomPage, SaveAsset, SaveSync, Snapshot, SnapshotConflict,
+    UserInfo, VirtualCollection,
 };
 use crate::config::Connection;
 use crate::library::Stamp;
@@ -1175,15 +1175,6 @@ pub enum Pushed {
     Saved(Box<SaveAsset>),
     /// The slot has a version this device has not synced (409).
     Refused,
-}
-
-/// Which game a channel belongs to. RomM takes exactly one of the two: a physical game has no
-/// files and is named by its rom id, and every other game by one of its files.
-#[allow(dead_code)]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ChannelKey {
-    RomFile(i64),
-    PhysicalGame(i64),
 }
 
 /// What `POST /api/snapshots` answered.
