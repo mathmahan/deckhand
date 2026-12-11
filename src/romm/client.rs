@@ -17,8 +17,9 @@ use futures::StreamExt;
 use serde_json::Value;
 
 use super::models::{
-    ClientSave, Collection, Firmware, InstallRequest, Negotiation, PairedToken, Platform, PlaySession, Rom, RomDetail,
-    RomFile, RomPage, SaveAsset, UserInfo, VirtualCollection,
+    Channel, ClientSave, Collection, Firmware, InstallRequest, Manifest, Negotiation, PairedToken, Platform,
+    PlaySession, Rom, RomDetail, RomFile, RomPage, SaveAsset, SaveSync, Snapshot, SnapshotConflict, UserInfo,
+    VirtualCollection,
 };
 use crate::config::Connection;
 use crate::library::Stamp;
@@ -978,6 +979,178 @@ impl RommClient {
     }
 }
 
+/// RomM 5.5's save channels and snapshots — the HTTP surface on its own, with none of the decisions
+/// about what to push or pull, which belong to the sync engine.
+///
+/// Nothing calls these yet: the engine that does arrives with step 3 of
+/// <https://github.com/mathmahan/deckhand/issues/4>, and landing the client layer on its own keeps
+/// that change to the decisions alone.
+#[allow(dead_code)]
+impl RommClient {
+    /// [`RommClient::execute`] without turning a non-2xx status into an error: the status and the
+    /// body, for the one caller where several statuses are meaningful answers rather than failures
+    /// ([`RommClient::push_snapshot`]). A transport failure is still an error.
+    async fn execute_raw(&self, request: reqwest::RequestBuilder) -> Result<(u16, String)> {
+        let response = request.send().await.map_err(|e| {
+            let kind = if e.is_timeout() {
+                "timed out"
+            } else if e.is_connect() {
+                "could not connect"
+            } else {
+                "request failed"
+            };
+            ApiError::new(-1, format!("Could not reach the server ({kind})."))
+        })?;
+        let status = response.status().as_u16();
+        Ok((status, response.text().await.unwrap_or_default()))
+    }
+
+    // ---- Save channels and snapshots (RomM 5.5) ---------------------------------------------
+
+    /// What this server's save sync can do, from `GET /api/heartbeat`'s `SAVE_SYNC`.
+    ///
+    /// `None` means channels are not there: RomM 5.5 reports the block and nothing before it does.
+    /// The design's planned `SAVE_SYNC.SNAPSHOTS` flag is not what shipped, so the block's presence
+    /// is the test. A heartbeat that cannot be read at all is an error, not a "no" — treating an
+    /// unreachable server as an old one would quietly sync the wrong way.
+    pub async fn save_sync(&self, conn: &Connection) -> Result<Option<SaveSync>> {
+        let body: Value = self.get_json(conn, "/api/heartbeat").await?;
+        match &body["SAVE_SYNC"] {
+            Value::Null => Ok(None),
+            block => serde_json::from_value(block.clone())
+                .map(Some)
+                .map_err(|e| ApiError::new(200, format!("The server sent something unexpected: {e}"))),
+        }
+    }
+
+    /// The channels of one rom file, or of a physical game (`GET /api/channels`).
+    ///
+    /// Newest first is not promised, so a caller that wants the newest sorts by `updated_at`.
+    pub async fn fetch_channels(&self, conn: &Connection, key: ChannelKey) -> Result<Vec<Channel>> {
+        let mut url = endpoint(conn, "/api/channels")?;
+        match key {
+            ChannelKey::RomFile(id) => url.query_pairs_mut().append_pair("rom_file_id", &id.to_string()),
+            ChannelKey::PhysicalGame(id) => url.query_pairs_mut().append_pair("rom_id", &id.to_string()),
+        };
+        self.execute_json(self.api(conn, reqwest::Method::GET, url)).await
+    }
+
+    /// Make a channel for `key` (`POST /api/channels`). `id` lets the caller mint the UUID itself,
+    /// so a channel made while offline keeps the id it was given.
+    pub async fn create_channel(&self, conn: &Connection, key: ChannelKey, label: &str, id: Option<&str>) -> Result<Channel> {
+        let mut body = serde_json::json!({ "label": label });
+        match key {
+            ChannelKey::RomFile(file) => body["rom_file_id"] = file.into(),
+            ChannelKey::PhysicalGame(rom) => body["rom_id"] = rom.into(),
+        }
+        if let Some(id) = id {
+            body["id"] = id.into();
+        }
+        self.execute_json(self.post(conn, "/api/channels").json(&body)).await
+    }
+
+    /// Rename a channel, or share it (`PATCH /api/channels/{id}`).
+    pub async fn update_channel(&self, conn: &Connection, channel_id: &str, label: Option<&str>, is_public: Option<bool>) -> Result<Channel> {
+        let mut body = serde_json::Map::new();
+        if let Some(label) = label {
+            body.insert("label".into(), label.into());
+        }
+        if let Some(is_public) = is_public {
+            body.insert("is_public".into(), is_public.into());
+        }
+        let url = endpoint(conn, &format!("/api/channels/{}", urlencode(channel_id)))?;
+        self.execute_json(self.api(conn, reqwest::Method::PATCH, url).json(&Value::Object(body))).await
+    }
+
+    /// Stop recording this device as holding anything in a channel (`DELETE /api/channels/{id}/held`).
+    pub async fn clear_held(&self, conn: &Connection, channel_id: &str) -> Result<()> {
+        let url = endpoint(conn, &format!("/api/channels/{}/held", urlencode(channel_id)))?;
+        self.execute(self.api(conn, reqwest::Method::DELETE, url)).await.map(|_| ())
+    }
+
+    /// One snapshot (`GET /api/snapshots/{id}`).
+    ///
+    /// With `hold`, RomM records it as the snapshot this device plays from, which is what a download
+    /// applying it means. Held is recorded against the device the client token is bound to, so this
+    /// names none itself.
+    pub async fn fetch_snapshot(&self, conn: &Connection, snapshot_id: i64, hold: bool) -> Result<Snapshot> {
+        let mut url = endpoint(conn, &format!("/api/snapshots/{snapshot_id}"))?;
+        if hold {
+            url.query_pairs_mut().append_pair("hold", "true");
+        }
+        self.execute_json(self.api(conn, reqwest::Method::GET, url)).await
+    }
+
+    /// Pin or unpin a snapshot for this user (`PATCH /api/snapshots/{id}`), which keeps it past the
+    /// channel's retention.
+    pub async fn pin_snapshot(&self, conn: &Connection, snapshot_id: i64, pinned: bool) -> Result<Snapshot> {
+        let url = endpoint(conn, &format!("/api/snapshots/{snapshot_id}"))?;
+        let body = serde_json::json!({ "is_pinned": pinned });
+        self.execute_json(self.api(conn, reqwest::Method::PATCH, url).json(&body)).await
+    }
+
+    /// Push a snapshot (`POST /api/snapshots`): the manifest, plus whichever parts are carried.
+    ///
+    /// The parts are named by content hash, which is how the manifest refers to them. A push that
+    /// carries none and names content the server lacks comes back as [`PushedSnapshot::Missing`]
+    /// listing those hashes — so the cheap path is to offer the manifest alone first and send only
+    /// what is actually wanted.
+    ///
+    /// Several statuses here are answers rather than failures, so this reads the response itself
+    /// instead of going through [`RommClient::execute`].
+    pub async fn push_snapshot(&self, conn: &Connection, manifest: &Manifest, parts: Vec<(String, Vec<u8>)>) -> Result<PushedSnapshot> {
+        let json = serde_json::to_string(manifest)
+            .map_err(|e| ApiError::new(-1, format!("Could not build the manifest ({e}).")))?;
+        let mut form = reqwest::multipart::Form::new().part(
+            "manifest",
+            reqwest::multipart::Part::text(json)
+                .mime_str("application/json")
+                .map_err(|_| ApiError::new(-1, "Could not build the upload."))?,
+        );
+        for (hash, bytes) in parts {
+            let part = reqwest::multipart::Part::bytes(bytes)
+                .file_name(hash.clone())
+                .mime_str("application/octet-stream")
+                .map_err(|_| ApiError::new(-1, "Could not build the upload."))?;
+            form = form.part(hash, part);
+        }
+        let url = endpoint(conn, "/api/snapshots")?;
+        let (status, body) = self.execute_raw(self.api(conn, reqwest::Method::POST, url).multipart(form)).await?;
+        let read = |what: &str| -> Result<Value> {
+            serde_json::from_str(&body).map_err(|e| ApiError::new(200, format!("The server sent something unexpected for a {what}: {e}")))
+        };
+        match status {
+            201 => Ok(PushedSnapshot::Created(Box::new(serde_json::from_str(&body).map_err(|e| {
+                ApiError::new(200, format!("The server sent something unexpected: {e}"))
+            })?))),
+            200 => Ok(PushedSnapshot::Unchanged(Box::new(serde_json::from_str(&body).map_err(|e| {
+                ApiError::new(200, format!("The server sent something unexpected: {e}"))
+            })?))),
+            400 => {
+                let value = read("missing-content answer")?;
+                match value["missing"].as_array() {
+                    // A 400 that lists nothing missing is a bad request, not a part to send.
+                    None => Err(ApiError::new(400, friendly_error(400))),
+                    Some(missing) => Ok(PushedSnapshot::Missing(
+                        missing.iter().filter_map(|h| h.as_str().map(str::to_string)).collect(),
+                    )),
+                }
+            }
+            409 => {
+                let value = read("conflict")?;
+                if value["hardcore_downgrade"].as_bool() == Some(true) {
+                    return Ok(PushedSnapshot::HardcoreDowngrade);
+                }
+                serde_json::from_value(value)
+                    .map(|c| PushedSnapshot::Branched(Box::new(c)))
+                    .map_err(|e| ApiError::new(200, format!("The server sent something unexpected for a conflict: {e}")))
+            }
+            413 => Err(ApiError::new(413, "A save was larger than the server accepts.")),
+            other => Err(ApiError::new(other as i32, friendly_error(other))),
+        }
+    }
+}
+
 /// One upload into a save slot — see [`RommClient::push_save`].
 pub struct Push<'a> {
     pub rom_id: i64,
@@ -1002,6 +1175,36 @@ pub enum Pushed {
     Saved(Box<SaveAsset>),
     /// The slot has a version this device has not synced (409).
     Refused,
+}
+
+/// Which game a channel belongs to. RomM takes exactly one of the two: a physical game has no
+/// files and is named by its rom id, and every other game by one of its files.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelKey {
+    RomFile(i64),
+    PhysicalGame(i64),
+}
+
+/// What `POST /api/snapshots` answered.
+///
+/// `Missing` and `Branched` are answers, not failures: the first asks for the content the server
+/// does not already hold, and the second says the channel moved on while this push was being built,
+/// leaving the push aside as a branch for the caller to settle.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub enum PushedSnapshot {
+    /// The push became the channel's current snapshot.
+    Created(Box<Snapshot>),
+    /// The channel already held exactly this; nothing was written.
+    Unchanged(Box<Snapshot>),
+    /// The manifest named content the server lacks and the push carried none of it. These are the
+    /// hashes to send.
+    Missing(Vec<String>),
+    /// The channel had a newer snapshot than the push expected, so the push is a branch.
+    Branched(Box<SnapshotConflict>),
+    /// The push would replace a hardcore save. Deckhand never approves that on its own.
+    HardcoreDowngrade,
 }
 
 /// How an install RomM asked of this device ended — see [`RommClient::report_install`].
