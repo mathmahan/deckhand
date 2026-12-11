@@ -737,37 +737,6 @@ impl RommClient {
         self.fetch_asset(conn, &url).await
     }
 
-    /// Upload a battery save into the game's rolling history (`POST /api/saves`), answering with
-    /// the record RomM created.
-    ///
-    /// The query matches what the Kotlin app sends, so both write one history per game: the
-    /// `autosave` slot, kept to the newest ten by RomM itself. A 409 is retried once with
-    /// `overwrite`; a second 409 answers `None`, which on RomM 5 means the slot is waiting on this
-    /// device to confirm the newest save in it — a reason to try again later, not a failure.
-    /// Every save and every state of the roms `rom_ids` — a game's own and its sibling builds — in two
-    /// requests (`GET /api/saves?rom_ids=…`, `/api/states?rom_ids=…`). Filtered here as well, in case
-    /// a server too old to know `rom_ids` answers with the whole account.
-    ///
-    /// Asked as this device when it is one, so each save says which devices hold it
-    /// ([`SaveAsset::device_syncs`]) — and without, should RomM not take the device.
-    pub async fn fetch_game_saves(&self, conn: &Connection, rom_ids: &[i64]) -> Result<(Vec<SaveAsset>, Vec<SaveAsset>)> {
-        let query: String = rom_ids.iter().map(|id| format!("rom_ids={id}")).collect::<Vec<_>>().join("&");
-        let ours = |list: Vec<SaveAsset>| -> Vec<SaveAsset> {
-            list.into_iter().filter(|s| s.rom_id.is_some_and(|id| rom_ids.contains(&id))).collect()
-        };
-        let as_device = conn.device_id.as_deref().map(|d| format!("/api/saves?{query}&device_id={}", urlencode(d)));
-        let saves: Value = match as_device {
-            Some(path) => match self.get_json(conn, &path).await {
-                Ok(saves) => saves,
-                Err(e) if matches!(e.status, 403 | 404) => self.get_json(conn, &format!("/api/saves?{query}")).await?,
-                Err(e) => return Err(e),
-            },
-            None => self.get_json(conn, &format!("/api/saves?{query}")).await?,
-        };
-        let states: Value = self.get_json(conn, &format!("/api/states?{query}")).await?;
-        Ok((ours(decode_list(&saves)), ours(decode_list(&states))))
-    }
-
     /// One game's save states (`GET /api/states?rom_id=`). The records are the same shape as saves.
     pub async fn fetch_states(&self, conn: &Connection, rom_id: i64) -> Result<Vec<SaveAsset>> {
         let value: Value = self.get_json(conn, &format!("/api/states?rom_id={rom_id}")).await?;
@@ -1103,6 +1072,38 @@ impl RommClient {
         let mut url = endpoint(conn, &format!("/api/snapshots/{snapshot_id}"))?;
         if let Some(device_id) = hold {
             url.query_pairs_mut().append_pair("hold", "true").append_pair("device_id", device_id);
+        }
+        self.execute_json(self.api(conn, reqwest::Method::GET, url)).await
+    }
+
+    /// One channel's history, newest first (`GET /api/snapshots`).
+    ///
+    /// `before` is the id of the last snapshot of the page before, which this one continues from;
+    /// None asks for the first page. `limit` is clamped to RomM's own 1..=100.
+    ///
+    /// Unlike [`RommClient::fetch_channels`], this *does* name the device. On a first page that
+    /// shows the channel's current, RomM records that current as the newest this device has seen —
+    /// which is true, since it was put in front of the person reading. It is a weaker claim than
+    /// holding the snapshot ([`RommClient::fetch_snapshot`] with `hold`), and it moves no baseline
+    /// of Deckhand's own, because every push states `expected_current_id` outright.
+    pub async fn fetch_snapshots(
+        &self,
+        conn: &Connection,
+        channel_id: &str,
+        limit: u32,
+        before: Option<i64>,
+        device_id: Option<&str>,
+    ) -> Result<Vec<Snapshot>> {
+        let mut url = endpoint(conn, "/api/snapshots")?;
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("channel_id", channel_id).append_pair("limit", &limit.clamp(1, 100).to_string());
+            if let Some(cursor) = before {
+                query.append_pair("cursor", &cursor.to_string());
+            }
+            if let Some(device_id) = device_id {
+                query.append_pair("device_id", device_id);
+            }
         }
         self.execute_json(self.api(conn, reqwest::Method::GET, url)).await
     }
@@ -1633,24 +1634,6 @@ mod tests {
         let _ = worker.await;
         assert!(!part.exists(), "the half-written file goes with it");
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn a_games_saves_come_for_all_its_roms_in_two_requests_and_nobody_elses() {
-        let one = |id: i64, rom: i64| serde_json::json!({ "id": id, "rom_id": rom, "file_name": format!("{id}.srm") });
-        let (host, requests) = crate::stub_server::start_recording(vec![
-            // A server that ignored `rom_ids` would answer with the whole account, as this one does.
-            ("GET /api/saves?", 200, serde_json::json!([one(1, 4), one(2, 5), one(3, 99)]).to_string()),
-            ("GET /api/states?", 200, serde_json::json!([one(7, 5)]).to_string()),
-        ])
-        .await;
-        let conn = Connection { host, token: "t".into(), insecure: false, token_id: None, token_name: None, device_id: None };
-        let (saves, states) = RommClient::new().unwrap().fetch_game_saves(&conn, &[4, 5]).await.unwrap();
-        assert_eq!(saves.iter().map(|s| s.id).collect::<Vec<_>>(), [1, 2], "rom 99's is not this game's");
-        assert_eq!(states.len(), 1);
-        let lines = requests.lock().unwrap().clone();
-        assert_eq!(lines.len(), 2);
-        assert!(lines.iter().all(|l| l.contains("rom_ids=4&rom_ids=5")), "{lines:?}");
     }
 
     fn played_page(ids: std::ops::Range<i64>, played: bool, total: usize) -> String {

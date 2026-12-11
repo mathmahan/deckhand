@@ -118,7 +118,7 @@ pub enum Place {
 
 /// A save as it is on this device right now.
 #[derive(Debug, Clone)]
-struct Held {
+pub(super) struct Held {
     /// RomM's hash of it.
     hash: String,
     /// A set's hash the way the engine before this one took it — what an index entry from then holds.
@@ -190,7 +190,7 @@ impl Thread {
     }
 
     /// What is here, or None when there is nothing.
-    fn held(&self) -> Result<Option<Held>, String> {
+    pub(super) fn held(&self) -> Result<Option<Held>, String> {
         match &self.place {
             Place::File(path) => match fs::read(path) {
                 Ok(bytes) => Ok(Some(Held { hash: hash::file(&bytes), legacy: None, raw: None, bytes: bytes.len() as u64, modified: modified(path) })),
@@ -608,60 +608,6 @@ fn follow<'o>(thread: &Thread, baseline: Option<&Entry>, ops: impl IntoIterator<
         baseline.filter(|b| b.slot.as_deref().unwrap_or(AUTOSAVE) == thread.slot).and_then(|b| b.synced_at.as_deref()).and_then(names::parse_timestamp)
     });
     here.is_none_or(|here| at > here).then(|| slot.to_string())
-}
-
-/// Put RomM's `version` of `thread`'s save back as the current one, everywhere.
-///
-/// This device's copy goes into `save-backups/` first, then the version is put in place and sent up
-/// again as the slot's newest — past RomM's check that this device holds the newest, since going
-/// back on it is the point. Sending it up is what makes it stick: left only on disk, an old version
-/// is exactly what the sync reads as this device being behind, and the next sync would take the
-/// newest back. Pushed, every device takes it, and this one's index agrees with RomM on it. It goes
-/// into the slot the save goes on in, wherever `version` itself was: that is where every client
-/// looks for the newest.
-pub async fn restore(client: &RommClient, conn: &Connection, store: &Path, thread: &Thread, version: &SaveAsset) -> Result<Report, String> {
-    let _one_at_a_time = exclusive(store).await?;
-    let mut run = Run::new(client, conn, store, conn.device_id.clone().unwrap_or_default());
-    let mut thread = thread.clone();
-    run.recall(&mut thread);
-    let thread = &thread;
-    let failed = |run: &Run| run.report.failed.join("; ");
-    if thread.held()?.is_some() && run.set_aside(thread).is_none() {
-        return Err(failed(&run));
-    }
-    let bytes = client.pull_save(conn, version.id, None).await.map_err(|e| super::describe(&e))?;
-    if let Some(expected) = version.content_hash.as_deref()
-        && hash::of_upload(&bytes) != expected
-    {
-        return Err("what came down is not the version RomM described, so nothing was changed".into());
-    }
-    // Made now, not when RomM first had it: it is this device's newest from here on.
-    thread.put(&bytes, None, &version.file_name)?;
-    run.report.written.extend(thread.paths());
-    let held = thread.held()?;
-    let op = SyncOperation {
-        action: "upload".into(),
-        rom_id: thread.rom_id,
-        save_id: Some(version.id),
-        file_name: thread.name.clone(),
-        slot: Some(thread.slot.clone()),
-        emulator: Some(thread.emulator.clone()),
-        reason: "restored".into(),
-        server_updated_at: version.updated_at.clone(),
-        server_content_hash: version.content_hash.clone(),
-    };
-    match run.push(&op, thread, held.as_ref(), true).await {
-        Went::Up => {
-            run.report.up(Some(thread.rom_id), &thread.name, false);
-            Ok(run.report)
-        }
-        _ => Err(failed(&run)),
-    }
-}
-
-/// Whether `version` — one of RomM's records — is a version of `thread`'s save.
-pub fn holds(thread: &Thread, version: &SaveAsset) -> bool {
-    version.rom_id.is_none_or(|id| id == thread.rom_id) && same_save(thread, &version.file_name)
 }
 
 /// Whether `server_name` is a file of `thread`'s type.

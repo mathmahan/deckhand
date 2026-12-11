@@ -447,19 +447,29 @@ fn the_detail_pages_action_row_does_what_it_says_at_each_stage() {
 /// default. `DECKHAND_SNAPSHOTS=<dir> cargo test render_ -- --ignored` writes them there.
 mod render {
     use super::*;
-    use crate::game_saves::{GameSaves, SavesFocus};
-    use crate::romm::models::SaveAsset;
+    use crate::game_saves::{GameChannels, History, Level, SavesFocus};
+    use crate::romm::models::{Channel, Snapshot};
 
-    fn record(id: i64, name: &str, iso: &str, shot: bool, emulator: &str, bytes: i64) -> SaveAsset {
+    /// One moment of a playthrough, as RomM describes it.
+    fn moment(id: i64, iso: &str, shot: bool, states: usize, device: &str, bytes: i64) -> Snapshot {
+        let bank: serde_json::Map<String, serde_json::Value> = (0..states)
+            .map(|slot| {
+                (slot.to_string(), serde_json::json!({ "id": id * 10 + slot as i64, "file_size_bytes": 1_200_000 }))
+            })
+            .collect();
         let mut json = serde_json::json!({
-            "id": id, "rom_id": 1, "file_name": name, "emulator": emulator, "updated_at": iso,
-            "file_size_bytes": bytes, "slot": if name.ends_with(".srm") { "autosave" } else { "" },
+            "id": id, "kind": "channel", "channel_id": CHANNEL, "emulator": "snes9x",
+            "created_at": iso, "device": { "id": device, "name": device },
+            "save": { "id": id, "file_size_bytes": bytes, "content_hash": "a".repeat(32) },
+            "states": { "snes9x": bank },
         });
         if shot {
-            json["screenshot"] = serde_json::json!({ "download_path": format!("/api/raw/assets/screenshots/{id}.png") });
+            json["thumbnail"] = serde_json::json!({ "download_path": format!("/api/raw/assets/screenshots/{id}.png") });
         }
         serde_json::from_value(json).unwrap()
     }
+
+    const CHANNEL: &str = "01a26600-0000-7000-8000-00000000000a";
 
     /// A stand-in screenshot: a diagonal wash in the given hue, with a band across it, so a
     /// thumbnail and its preview read as the same picture.
@@ -514,27 +524,46 @@ mod render {
     fn with_saves() -> (App, Game) {
         let mut app = paired_fixtures(30);
         let game = app.library.all_games()[3].clone();
-        let states = vec![
-            record(21, &format!("{}.slot2.retroarch.deckhand.state", game.title), "2026-09-30T21:14:00Z", true, "retroarch", 1_210_000),
-            record(20, &format!("{}.auto.retroarch.deckhand.state", game.title), "2026-09-30T20:02:11Z", true, "retroarch", 1_208_000),
-            record(19, &format!("{}.slot0.retroarch.deckhand.state", game.title), "2026-09-28T18:40:02Z", true, "retroarch", 1_207_000),
-            record(18, &format!("{}.state", game.title), "2026-09-21T09:12:45Z", false, "snes9x", 1_201_000),
+        let snapshots = [
+            moment(21, "2026-09-30T21:14:00Z", true, 3, "Steam Deck", 8_192),
+            moment(20, "2026-09-30T20:02:11Z", true, 2, "Steam Deck", 8_192),
+            moment(19, "2026-09-28T18:40:02Z", true, 2, "Living room PC", 8_192),
+            moment(18, "2026-09-21T09:12:45Z", false, 1, "Living room PC", 8_192),
         ];
-        let saves = vec![
-            record(31, &format!("{} [2026-09-30_21-20-00].srm", game.title), "2026-09-30T21:20:00Z", false, "snes9x", 8_192),
-            record(30, &format!("{} [2026-09-21_09-30-00].srm", game.title), "2026-09-21T09:30:00Z", false, "retroarch", 8_192),
-        ];
+
         let host = app.host().to_string();
-        for (record, hue) in states.iter().zip([[90, 140, 220], [220, 120, 70], [80, 190, 120], [0, 0, 0]]) {
-            if let Some(url) = crate::ui::saves::screenshot_url(record, &host) {
+        for (snapshot, hue) in snapshots.iter().zip([[90, 140, 220], [220, 120, 70], [80, 190, 120], [0, 0, 0]]) {
+            if let Some(url) = crate::ui::saves::screenshot_url(snapshot.thumbnail.as_ref(), &host) {
                 let meta = covers::CoverMeta { ratio: 4.0 / 3.0, dominant: Color::BLACK };
                 app.covers.insert(url, covers::Cover::Ready(picture(hue), meta));
             }
         }
-        let slots = crate::sync::states::layout(&states, &crate::sync::states::Core::default());
-        let elsewhere = [(31, vec!["Living room PC".to_string()])].into_iter().collect();
-        let data = GameSaves { states, saves, on_device: [20, 31].into_iter().collect(), elsewhere, slots, ..Default::default() };
-        app.game_saves.insert(game.rom_id, Ok(Arc::new(data)));
+        // The newest is this device's, and one other device plays from an older one.
+        let mut newest = snapshots[0].clone();
+        newest.is_pinned = true;
+        newest.pin_count = 2;
+        newest.held_by = serde_json::from_value(serde_json::json!([{ "device": { "id": "deck", "name": "Steam Deck" } }])).unwrap();
+        // `Snapshot` only decodes, so the current is put on after rather than into the JSON.
+        let channel = |id: &str, label: &str, moved: &str, count: i64, current: Snapshot| -> Channel {
+            let mut channel: Channel = serde_json::from_value(serde_json::json!({
+                "id": id, "label": label, "is_own": true, "updated_at": moved, "created_at": "2026-09-01T10:00:00Z",
+                "snapshot_count": count, "current_snapshot_id": current.id,
+            }))
+            .unwrap();
+            channel.current = Some(current);
+            channel
+        };
+        let channels = vec![
+            channel(CHANNEL, "default", "2026-09-30T21:14:00Z", 4, newest.clone()),
+            channel("01a26600-0000-7000-8000-00000000000b", "Second run", "2026-09-12T18:00:00Z", 2, snapshots[3].clone()),
+        ];
+        let mut history = vec![newest];
+        history.extend(snapshots[1..].iter().cloned());
+        app.game_saves.insert(
+            game.rom_id,
+            Ok(Arc::new(GameChannels { channels, device_id: Some("deck".into()), without: Vec::new() })),
+        );
+        app.channel_history.insert(CHANNEL.to_string(), Ok(Arc::new(History { snapshots: history, more: false })));
         (app, game)
     }
 
@@ -568,11 +597,13 @@ mod render {
         app.screen = Screen::Browsing(Route::Saves { rom_id: game.rom_id, from: Box::new(detail) });
         app.follow_spotlight();
         app.backdrop = settled(std::mem::take(&mut app.backdrop));
-        app.saves_focus = SavesFocus::opening(None);
+        app.saves_focus = SavesFocus::opening();
+        // Both levels: the game's playthroughs, then one playthrough's history.
+        snapshot(&app, "saves-channels");
+        app.saves_focus.enter();
+        assert_eq!(app.saves_focus.level, Level::History);
         let _ = app.update(Message::Nav(Direction::Down));
-        snapshot(&app, "saves-states");
-        let _ = app.update(Message::Nav(Direction::Right));
-        snapshot(&app, "saves-saves");
+        snapshot(&app, "saves-history");
     }
 
     #[test]
@@ -1856,61 +1887,87 @@ fn a_collection_made_on_romm_while_the_app_is_open_is_on_the_page_the_next_time_
     let _ = app.view();
 }
 
+/// A game's channels, and one channel's history, as the page is given them.
+#[cfg(test)]
+fn a_games_channels(rom_id: i64, channel_id: &str, moments: &[i64]) -> (crate::game_saves::GameChannels, crate::game_saves::History) {
+    use crate::romm::models::{Channel, Snapshot};
+    let moment = |id: i64| -> Snapshot {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "kind": "channel", "channel_id": channel_id, "rom_id": rom_id,
+            "created_at": format!("2026-09-{:02}T12:00:00Z", id), "device": { "id": "pc", "name": "Living room PC" },
+            "save": { "id": id, "content_hash": "a".repeat(32), "file_size_bytes": 2048 },
+        }))
+        .unwrap()
+    };
+    // Newest first, as RomM lists a history.
+    let snapshots: Vec<Snapshot> = moments.iter().rev().map(|id| moment(*id)).collect();
+    let mut channel: Channel = serde_json::from_value(serde_json::json!({
+        "id": channel_id, "label": "default", "is_own": true, "updated_at": "2026-09-30T12:00:00Z",
+        "snapshot_count": moments.len() as i64, "current_snapshot_id": moments.last(),
+    }))
+    .unwrap();
+    channel.current = snapshots.first().cloned();
+    (
+        crate::game_saves::GameChannels { channels: vec![channel], device_id: Some("deck".into()), without: Vec::new() },
+        crate::game_saves::History { snapshots, more: false },
+    )
+}
+
 #[test]
-fn a_games_saves_are_counted_on_its_page_and_walked_on_their_own() {
-    use crate::game_saves::{GameSaves, Tab};
+fn a_games_playthroughs_are_counted_on_its_page_and_its_history_is_walked_inside_one() {
+    use crate::game_saves::Level;
     let mut app = paired_fixtures(12);
     let game = app.library.all_games()[2].clone();
     let _ = app.update(Message::OpenDetail(game.rom_id));
-    let record = |id: i64, name: &str| -> crate::romm::models::SaveAsset {
-        serde_json::from_value(serde_json::json!({ "id": id, "rom_id": game.rom_id, "file_name": name })).unwrap()
-    };
-    let saves = GameSaves {
-        states: vec![record(3, "Game.slot1.deckhand.state"), record(2, "Game.state"), record(1, "Game [x].deckhand.state")],
-        saves: vec![record(9, "Game.srm")],
-        ..Default::default()
-    };
-    let _ = app.update(Message::SavesLoaded(game.rom_id, Ok(Arc::new(saves))));
+    let channel = "01a26600-0000-7000-8000-00000000000c";
+    let (channels, history) = a_games_channels(game.rom_id, channel, &[1, 2, 3]);
+    let _ = app.update(Message::SavesLoaded(game.rom_id, Ok(Arc::new(channels))));
+    // The detail page counts the playthroughs and the moments in them.
     let _ = app.view();
 
     let _ = app.update(Message::DetailAction(crate::ui::detail::Action::Saves));
     assert!(matches!(&app.screen, Screen::Browsing(Route::Saves { rom_id, .. }) if *rom_id == game.rom_id));
-    assert_eq!(app.saves_focus.tab, Tab::States);
-    let _ = app.update(Message::Nav(Direction::Down));
-    let _ = app.update(Message::Nav(Direction::Down));
-    let _ = app.update(Message::Nav(Direction::Down));
-    assert_eq!(app.saves_focus.row(3), 2, "clamped at the last state");
-    let _ = app.view();
-    let _ = app.update(Message::Nav(Direction::Right));
-    assert_eq!(app.saves_focus.tab, Tab::Saves);
-    let _ = app.update(Message::SavesTab(Tab::States));
-    assert_eq!(app.saves_focus.row(3), 2, "each tab keeps its own row");
+    assert_eq!(app.saves_focus.level, Level::Channels, "the playthroughs come first");
     let _ = app.view();
 
-    // Esc steps back out to the game, not past it.
+    // A opens the one under the cursor, which asks RomM for its history.
+    let _ = app.update(Message::Activate);
+    assert_eq!(app.saves_focus.level, Level::History);
+    let _ = app.view();
+    let _ = app.update(Message::HistoryLoaded(channel.to_string(), Ok(Arc::new(history))));
+    let _ = app.view();
+
+    // Down walks the moments, newest first, and stops at the oldest.
+    for _ in 0..5 {
+        let _ = app.update(Message::Nav(Direction::Down));
+    }
+    assert_eq!(app.saves_focus.row(3), 2, "clamped at the oldest moment");
+    let _ = app.view();
+
+    // Back is out to the playthroughs, keeping the row it went in on; only then off the page.
+    let _ = app.update(Message::Dismiss);
+    assert_eq!(app.saves_focus.level, Level::Channels);
+    assert!(matches!(&app.screen, Screen::Browsing(Route::Saves { .. })), "still on the page");
     let _ = app.update(Message::Dismiss);
     assert!(matches!(&app.screen, Screen::Browsing(Route::Detail { rom_id, .. }) if *rom_id == game.rom_id));
 }
 
 #[test]
-fn an_older_in_game_save_is_restored_only_after_asking_and_only_for_a_game_that_is_here() {
-    use crate::game_saves::{GameSaves, Tab};
+fn going_back_to_a_moment_asks_first_and_only_for_a_game_that_is_here() {
     let mut app = paired_fixtures(12);
     let game = app.library.all_games()[2].clone();
-    let record = |id: i64, stamp: &str| -> crate::romm::models::SaveAsset {
-        serde_json::from_value(serde_json::json!({ "id": id, "rom_id": game.rom_id, "file_name": "Game.srm", "updated_at": stamp })).unwrap()
-    };
-    let saves = GameSaves {
-        saves: vec![record(9, "2026-10-01T12:00:00Z"), record(8, "2026-09-01T12:00:00Z")],
-        on_device: [9].into_iter().collect(),
-        ..Default::default()
-    };
+    let channel = "01a26600-0000-7000-8000-00000000000d";
+    let (channels, mut history) = a_games_channels(game.rom_id, channel, &[1, 2]);
+    // The newest is the one this device plays from.
+    history.snapshots[0].held_by =
+        serde_json::from_value(serde_json::json!([{ "device": { "id": "deck", "name": "Steam Deck" } }])).unwrap();
     let _ = app.update(Message::OpenDetail(game.rom_id));
-    let _ = app.update(Message::SavesLoaded(game.rom_id, Ok(Arc::new(saves))));
+    let _ = app.update(Message::SavesLoaded(game.rom_id, Ok(Arc::new(channels))));
     let _ = app.update(Message::DetailAction(crate::ui::detail::Action::Saves));
-    let _ = app.update(Message::SavesTab(Tab::Saves));
+    let _ = app.update(Message::Activate);
+    let _ = app.update(Message::HistoryLoaded(channel.to_string(), Ok(Arc::new(history))));
 
-    // The newest is the one here: nothing to restore.
+    // The newest is where this device already is: nothing to go back to.
     let _ = app.update(Message::Activate);
     assert!(app.banner.as_deref().unwrap().contains("already"), "{:?}", app.banner);
     assert!(app.pick.is_none());
@@ -1920,19 +1977,53 @@ fn an_older_in_game_save_is_restored_only_after_asking_and_only_for_a_game_that_
     let _ = app.update(Message::Activate);
     assert!(app.banner.as_deref().unwrap().contains("download it first"), "{:?}", app.banner);
 
-    // Downloaded, it asks — on the safe answer — and keeping it changes nothing.
+    // Downloaded, it asks — on the safe answer — and staying changes nothing.
     app.downloads.enqueue(QueueItem { rom_id: game.rom_id, title: game.title.clone(), system_id: game.system_id.clone(), ..Default::default() });
     app.downloads.start_next();
     let record_here = installed(game.rom_id, &game.title, 1024);
     app.downloads.finish(game.rom_id, Ok(record_here));
     let _ = app.update(Message::Activate);
     let picker = &app.pick.as_ref().expect("asks first").picker;
-    assert_eq!((picker.title.as_str(), picker.cursor), ("Restore this save?", 1));
+    assert_eq!((picker.title.as_str(), picker.cursor), ("Go back to this moment?", 1));
     let _ = app.view();
-    assert_eq!(app.update(Message::Picked(1)).units(), 0, "kept: nothing happens");
+    assert_eq!(app.update(Message::Picked(1)).units(), 0, "stayed: nothing happens");
     let _ = app.update(Message::Activate);
-    assert!(app.update(Message::Picked(0)).units() > 0, "restore it: under way");
-    assert!(app.banner.as_deref().unwrap().starts_with("Restoring"), "{:?}", app.banner);
+    assert!(app.update(Message::Picked(0)).units() > 0, "go back to it: under way");
+    assert!(app.banner.as_deref().unwrap().starts_with("Going back"), "{:?}", app.banner);
+}
+
+#[test]
+fn a_moment_is_pinned_only_from_inside_a_playthrough_and_the_row_keeps_its_place() {
+    let mut app = paired_fixtures(12);
+    let game = app.library.all_games()[2].clone();
+    let channel = "01a26600-0000-7000-8000-00000000000e";
+    let (channels, history) = a_games_channels(game.rom_id, channel, &[1, 2]);
+    let _ = app.update(Message::OpenDetail(game.rom_id));
+    let _ = app.update(Message::SavesLoaded(game.rom_id, Ok(Arc::new(channels))));
+    let _ = app.update(Message::DetailAction(crate::ui::detail::Action::Saves));
+
+    // On the playthroughs there is no moment to pin, and it says which level does.
+    let _ = app.update(Message::PinSnapshot(game.rom_id));
+    assert!(app.banner.as_deref().unwrap().contains("Open a playthrough first"), "{:?}", app.banner);
+
+    let _ = app.update(Message::Activate);
+    let _ = app.update(Message::HistoryLoaded(channel.to_string(), Ok(Arc::new(history))));
+    let _ = app.update(Message::Nav(Direction::Down));
+    assert!(app.update(Message::PinSnapshot(game.rom_id)).units() > 0, "asks RomM");
+    assert!(app.banner.as_deref().unwrap().contains("Pinning"), "{:?}", app.banner);
+
+    // RomM's answer goes back into the row it came from, so the cursor keeps its place.
+    let pinned: crate::romm::models::Snapshot = serde_json::from_value(serde_json::json!({
+        "id": 1, "kind": "channel", "channel_id": channel, "is_pinned": true, "pin_count": 1,
+    }))
+    .unwrap();
+    let _ = app.update(Message::SnapshotPinned(1, Ok(Box::new(pinned))));
+    assert_eq!(app.saves_focus.row(2), 1, "the cursor did not move");
+    let held = app.channel_history.get(channel).unwrap().as_ref().unwrap();
+    assert!(held.snapshots[1].is_pinned, "the row shows the pin");
+    assert_eq!(held.snapshots.len(), 2, "and the rest of the history is untouched");
+    assert!(app.banner.as_deref().unwrap().contains("Pinned"), "{:?}", app.banner);
+    let _ = app.view();
 }
 
 #[test]

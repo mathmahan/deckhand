@@ -42,7 +42,7 @@ pub mod session;
 pub mod standalone;
 pub mod states;
 pub mod units;
-pub use names::{canonical, format_timestamp, parse_timestamp};
+pub use names::{format_timestamp, parse_timestamp};
 #[cfg(test)]
 pub use names::format_timestamp_precise;
 #[cfg(test)]
@@ -107,42 +107,6 @@ pub(crate) async fn choose(name: &str, local_time: Option<SystemTime>, remote_ti
         Ok(resolver) => resolver(conflict).await,
         Err(_) => newer,
     }
-}
-
-/// The RomM saves and states of the roms `of`, each with its stamp, that this device holds right
-/// now: what its sync last agreed with RomM on, for every save, state and standalone save set still
-/// on disk. Read from the three indexes, so it costs no request — and it is exact, since an entry
-/// records the very save id the content came from or went up as.
-///
-/// Only an entry made with this RomM, about one of `of`, counts — `device` is RomM's id for this
-/// device now ([`Entry::held_as`]). The indexes hold what was agreed with every server this device
-/// was paired with, and a save id is one server's: another server, or a rebuilt RomM, numbers its
-/// saves from 1 too, so one of them would otherwise be taken for a save held from the first.
-pub fn on_device(store: &Path, of: &[(i64, Option<Stamp>)], device: Option<&str>) -> HashSet<i64> {
-    ["save-index.json", "state-index.json", "standalone-index.json"]
-        .iter()
-        .flat_map(|file| {
-            Index::load(store.join(file))
-                .iter()
-                .filter(|(_, entry)| of.iter().any(|(rom_id, stamp)| entry.held_as(device, *rom_id, stamp.as_ref())))
-                .filter(|(key, entry)| {
-                    // A set that lies flat on a card it shares records its own files: a Dolphin
-                    // memory card's folder is there as long as Dolphin is, so without them the save
-                    // would read as here long after its `.gci`s were deleted. A sigil unit on a PCSX2
-                    // folder card records the card, which is a folder.
-                    if let Some(files) = &entry.files {
-                        return files.iter().any(|file| Path::new(file).exists());
-                    }
-                    let key = Path::new(key);
-                    // A standalone set is keyed on a name no file has, beside or inside the folder it
-                    // fills; that folder being there is what "on this device" can mean for it.
-                    let synthetic = key.file_name().is_some_and(|n| n == ".deckhand-set") || key.extension().is_some_and(|e| e == "zip");
-                    key.is_file() || (synthetic && key.parent().is_some_and(Path::is_dir))
-                })
-                .map(|(_, entry)| entry.save_id)
-                .collect::<Vec<_>>()
-        })
-        .collect()
 }
 
 /// One build of one game, as a save is matched against it: the rom, the file name RomM holds it
@@ -694,54 +658,42 @@ pub fn threads_of(install: Result<&Install, &str>, game: &crate::launch::Plan) -
     }
 }
 
-/// Put RomM's `version` of one of `game`'s saves back as the current one — see [`session::restore`].
-pub async fn restore(
+/// Put one snapshot of a channel's history back on this device — the Saves page's "go back to this
+/// moment". See [`channels::restore`] for what that does and does not change.
+///
+/// `game` is the build on this device the snapshot belongs to, which says where its save and states
+/// go. A snapshot of a game that is not installed has nowhere to land, so the caller checks that
+/// first; here it reads as there being no thread for it.
+pub async fn restore_snapshot(
     client: &RommClient,
     connection: &Connection,
     install: Result<&Install, &str>,
     store: &Path,
     game: &crate::launch::Plan,
-    version: &SaveAsset,
+    channel_id: &str,
+    snapshot: &crate::romm::models::Snapshot,
 ) -> Result<Report, String> {
     let threads = threads_of(install, game)?;
-    // A version from before the game moved onto sigil is in the shape before, which the engine
-    // before puts back; the next sync sends the game's unit up from it.
-    let mut places = threads.clone();
-    for thread in &threads {
-        if let Place::Sigil(unit) = &thread.place {
-            places.extend(unit.legacy.iter().cloned());
-            if let Some((emulator, rom, title)) = &unit.legacy_source {
-                let name = names::canonical(&version.file_name);
-                places.extend(standalone::legacy_threads(*emulator, rom, title, thread.rom_id, thread.stamp.as_ref(), &[name]));
-            }
-        }
-    }
-    let thread = places
+    // The game's own save, not a sibling's: a snapshot is one file's playthrough, and the thread
+    // that carries the unit is the one the channel engine syncs.
+    let thread = threads
         .iter()
-        .find(|t| session::holds(t, version))
-        .ok_or_else(|| format!("there is no place on this device that {} goes", version.file_name))?;
-    session::restore(client, connection, store, thread, version).await
-}
-
-/// Put RomM's `state` into one of `game`'s RetroArch state slots on this device and send it up as
-/// that slot's own — the Saves page's "put into a slot". See [`states::Target`].
-pub async fn put_state(
-    client: &RommClient,
-    connection: &Connection,
-    install: Result<&Install, &str>,
-    store: &Path,
-    game: &crate::launch::Plan,
-    state: &SaveAsset,
-    target: states::Target,
-) -> Result<(states::Slot, Report), String> {
-    let install = install.map_err(str::to_string)?;
-    let core = game.emulator.syncs().ok_or_else(|| "only RetroArch keeps states in slots".to_string())?;
-    let install = install.for_game(&game.rom, core);
-    let dir = install.game_states_dir(&game.rom, core)?;
-    let stem = game.rom.file_stem().and_then(|s| s.to_str()).ok_or("the game has no file name to name its states by")?;
-    let mut run = Run::with_index(client, connection, store, dir.clone(), "state-index.json").stamped(game.stamp.clone());
-    let slot = run.put(&dir, stem, game.rom_id, &states::Core::of(core, &install), state, target).await?;
-    Ok((slot, run.finish().await))
+        .find(|t| matches!(t.place, Place::Sigil(_)))
+        .or_else(|| threads.first())
+        .ok_or_else(|| "there is no save on this device for this game".to_string())?;
+    let key = channel_key_of(client, connection, thread.rom_id)
+        .await?
+        .ok_or_else(|| "RomM has no file for this game to hang a channel off".to_string())?;
+    // Where this game's states live here, when it keeps them in slots at all. Keyed by the core's
+    // `tag`, exactly as a push keys the bank it sends — a bank read under another name would be a
+    // different core's as far as the channel is concerned.
+    let states = install.ok().zip(game.emulator.syncs()).and_then(|(install, core)| {
+        let dir = install.game_states_dir(&game.rom, core).ok()?;
+        let stem = game.rom.file_stem().and_then(|s| s.to_str())?.to_string();
+        Some(channels::Here { dir, stem, core: states::Core::of(core, install).tag().to_string() })
+    });
+    let job = channels::Job { thread: thread.clone(), key, states };
+    channels::restore(client, connection, store, &job, channel_id, snapshot).await
 }
 
 /// A RetroArch battery save as a thread of its game's `autosave` slot — the engine before sigil.
@@ -1838,79 +1790,6 @@ mod tests {
         assert!(!lines.iter().any(|l| l.starts_with("POST /api/saves")), "{lines:?}");
     }
 
-    #[test]
-    fn what_is_on_this_device_is_what_the_indexes_agreed_on_and_is_still_there() {
-        let store = std::env::temp_dir().join(format!("deckhand-on-device-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&store);
-        fs::create_dir_all(&store).unwrap();
-        let here = store.join("here.srm");
-        fs::write(&here, "progress").unwrap();
-        let entry = |save_id| Entry { rom_id: 1, hash: "h".into(), save_id, device: Some("deck".into()), ..Default::default() };
-        let mut saves = Index::load(store.join("save-index.json"));
-        saves.set(&here, entry(10)).unwrap();
-        saves.set(&store.join("deleted.srm"), entry(11)).unwrap();
-        // A standalone set is keyed on a name no file has, inside the folder it fills.
-        let card = store.join("BASLUS-20946GTA50000");
-        fs::create_dir_all(&card).unwrap();
-        Index::load(store.join("standalone-index.json")).set(&card.join(".deckhand-set"), entry(20)).unwrap();
-        Index::load(store.join("state-index.json")).set(&store.join("gone/x.state"), entry(30)).unwrap();
-        // A set lying flat on a card it shares records its own files, because the card's folder is
-        // there as long as the emulator is — one whose files are gone is not on this device.
-        let gci = store.join("Card A");
-        fs::create_dir_all(&gci).unwrap();
-        fs::write(gci.join("01-GALE-here.gci"), "progress").unwrap();
-        let flat = |save_id, file: &str| Entry {
-            files: Some(vec![gci.join(file).to_string_lossy().into_owned()]),
-            ..entry(save_id)
-        };
-        let mut sets = Index::load(store.join("standalone-index.json"));
-        sets.set(&gci.join("GALE01.gci.zip"), flat(40, "01-GALE-here.gci")).unwrap();
-        sets.set(&gci.join("GMSE01.gci.zip"), flat(41, "01-GMSE-deleted.gci")).unwrap();
-
-        let ids = on_device(&store, &[(1, None)], Some("deck"));
-        assert_eq!(ids, [10, 20, 40].into_iter().collect(), "a deleted save, a missing folder or an emptied card is not here");
-        let _ = fs::remove_dir_all(&store);
-    }
-
-    #[test]
-    fn a_save_held_from_another_server_is_not_on_this_device_for_this_one() {
-        let store = std::env::temp_dir().join(format!("deckhand-on-device-servers-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&store);
-        fs::create_dir_all(&store).unwrap();
-        let here = store.join("here.srm");
-        fs::write(&here, "progress").unwrap();
-        let stamp = |born: &str| Some(Stamp { stem: "here".into(), born: Some(born.into()) });
-        let first = stamp("2026-08-01T22:26:48+00:00");
-        let rebuilt = stamp("2026-10-12T19:00:00+00:00");
-        // A sibling build: RomM lists it without its date, so its stamp is the file name alone, which
-        // a RomM rebuilt from the same library keeps.
-        let sibling = Some(Stamp { stem: "here".into(), born: None });
-        let mut index = Index::load(store.join("save-index.json"));
-        let mut hold = |entry: Entry| index.set(&here, Entry { rom_id: 7, hash: "h".into(), save_id: 10, ..entry }).unwrap();
-
-        // Recorded for this device: RomM's id for it is the first RomM's own.
-        hold(Entry { stamp: first.clone(), device: Some("first".into()), ..Default::default() });
-        assert_eq!(on_device(&store, &[(7, first.clone())], Some("first")), [10].into_iter().collect());
-        assert!(on_device(&store, &[(9, first.clone())], Some("first")).is_empty(), "another game's page");
-        assert!(
-            on_device(&store, &[(7, first.clone())], Some("rebuilt")).is_empty(),
-            "the same id and file on a rebuilt RomM, whose save 10 is some other save"
-        );
-        hold(Entry { stamp: sibling.clone(), device: Some("first".into()), ..Default::default() });
-        assert_eq!(on_device(&store, &[(7, sibling.clone())], Some("first")), [10].into_iter().collect());
-        assert!(on_device(&store, &[(7, sibling.clone())], Some("rebuilt")).is_empty(), "nor a sibling build's");
-
-        // From before devices were recorded: only by the rom's row, which a rebuilt RomM made anew.
-        hold(Entry { stamp: first.clone(), ..Default::default() });
-        assert_eq!(on_device(&store, &[(7, first.clone())], Some("rebuilt")), [10].into_iter().collect());
-        assert!(on_device(&store, &[(7, rebuilt.clone())], Some("rebuilt")).is_empty());
-        hold(Entry { stamp: sibling.clone(), ..Default::default() });
-        assert!(on_device(&store, &[(7, sibling)], Some("rebuilt")).is_empty(), "a sibling build has no row to go by");
-        hold(Entry::default());
-        assert!(on_device(&store, &[(7, rebuilt)], Some("rebuilt")).is_empty(), "nor an entry from before stamps");
-        let _ = fs::remove_dir_all(&store);
-    }
-
     #[tokio::test]
     async fn a_save_found_in_sync_records_the_device_and_stamp_it_was_written_without() {
         let device = Device::new("reaffirm");
@@ -1918,7 +1797,7 @@ mod tests {
         let before_stamps = Entry { rom_id: 1, hash: md5_hex(b"progress"), save_id: 10, ..Default::default() };
         Index::load(device.store().join("save-index.json")).set(&path, before_stamps.clone()).unwrap();
         let stamp = stamp_of(&chrono(), 1);
-        assert!(on_device(&device.store(), &[(1, stamp.clone())], Some("d-1")).is_empty(), "nothing says it is this RomM's");
+        assert_eq!((before_stamps.device.as_deref(), before_stamps.stamp.as_ref()), (None, None), "nothing says whose it is yet");
 
         let host = stub_server::start(vec![("GET /api/saves", 200, format!("[{}]", server_save(10, "2026-06-29_13-48-43", "2026-06-29T13:48:43Z")))]).await;
         let install = retroarch::read(&device.root.join("ra/retroarch.cfg")).unwrap();
@@ -1928,8 +1807,7 @@ mod tests {
 
         let entry = Index::load(device.store().join("save-index.json")).get(&path).cloned().unwrap();
         assert_eq!(entry, Entry { device: Some("d-1".into()), stamp: stamp.clone(), ..before_stamps }, "nothing else changes");
-        assert_eq!(on_device(&device.store(), &[(1, stamp.clone())], Some("d-1")), [10].into_iter().collect());
-        assert!(on_device(&device.store(), &[(1, stamp)], Some("d-2")).is_empty(), "and only for this RomM");
+        assert_eq!((entry.device.as_deref(), entry.stamp), (Some("d-1"), stamp), "named for this RomM and this row");
     }
 
     #[tokio::test]
@@ -2404,6 +2282,18 @@ mod tests {
         (resolver, asked)
     }
 
+    /// A sharer that answers the once-a-game slots question with `share`, and records what it was
+    /// asked — see [`channels::with_sharer`].
+    fn sharer(share: bool) -> (channels::Sharer, std::sync::Arc<std::sync::Mutex<Vec<Vec<String>>>>) {
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let sharer: channels::Sharer = std::sync::Arc::new(move |new: channels::NewSlots| {
+            seen.lock().unwrap().push(new.slots);
+            Box::pin(async move { share })
+        });
+        (sharer, asked)
+    }
+
     /// Saves big enough that a request carrying one is unmistakable beside one that only names it:
     /// what "no bytes travel twice" is read from.
     fn mine() -> String {
@@ -2792,6 +2682,133 @@ mod tests {
         // Both parts were asked for, and both were carried on the second lap.
         let sizes = push_bodies(&asked);
         assert!(sizes[1] > sizes[0], "the second lap carried the content: {sizes:?}");
+    }
+
+    #[tokio::test]
+    async fn going_back_to_a_moment_writes_its_save_and_its_bank_holds_it_and_pushes_nothing() {
+        let device = Device::sorted("snapshot-restore");
+        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{CHRONO}.srm"));
+        fs::create_dir_all(save.parent().unwrap()).unwrap();
+        fs::write(&save, "chapter 2").unwrap();
+        fs::create_dir_all(device.root.join("roms/snes")).unwrap();
+        let state = device.root.join("roms/snes").join(format!("{CHRONO}.state"));
+        fs::write(&state, "a later state").unwrap();
+
+        // The moment being gone back to: its own save, and the state that stood beside it.
+        let bank = serde_json::json!({ "snes9x": { "0": server_state(44, "an older state") } });
+        let older: crate::romm::models::Snapshot = serde_json::from_str(&snapshot_with_bank(3, "chapter 1", bank)).unwrap();
+
+        let (host, requests) = stub_server::start_recording(vec![
+            ("GET /api/heartbeat", 200, CHANNEL_HEARTBEAT.into()),
+            ("GET /api/roms/", 200, rom_with_one_file()),
+            ("GET /api/saves/5/content", 200, "chapter 1".into()),
+            ("GET /api/states/44/content", 200, "an older state".into()),
+            ("GET /api/snapshots/3", 200, server_snapshot(3, "chapter 1")),
+        ])
+        .await;
+        let conn = as_device(host, "this-deck");
+        let install = retroarch::read(&device.root.join("ra/retroarch.cfg")).unwrap();
+        let plan = crate::launch::Plan {
+            rom_id: 1,
+            title: CHRONO.into(),
+            rom: device.root.join("roms/snes").join(format!("{CHRONO}.sfc")),
+            system: "snes".into(),
+            platform_id: None,
+            launcher: Err("not needed to put a moment back".into()),
+            emulator: crate::launch::Emulator::Core("snes9x".into()),
+            stamp: None,
+            names: Vec::new(),
+        };
+        let report = restore_snapshot(
+            &RommClient::new().unwrap(),
+            &conn,
+            Ok(&install),
+            &device.store(),
+            &plan,
+            "01a265ed-0000-7000-8000-000000000001",
+            &older,
+        )
+        .await
+        .unwrap();
+
+        // The whole moment: the save and the slot that belonged with it.
+        assert_eq!(fs::read_to_string(&save).unwrap(), "chapter 1", "{report:?}");
+        assert_eq!(fs::read_to_string(&state).unwrap(), "an older state", "{report:?}");
+        // What was on this device is beside it, not gone.
+        let backups: Vec<String> = fs::read_dir(device.store().join("save-backups"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter(|e| e.path().is_file())
+            .filter_map(|e| fs::read_to_string(e.path()).ok())
+            .collect();
+        assert_eq!(backups, ["chapter 2"], "what it replaced is kept");
+
+        let asked = requests.lock().unwrap().clone();
+        // RomM is told this device plays from that moment now — the whole point of going back.
+        assert!(
+            asked.iter().any(|r| r.contains("GET /api/snapshots/3?hold=true&device_id=this-deck")),
+            "the moment is held: {asked:?}"
+        );
+        // And nothing is pushed: the channel is not wound back for everyone, only this device is.
+        assert!(!asked.iter().any(|r| r.starts_with("POST /api/snapshots")), "going back pushes nothing: {asked:?}");
+
+        // The agreement names that moment and the bank now on disk, so the next sync carries on
+        // from it rather than reading the replaced save as this device's own new progress.
+        let memory = channels::Memory::load(device.store().join(channels::MEMORY_FILE));
+        let agreed = memory.get(&save).expect("recorded");
+        assert_eq!(agreed.snapshot_id, 3);
+        assert_eq!(agreed.hash, hash::file(b"chapter 1"));
+        let expected: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>> =
+            [("snes9x".to_string(), [("0".to_string(), hash::file(b"an older state"))].into_iter().collect())].into_iter().collect();
+        assert_eq!(agreed.bank, expected);
+    }
+
+    #[tokio::test]
+    async fn a_first_sync_asks_once_whether_this_devices_own_slots_join_the_bank_and_remembers_the_answer() {
+        let device = Device::sorted("bank-ask");
+        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{CHRONO}.srm"));
+        fs::create_dir_all(save.parent().unwrap()).unwrap();
+        fs::write(&save, "progress").unwrap();
+        fs::create_dir_all(device.root.join("roms/snes")).unwrap();
+        // A slot here the channel's bank has nothing to say about, and no agreement to settle it.
+        let state = device.root.join("roms/snes").join(format!("{CHRONO}.state"));
+        fs::write(&state, "only on this device").unwrap();
+
+        let bank = serde_json::json!({ "snes9x": { "3": server_state(44, "their state") } });
+        let channel = serde_json::json!([{
+            "id": "01a265ed-0000-7000-8000-000000000001",
+            "label": "default",
+            "is_own": true,
+            "current_snapshot_id": 9,
+            "rom_file_id": 7,
+            "snapshot_count": 1,
+            "current": serde_json::from_str::<serde_json::Value>(&snapshot_with_bank(9, "progress", bank)).unwrap(),
+        }])
+        .to_string();
+
+        let (host, requests, bodies) = stub_server::start_scripted(vec![
+            ("GET /api/heartbeat", vec![(200, CHANNEL_HEARTBEAT.into())]),
+            ("GET /api/roms/", vec![(200, rom_with_one_file())]),
+            ("GET /api/channels", vec![(200, channel)]),
+            ("GET /api/states/44/content", vec![(200, "their state".into())]),
+            ("POST /api/snapshots", vec![(201, snapshot_with_bank(10, "progress", serde_json::json!({})))]),
+        ])
+        .await;
+        let conn = as_device(host, "this-deck");
+        // Answered "leave them here".
+        let (sharer, asked_about) = sharer(false);
+        let report = channels::with_sharer(sharer, launch_as(&device, &conn, Some("snes9x"))).await.unwrap();
+
+        assert_eq!(*asked_about.lock().unwrap(), vec![vec!["0".to_string()]], "asked about this device's own slot: {report:?}");
+        // The answer is honoured: the push does not put slot 0 into the bank.
+        let asked = requests.lock().unwrap().clone();
+        let said = pushed_manifests(&asked, &bodies.lock().unwrap());
+        assert!(!said.is_empty(), "something was pushed: {asked:?}");
+        assert!(said.iter().all(|m| !m.contains(r#""0":"#)), "slot 0 stayed off the bank: {said:?}");
+        // And it is remembered, so the next sync of this game does not ask again.
+        let memory = channels::Memory::load(device.store().join(channels::MEMORY_FILE));
+        assert_eq!(memory.get(&save).and_then(|a| a.shares_new_slots), Some(false));
     }
 
     #[tokio::test]

@@ -176,7 +176,7 @@ impl App {
         )
     }
 
-    /// Ask RomM for a game's saves and states — its own rom's and every sibling build's.
+    /// Ask RomM for a game's save channels — its own rom's and every sibling build's.
     pub(super) fn load_saves(&self, rom_id: i64) -> Task<Message> {
         let Some(connection) = self.settings.connection.clone() else {
             // Said rather than left loading forever — fixture mode has no server to ask.
@@ -186,19 +186,24 @@ impl App {
         let mut rom_ids: Vec<i64> = std::iter::once(rom_id).chain(game.file_stems.iter().map(|(id, _)| *id)).collect();
         rom_ids.sort_unstable();
         rom_ids.dedup();
-        // The build on this device, the tile's own first: its core decides which states land in a slot.
-        let installed = std::iter::once(rom_id).chain(rom_ids.iter().copied()).find_map(|id| self.downloads.installed(id)).cloned();
-        let roms = rom_ids.into_iter().map(|id| (id, self.library.stamp(id))).collect();
-        let (client, settings) = (self.client.clone(), self.settings.clone());
+        let client = self.client.clone();
         Task::perform(
-            async move {
-                let core = match installed {
-                    Some(installed) => off_thread(move || crate::sync::states::Core::for_game(&settings, &installed)).await.unwrap_or_default(),
-                    None => crate::sync::states::Core::default(),
-                };
-                crate::game_saves::load(client, connection, roms, Settings::config_dir(), core).await
-            },
+            async move { crate::game_saves::load(client, connection, rom_ids).await },
             move |result| Message::SavesLoaded(rom_id, result.map(Arc::new)),
+        )
+    }
+
+    /// Ask RomM for one channel's history, unless it is already held. `before` continues from the
+    /// last snapshot of the page before.
+    pub(super) fn load_history(&self, channel_id: String, before: Option<i64>) -> Task<Message> {
+        let Some(connection) = self.settings.connection.clone() else {
+            return Task::done(Message::HistoryLoaded(channel_id, Err("not paired with a RomM server".into())));
+        };
+        let client = self.client.clone();
+        let id = channel_id.clone();
+        Task::perform(
+            async move { crate::game_saves::history(client, connection, id, before).await },
+            move |result| Message::HistoryLoaded(channel_id, result.map(Arc::new)),
         )
     }
 
@@ -461,21 +466,30 @@ impl App {
         )
     }
 
-    /// A or Enter on a row of the Saves page. An in-game save that is not the version on this device
-    /// offers to be put back. A state in a slot says which; one in none offers to go into one.
+    /// A or Enter on a row of the Saves page. On a channel it opens that channel's history; on a
+    /// snapshot it offers to put that moment back on this device.
     pub(super) fn press_save(&mut self, tile: i64) -> Task<Message> {
-        use crate::game_saves::Tab;
-        let Some(Ok(saves)) = self.game_saves.get(&tile) else { return Task::none() };
-        let list = saves.list(self.saves_focus.tab);
-        let Some(record) = list.get(self.saves_focus.row(list.len())).cloned() else { return Task::none() };
-        if self.saves_focus.tab == Tab::States {
-            return self.press_state(tile, record);
+        use crate::game_saves::Level;
+        let Some(Ok(channels)) = self.game_saves.get(&tile) else { return Task::none() };
+        if self.saves_focus.level == Level::Channels {
+            let row = self.saves_focus.row(channels.channels.len());
+            return self.update(Message::SavesChannel(row));
         }
-        if saves.on_device.contains(&record.id) {
-            self.say("This version is the one on this device already.".into());
+        let Some(channel) = channels.get(self.saves_focus.channel(channels.channels.len())) else { return Task::none() };
+        let Some(Ok(history)) = self.channel_history.get(&channel.id) else { return Task::none() };
+        let rows = history.snapshots.len();
+        let Some(snapshot) = history.snapshots.get(self.saves_focus.row(rows)).cloned() else { return Task::none() };
+        if let Some(device) = channels.device_id.as_deref()
+            && snapshot.held_by_device(device)
+        {
+            self.say("This is the moment this device is playing from already.".into());
             return Task::none();
         }
-        let build = record.rom_id.unwrap_or(tile);
+        if snapshot.save.is_none() && snapshot.states.is_empty() {
+            self.say("There is nothing in this snapshot to put back.".into());
+            return Task::none();
+        }
+        let build = snapshot.rom_id.unwrap_or(tile);
         if self.downloads.installed(build).is_none() {
             self.say(format!(
                 "\"{}\" isn't on this device. Restoring puts the save where its emulator reads it, so download it first.",
@@ -483,121 +497,68 @@ impl App {
             ));
             return Task::none();
         }
-        let when = record
-            .updated_at
-            .as_deref()
-            .map(|t| t.replace('T', " ").chars().take(16).collect::<String>())
-            .unwrap_or_else(|| "an unknown time".into());
+        let when = crate::ui::saves::when(snapshot.created_at.as_deref());
+        let holds = crate::ui::saves::holds(&snapshot);
         self.pick = Some(PendingPick {
             picker: crate::ui::picker::Picker {
-                title: "Restore this save?".into(),
+                title: "Go back to this moment?".into(),
                 note: format!(
-                    "{}, from {when}. The save on this device goes to save-backups first; then this version takes its place \
-                     and goes to RomM as the newest, so your other devices take it too.",
-                    record.file_name
+                    "{holds}, from {when}. What's on this device goes to save-backups first; then this snapshot takes its \
+                     place and becomes the one this device plays from. RomM keeps everything that came after it, so the way \
+                     back is still there.",
                 ),
                 rows: vec![
-                    Row::new("Restore it", "Play on from this version"),
-                    Row::new("Keep the one here", "Change nothing"),
+                    Row::new("Go back to it", "Play on from this moment"),
+                    Row::new("Stay where I am", "Change nothing"),
                 ],
                 // The safe answer first under the cursor: this replaces progress.
                 cursor: 1,
             },
-            then: Then::Restore { tile, version: Box::new(record) },
+            then: Then::Restore { tile, snapshot: Box::new(snapshot) },
         });
         Task::none()
     }
 
-    /// A or Enter on a state of the Saves page: where it is, when it is in a slot here, and otherwise
-    /// the offer to put it into one — when this device can load it.
-    fn press_state(&mut self, tile: i64, record: crate::romm::models::SaveAsset) -> Task<Message> {
-        let Some(Ok(saves)) = self.game_saves.get(&tile) else { return Task::none() };
-        if let Some(slot) = saves.slots.get(&record.id) {
-            let slot = slot.in_words();
-            self.say(if saves.on_device.contains(&record.id) {
-                format!("This state is in {slot}: load it from RetroArch's Quick Menu while the game runs.")
-            } else {
-                format!("This is {slot}'s state on RomM. It comes down into that slot with the next sync.")
-            });
-            return Task::none();
-        }
-        if !record.file_name.to_lowercase().ends_with(".state") {
-            self.say("This emulator's states come down with a sync, under their own names, where it reads them.".into());
-            return Task::none();
-        }
-        if saves.other_core.contains(&record.id) {
-            let core = saves.core.clone().unwrap_or_else(|| "the core this device runs it under".into());
-            self.say(format!("Another core made this state, and {core} can't load it."));
-            return Task::none();
-        }
-        let build = record.rom_id.unwrap_or(tile);
-        if self.downloads.installed(build).is_none() {
-            self.say(format!(
-                "\"{}\" isn't on this device. A state goes into a slot beside the game, so download it first.",
-                self.title_of(build)
-            ));
-            return Task::none();
-        }
-        let when = record
-            .updated_at
-            .as_deref()
-            .map(|t| t.replace('T', " ").chars().take(16).collect::<String>())
-            .unwrap_or_else(|| "an unknown time".into());
-        self.pick = Some(PendingPick {
-            picker: crate::ui::picker::Picker {
-                title: "Put this state into a slot?".into(),
-                note: format!(
-                    "{}, from {when}. It goes into one of RetroArch's slots for this game, and up to RomM as that slot, \
-                     so your other devices take it too. Whatever the slot holds here goes to save-backups first.",
-                    record.file_name
-                ),
-                rows: vec![
-                    Row::new("The next free slot", "Past every slot here and on RomM: nothing is replaced"),
-                    Row::new("Slot 0", "Takes the place of what's in it"),
-                    Row::new("The auto slot", "What RetroArch loads by itself on start, with that turned on"),
-                    Row::new("Leave it", "Change nothing"),
-                ],
-                // The one that replaces nothing.
-                cursor: 0,
-            },
-            then: Then::PutState { tile, state: Box::new(record) },
-        });
-        Task::none()
-    }
-
-    /// Put a state from RomM into one of a game's slots here — see [`crate::sync::put_state`].
-    pub(super) fn put_state(&mut self, tile: i64, state: crate::romm::models::SaveAsset, target: crate::sync::states::Target) -> Task<Message> {
+    /// X on a snapshot: pin it, or unpin one already pinned. A pin keeps a snapshot past its
+    /// channel's retention, so it is how a moment worth coming back to is kept.
+    pub(super) fn pin_snapshot(&mut self, tile: i64) -> Task<Message> {
+        use crate::game_saves::Level;
         let Some(connection) = self.settings.connection.clone() else {
             self.say("Not paired with a RomM server.".into());
             return Task::none();
         };
-        let build = state.rom_id.unwrap_or(tile);
-        let Some(installed) = self.downloads.installed(build).cloned() else { return Task::none() };
-        let (client, settings, store) = (self.client.clone(), self.settings.clone(), Settings::config_dir());
-        self.say("Putting the state into a slot…".into());
+        if self.saves_focus.level == Level::Channels {
+            self.say("Open a playthrough first: a pin keeps one of its moments.".into());
+            return Task::none();
+        }
+        let Some(Ok(channels)) = self.game_saves.get(&tile) else { return Task::none() };
+        let Some(channel) = channels.get(self.saves_focus.channel(channels.channels.len())) else { return Task::none() };
+        let Some(Ok(history)) = self.channel_history.get(&channel.id) else { return Task::none() };
+        let rows = history.snapshots.len();
+        let Some(snapshot) = history.snapshots.get(self.saves_focus.row(rows)) else { return Task::none() };
+        let (id, pinned) = (snapshot.id, !snapshot.is_pinned);
+        let client = self.client.clone();
+        self.say(if pinned { "Pinning it…".into() } else { "Unpinning it…".into() });
         Task::perform(
-            async move {
-                // Both read config files and ES-DE's tables: off the UI thread.
-                let (install, plan) = off_thread(move || {
-                    (crate::sync::retroarch::locate(settings.retroarch_config.as_deref()), crate::launch::Plan::new(&settings, &installed))
-                })
-                .await?;
-                crate::sync::put_state(&client, &connection, install.as_ref().map_err(String::as_str), &store, &plan, &state, target).await
-            },
-            move |result| Message::StatePut(tile, result),
+            async move { client.pin_snapshot(&connection, id, pinned).await.map(Box::new).map_err(|e| crate::sync::describe(&e)) },
+            move |result| Message::SnapshotPinned(id, result),
         )
     }
 
-    /// Put an older version of one of a game's saves back — see [`crate::sync::restore`].
-    pub(super) fn restore_save(&mut self, tile: i64, version: crate::romm::models::SaveAsset) -> Task<Message> {
+    /// Put a snapshot of a channel's history back on this device — see [`crate::sync::channels::restore`].
+    pub(super) fn restore_save(&mut self, tile: i64, snapshot: crate::romm::models::Snapshot) -> Task<Message> {
         let Some(connection) = self.settings.connection.clone() else {
             self.say("Not paired with a RomM server.".into());
             return Task::none();
         };
-        let build = version.rom_id.unwrap_or(tile);
+        let Some(channel_id) = snapshot.channel_id.clone() else {
+            self.say("This snapshot is in no channel, so there is no playthrough to go back to.".into());
+            return Task::none();
+        };
+        let build = snapshot.rom_id.unwrap_or(tile);
         let Some(installed) = self.downloads.installed(build).cloned() else { return Task::none() };
         let (client, settings, store) = (self.client.clone(), self.settings.clone(), Settings::config_dir());
-        self.say(format!("Restoring {}…", version.file_name));
+        self.say("Going back to that moment…".into());
         Task::perform(
             async move {
                 // Both read config files and ES-DE's tables: off the UI thread.
@@ -605,18 +566,70 @@ impl App {
                     (crate::sync::retroarch::locate(settings.retroarch_config.as_deref()), crate::launch::Plan::new(&settings, &installed))
                 })
                 .await?;
-                crate::sync::restore(&client, &connection, install.as_ref().map_err(String::as_str), &store, &plan, &version).await
+                crate::sync::restore_snapshot(
+                    &client,
+                    &connection,
+                    install.as_ref().map_err(String::as_str),
+                    &store,
+                    &plan,
+                    &channel_id,
+                    &snapshot,
+                )
+                .await
             },
             move |result| Message::SaveRestored(tile, result),
         )
     }
 
-    /// How many rows the Saves page's current tab has.
+    /// How many rows the list the Saves page's cursor is in has.
     pub(super) fn saves_rows(&self, rom_id: i64) -> usize {
-        match self.game_saves.get(&rom_id) {
-            Some(Ok(saves)) => saves.list(self.saves_focus.tab).len(),
+        use crate::game_saves::Level;
+        let Some(Ok(channels)) = self.game_saves.get(&rom_id) else { return 0 };
+        match self.saves_focus.level {
+            Level::Channels => channels.channels.len(),
+            Level::History => self
+                .open_channel(rom_id)
+                .and_then(|id| self.channel_history.get(id))
+                .and_then(|h| h.as_ref().ok())
+                .map_or(0, |h| h.snapshots.len()),
+        }
+    }
+
+    /// Ask for the page behind the open channel's history, once the cursor is near its end and
+    /// RomM said there is one. A full page means there may be more behind it, so this is how a
+    /// playthrough longer than one page is read — nothing asks for it until it is wanted.
+    pub(super) fn more_history(&mut self, rom_id: i64) -> Task<Message> {
+        use crate::game_saves::Level;
+        if self.saves_focus.level != Level::History {
+            return Task::none();
+        }
+        let Some(channel_id) = self.open_channel(rom_id).map(str::to_string) else { return Task::none() };
+        let Some(Ok(history)) = self.channel_history.get(&channel_id) else { return Task::none() };
+        let rows = history.snapshots.len();
+        // Within a few rows of the end, so the next page is there by the time it is reached.
+        if !history.more || self.saves_focus.row(rows) + 3 < rows {
+            return Task::none();
+        }
+        let Some(oldest) = history.snapshots.last().map(|s| s.id) else { return Task::none() };
+        // Marked as asked before the request goes, or every step at the end would ask again.
+        let mut held = (**history).clone();
+        held.more = false;
+        self.channel_history.insert(channel_id.clone(), Ok(Arc::new(held)));
+        self.load_history(channel_id, Some(oldest))
+    }
+
+    /// The game whose Saves page is open, when one is.
+    pub(super) fn saves_tile(&self) -> i64 {
+        match &self.screen {
+            Screen::Browsing(Route::Saves { rom_id, .. }) => *rom_id,
             _ => 0,
         }
+    }
+
+    /// The id of the channel the Saves page has open, when its channels are known.
+    pub(super) fn open_channel(&self, rom_id: i64) -> Option<&str> {
+        let Some(Ok(channels)) = self.game_saves.get(&rom_id) else { return None };
+        channels.get(self.saves_focus.channel(channels.channels.len())).map(|c| c.id.as_str())
     }
 
     /// Register this install with RomM as a device, or check it still is — see [`crate::sync::device`].

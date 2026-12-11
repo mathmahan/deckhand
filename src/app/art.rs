@@ -122,13 +122,19 @@ impl App {
                 if let Some(game) = self.library.game(*rom_id) {
                     wanted.extend(pictures_of(game, &px));
                 }
-                // Every screenshot the game's records carry, at the preview's size; a row draws the
-                // same picture small rather than asking for a second copy.
-                if let Some(Ok(saves)) = self.game_saves.get(rom_id) {
-                    for record in saves.states.iter().chain(&saves.saves).take(40) {
-                        if let Some(url) = crate::ui::saves::screenshot_url(record, self.host()) {
-                            wanted.push((url, covers::Target::tall(px(crate::ui::saves::PREVIEW_H)), covers::Kind::Art));
-                        }
+                // Every screenshot the page will draw, at the preview's size; a row draws the same
+                // picture small rather than asking for a second copy. The channels' newest moments,
+                // and every moment of the open channel's history.
+                let mut shots: Vec<Option<&crate::romm::models::ScreenshotRef>> = Vec::new();
+                if let Some(Ok(channels)) = self.game_saves.get(rom_id) {
+                    shots.extend(channels.channels.iter().map(|c| c.current.as_ref().and_then(|s| s.thumbnail.as_ref())));
+                }
+                if let Some(Ok(history)) = self.open_channel(*rom_id).and_then(|id| self.channel_history.get(id)) {
+                    shots.extend(history.snapshots.iter().map(|s| s.thumbnail.as_ref()));
+                }
+                for shot in shots.into_iter().take(60) {
+                    if let Some(url) = crate::ui::saves::screenshot_url(shot, self.host()) {
+                        wanted.push((url, covers::Target::tall(px(crate::ui::saves::PREVIEW_H)), covers::Kind::Art));
                     }
                 }
             }

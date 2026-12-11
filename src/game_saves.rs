@@ -1,147 +1,203 @@
-//! One game's saves and states as RomM holds them — what the Saves page shows, and what the detail
-//! page counts. A port of the data half of the Kotlin app's `SavesState`.
+//! One game's save channels and their history as RomM holds them — what the Saves page shows, and
+//! what the detail page counts.
 //!
-//! The page lists the server's records rather than what is on disk: RomM is where every device's
-//! progress meets, so it is the one place that can show all of it. Each record says whether this
-//! device holds that very version, from the sync's own indexes ([`crate::sync::on_device`]) — so
-//! "on this device" means the bytes, not a file of the same name.
+//! A channel is one playthrough of one of the game's files; a snapshot is one point in that
+//! playthrough, holding the save and the states that belonged with it. So the page has two levels:
+//! the game's channels, and one channel's history. That is the shape RomM keeps, and the shape a
+//! playthrough actually has — a save and the states beside it moved together, and were never
+//! separate lists.
 //!
-//! A game's saves can sit on more than its tile's rom: a multi-disc set's states land on whichever
-//! disc's rom was running, and a sibling build has saves of its own. So they are gathered across the
-//! tile's rom and every sibling the library knows.
-
-use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+//! "On this device" needs no index here. A snapshot records the devices that hold it
+//! ([`Snapshot::held_by_device`]), so the server answers it, and answers it for every device rather
+//! than only this one.
+//!
+//! A game's channels can sit on more than its tile's rom: a multi-disc set's channel hangs off
+//! whichever file is the set's canonical one, and a sibling build has channels of its own. So they
+//! are gathered across the tile's rom and every sibling the library knows.
 
 use crate::app::Direction;
 use crate::config::Connection;
-use crate::library::Stamp;
 use crate::romm::RommClient;
-use crate::romm::models::SaveAsset;
-use crate::sync::{parse_timestamp, states};
+use crate::romm::models::{Channel, Snapshot};
+use crate::sync::parse_timestamp;
 
-/// The page's two tabs. States and in-game saves are different things — a snapshot an emulator
-/// took, with a picture of the moment, against the game's own file — so they are not interleaved.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum Tab {
-    #[default]
-    States,
-    Saves,
-}
+/// How many snapshots a page of history asks for. RomM's own ceiling is 100; a channel's retention
+/// is usually far below that, so one page is normally the whole history.
+pub const HISTORY_PAGE: u32 = 50;
 
-/// A game's saves and states, newest first.
+/// A game's channels, newest first.
 #[derive(Debug, Clone, Default)]
-pub struct GameSaves {
-    pub states: Vec<SaveAsset>,
-    pub saves: Vec<SaveAsset>,
-    /// The ids of the ones this device holds that version of.
-    pub on_device: HashSet<i64>,
-    /// The other devices holding each save's current version, by name, as RomM records them.
-    pub elsewhere: HashMap<i64, Vec<String>>,
-    /// The RetroArch slot each state is this device's, by id — see [`states::layout`].
-    pub slots: HashMap<i64, states::Slot>,
-    /// The core the game runs under here, by RetroArch's name for it, when that is known.
-    pub core: Option<String>,
-    /// The RetroArch states another core made, which this device's cannot load — see
-    /// [`states::Core::loads`].
-    pub other_core: HashSet<i64>,
+pub struct GameChannels {
+    pub channels: Vec<Channel>,
+    /// This device's id, by which a snapshot says whether it is held here.
+    pub device_id: Option<String>,
+    /// Games whose channel key RomM would not give — a game with no file to hang a channel off.
+    pub without: Vec<i64>,
 }
 
-impl GameSaves {
-    pub fn list(&self, tab: Tab) -> &[SaveAsset] {
-        match tab {
-            Tab::States => &self.states,
-            Tab::Saves => &self.saves,
-        }
+impl GameChannels {
+    pub fn get(&self, index: usize) -> Option<&Channel> {
+        self.channels.get(index)
     }
 }
 
-/// Fetch them: the records from RomM, the "on this device" ids from the indexes in `store` — and from
-/// RomM's own record of which devices hold which save, where it keeps one. `roms` are the game's,
-/// each with its stamp, which an index entry has to be about, agreed with this RomM, to count
-/// ([`crate::sync::on_device`]).
-/// `core` is the one the game runs under here, which decides the states that land in a slot.
-pub async fn load(
-    client: RommClient,
-    connection: Connection,
-    roms: Vec<(i64, Option<Stamp>)>,
-    store: PathBuf,
-    core: states::Core,
-) -> Result<GameSaves, String> {
-    let rom_ids: Vec<i64> = roms.iter().map(|(rom_id, _)| *rom_id).collect();
-    let (mut saves, mut states) = client.fetch_game_saves(&connection, &rom_ids).await.map_err(|e| e.to_string())?;
-    let newest_first = |list: &mut Vec<SaveAsset>| {
-        list.sort_by_key(|s| std::cmp::Reverse((s.updated_at.as_deref().and_then(parse_timestamp), s.id)));
-        list.dedup_by_key(|s| s.id);
-    };
-    newest_first(&mut saves);
-    newest_first(&mut states);
-    let device = connection.device_id.clone();
-    let mut on_device =
-        tokio::task::spawn_blocking(move || crate::sync::on_device(&store, &roms, device.as_deref())).await.unwrap_or_default();
-    let mut elsewhere = HashMap::new();
-    for save in &saves {
-        for sync in save.device_syncs.iter().filter(|s| s.is_current && !s.is_untracked) {
-            if connection.device_id.as_deref() == Some(sync.device_id.as_str()) {
-                on_device.insert(save.id);
-            } else {
-                let name = sync.device_name.clone().filter(|n| !n.is_empty()).unwrap_or_else(|| "another device".into());
-                elsewhere.entry(save.id).or_insert_with(Vec::new).push(name);
+/// One page of a channel's history, newest first.
+#[derive(Debug, Clone, Default)]
+pub struct History {
+    pub snapshots: Vec<Snapshot>,
+    /// Whether a further page may follow — a full page, so there may be more behind it.
+    pub more: bool,
+}
+
+/// Fetch a game's channels: the key for each of `roms` from RomM, then the channels on each key.
+///
+/// One request per rom to learn its key, which is what `GET /api/channels` needs and only
+/// `GET /api/roms/{id}` says. That is a handful of requests on a page the person asked for, not a
+/// sweep, so they are made plainly rather than cached.
+pub async fn load(client: RommClient, connection: Connection, roms: Vec<i64>) -> Result<GameChannels, String> {
+    let mut channels: Vec<Channel> = Vec::new();
+    let mut without = Vec::new();
+    let mut failed: Option<String> = None;
+    for rom_id in roms {
+        let key = match client.fetch_rom_detail(&connection, rom_id).await {
+            Ok(detail) => detail.channel_key(),
+            // One sibling RomM would not describe should not empty the page: remember why and
+            // carry on, and only report it if nothing at all came back.
+            Err(e) => {
+                failed.get_or_insert_with(|| crate::sync::describe(&e));
+                continue;
+            }
+        };
+        let Some(key) = key else {
+            without.push(rom_id);
+            continue;
+        };
+        match client.fetch_channels(&connection, key).await {
+            Ok(found) => channels.extend(found),
+            Err(e) => {
+                failed.get_or_insert_with(|| crate::sync::describe(&e));
             }
         }
     }
-    let slots = states::layout(&states, &core);
-    let other_core = states.iter().filter(|s| is_retroarch_state(s) && !core.loads(s)).map(|s| s.id).collect();
-    Ok(GameSaves { states, saves, on_device, elsewhere, slots, core: core.name().map(str::to_string), other_core })
+    if channels.is_empty() && let Some(why) = failed {
+        return Err(why);
+    }
+    // One channel cannot arrive twice, but two of a game's roms can key to the same file.
+    channels.sort_by(|a, b| a.id.cmp(&b.id));
+    channels.dedup_by(|a, b| a.id == b.id);
+    newest_first(&mut channels);
+    Ok(GameChannels { channels, device_id: connection.device_id.clone(), without })
 }
 
-/// A RetroArch state, as against another emulator's (a `.p2s`, a `.ppst`).
-fn is_retroarch_state(state: &SaveAsset) -> bool {
-    state.file_name.to_lowercase().ends_with(".state")
+/// Channels by when they last moved, newest first; a channel RomM gave no time for goes last. The
+/// playthrough someone is actually in is the one they want first.
+fn newest_first(channels: &mut [Channel]) {
+    channels.sort_by_key(|c| {
+        let when = c.updated_at.as_deref().or(c.created_at.as_deref()).and_then(parse_timestamp);
+        (std::cmp::Reverse(when), c.label.clone())
+    });
 }
 
-/// The page's cursor: a tab, and a row per tab, remembered while switching between them.
+/// One page of `channel_id`'s history. `before` continues from the last snapshot of the page
+/// before; None asks for the newest.
+pub async fn history(
+    client: RommClient,
+    connection: Connection,
+    channel_id: String,
+    before: Option<i64>,
+) -> Result<History, String> {
+    let device = connection.device_id.clone();
+    let snapshots = client
+        .fetch_snapshots(&connection, &channel_id, HISTORY_PAGE, before, device.as_deref())
+        .await
+        .map_err(|e| crate::sync::describe(&e))?;
+    let more = snapshots.len() as u32 >= HISTORY_PAGE;
+    Ok(History { snapshots, more })
+}
+
+/// Which of the page's two lists the cursor is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Level {
+    /// The game's channels.
+    #[default]
+    Channels,
+    /// One channel's snapshots.
+    History,
+}
+
+/// The page's cursor: which list it is in, and a row in each — the channel row kept while reading a
+/// channel's history, so coming back out lands where it went in.
 #[derive(Debug, Clone, Default)]
 pub struct SavesFocus {
-    pub tab: Tab,
-    rows: [usize; 2],
+    pub level: Level,
+    channel: usize,
+    snapshot: usize,
 }
 
 impl SavesFocus {
-    /// Open on a tab that has something in it, so a game with only battery saves does not land on an
-    /// empty States tab and look broken.
-    pub fn opening(saves: Option<&GameSaves>) -> Self {
-        let tab = match saves {
-            Some(s) if s.states.is_empty() && !s.saves.is_empty() => Tab::Saves,
-            _ => Tab::States,
-        };
-        SavesFocus { tab, rows: [0, 0] }
+    /// Open on the channels, at the top.
+    pub fn opening() -> Self {
+        Self::default()
     }
 
-    /// The row the cursor is on, among `rows` many.
+    /// The row the cursor is on in the list it is in, among `rows` many.
     pub fn row(&self, rows: usize) -> usize {
-        self.rows[self.tab as usize].min(rows.saturating_sub(1))
+        let row = match self.level {
+            Level::Channels => self.channel,
+            Level::History => self.snapshot,
+        };
+        row.min(rows.saturating_sub(1))
     }
 
-    /// Up and Down walk the list; Left and Right switch tab. Answers whether anything moved.
+    /// Which channel is open, whatever list the cursor is in.
+    pub fn channel(&self, channels: usize) -> usize {
+        self.channel.min(channels.saturating_sub(1))
+    }
+
+    /// Up and Down walk the list the cursor is in; Left and Right move between the two, since a
+    /// channel's history reads as being to the right of it. Answers whether anything moved.
     pub fn step(&mut self, direction: Direction, rows: usize) -> bool {
-        let before = (self.tab, self.row(rows));
+        let before = (self.level, self.row(rows));
+        let now = self.row(rows);
+        let row = match self.level {
+            Level::Channels => &mut self.channel,
+            Level::History => &mut self.snapshot,
+        };
         match direction {
-            Direction::Up => self.rows[self.tab as usize] = self.row(rows).saturating_sub(1),
-            Direction::Down => self.rows[self.tab as usize] = (self.row(rows) + 1).min(rows.saturating_sub(1)),
-            Direction::Left => self.tab = Tab::States,
-            Direction::Right => self.tab = Tab::Saves,
+            Direction::Up => *row = now.saturating_sub(1),
+            Direction::Down => *row = (now + 1).min(rows.saturating_sub(1)),
+            Direction::Left => self.level = Level::Channels,
+            Direction::Right => self.level = Level::History,
         }
-        before != (self.tab, self.row(rows))
+        before != (self.level, self.row(rows))
     }
 
-    pub fn show(&mut self, tab: Tab) {
-        self.tab = tab;
+    /// Go into the open channel's history. The row is not reset here but in [`SavesFocus::show`],
+    /// which knows whether the channel changed — so coming back out and in again lands where it
+    /// was, and opening another playthrough starts at its newest.
+    pub fn enter(&mut self) {
+        self.level = Level::History;
     }
 
-    /// Put the cursor on a row of the current tab — where a click landed.
+    /// Back out to the channels.
+    pub fn leave(&mut self) {
+        self.level = Level::Channels;
+    }
+
+    /// Open a channel — where a click on its row landed.
+    pub fn show(&mut self, channel: usize) {
+        if self.channel != channel {
+            self.snapshot = 0;
+        }
+        self.channel = channel;
+    }
+
+    /// Put the cursor on a row of the list it is in.
     pub fn focus(&mut self, row: usize) {
-        self.rows[self.tab as usize] = row;
+        match self.level {
+            Level::Channels => self.channel = row,
+            Level::History => self.snapshot = row,
+        }
     }
 }
 
@@ -149,24 +205,77 @@ impl SavesFocus {
 mod tests {
     use super::*;
 
-    fn state(id: i64, name: &str) -> SaveAsset {
-        serde_json::from_value(serde_json::json!({ "id": id, "file_name": name })).unwrap()
+    fn channel(id: &str, label: &str, updated: Option<&str>) -> Channel {
+        let mut value = serde_json::json!({ "id": id, "label": label });
+        if let Some(updated) = updated {
+            value["updated_at"] = updated.into();
+        }
+        serde_json::from_value(value).unwrap()
     }
 
     #[test]
-    fn the_cursor_keeps_its_row_per_tab_and_opens_where_there_is_something() {
-        let only_saves = GameSaves { saves: vec![state(1, "a.srm")], ..Default::default() };
-        assert_eq!(SavesFocus::opening(Some(&only_saves)).tab, Tab::Saves);
-        assert_eq!(SavesFocus::opening(None).tab, Tab::States);
+    fn channels_come_back_newest_first_and_one_without_a_time_goes_last() {
+        let mut rows = vec![
+            channel("c", "older", Some("2026-01-01T10:00:00Z")),
+            channel("a", "no time", None),
+            channel("b", "newer", Some("2026-03-01T10:00:00Z")),
+        ];
+        newest_first(&mut rows);
+        assert_eq!(rows.iter().map(|c| c.label.as_str()).collect::<Vec<_>>(), ["newer", "older", "no time"]);
+    }
 
-        let mut f = SavesFocus::default();
-        assert!(f.step(Direction::Down, 3));
-        assert!(f.step(Direction::Down, 3));
-        assert!(!f.step(Direction::Down, 3), "clamped at the end");
-        assert!(f.step(Direction::Right, 1));
-        assert_eq!((f.tab, f.row(1)), (Tab::Saves, 0));
-        f.step(Direction::Left, 3);
-        assert_eq!(f.row(3), 2, "the States row was kept");
-        assert_eq!(f.row(1), 0, "and clamped into a shorter list");
+    #[test]
+    fn the_cursor_keeps_its_channel_row_while_reading_that_channels_history() {
+        let mut focus = SavesFocus::opening();
+        assert_eq!(focus.level, Level::Channels);
+        assert!(focus.step(Direction::Down, 3));
+        assert!(focus.step(Direction::Down, 3));
+        assert!(!focus.step(Direction::Down, 3), "clamped at the end");
+        assert_eq!(focus.channel(3), 2);
+
+        focus.enter();
+        assert_eq!((focus.level, focus.row(9)), (Level::History, 0), "a history opens at its newest");
+        assert!(focus.step(Direction::Down, 9));
+        assert_eq!(focus.row(9), 1);
+        assert_eq!(focus.channel(3), 2, "the channel stays open while its history is read");
+
+        focus.leave();
+        assert_eq!(focus.row(3), 2, "and the channel row comes back");
+        // The snapshot row survives going out and in again: the same channel is still open.
+        focus.enter();
+        assert_eq!(focus.row(9), 1);
+    }
+
+    #[test]
+    fn opening_another_channel_starts_its_history_at_the_newest() {
+        let mut focus = SavesFocus::opening();
+        focus.enter();
+        focus.step(Direction::Down, 9);
+        assert_eq!(focus.row(9), 1);
+        focus.show(2);
+        assert_eq!(focus.channel(3), 2);
+        assert_eq!(focus.row(9), 0, "another channel's history is not read from the last one's row");
+    }
+
+    #[test]
+    fn a_row_is_clamped_into_a_shorter_list_without_being_forgotten() {
+        let mut focus = SavesFocus::opening();
+        focus.enter();
+        for _ in 0..5 {
+            focus.step(Direction::Down, 9);
+        }
+        assert_eq!(focus.row(9), 5);
+        assert_eq!(focus.row(2), 1, "clamped for a shorter list");
+        assert_eq!(focus.row(9), 5, "and not lost by having been");
+    }
+
+    #[test]
+    fn left_and_right_move_between_the_channels_and_the_history() {
+        let mut focus = SavesFocus::opening();
+        assert!(focus.step(Direction::Right, 4));
+        assert_eq!(focus.level, Level::History);
+        assert!(!focus.step(Direction::Right, 4), "already there");
+        assert!(focus.step(Direction::Left, 3));
+        assert_eq!(focus.level, Level::Channels);
     }
 }

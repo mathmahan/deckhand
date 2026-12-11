@@ -559,30 +559,6 @@ async fn progress_here_and_in_another_client_s_slot_is_put_to_the_player() {
 }
 
 #[tokio::test]
-async fn a_version_restored_goes_into_the_slot_the_save_follows() {
-    let server = FakeRomm::start().await;
-    let deck = Device::new("follow-restore", &server);
-    deck.play("chapter 1", server.now());
-    deck.launch().await;
-    server.advance(Duration::from_secs(600));
-    server.push_from(Some("phone"), ROM_ID, BATTERY, "1.srm", b"chapter 2, on the phone");
-    deck.launch().await;
-
-    // Chapter 1, from autosave's history, put back from the Saves page.
-    let client = RommClient::new().unwrap();
-    let first = client.slot_saves(&deck.conn, ROM_ID, AUTOSAVE).await.unwrap().remove(0);
-    let install = retroarch::read(&deck.root.join("ra/retroarch.cfg")).unwrap();
-    let rom = deck.root.join("roms/snes").join(format!("{GAME}.sfc"));
-    let save = install.game_saves(&rom, Some("snes9x")).existing.into_iter().next().unwrap();
-    let thread = Thread { rom_id: ROM_ID, stamp: None, slot: AUTOSAVE.into(), name: format!("{GAME}.srm"), emulator: save.emulator, place: Place::File(save.path), shared: false };
-    server.advance(Duration::from_secs(60));
-    let report = session::restore(&client, &deck.conn, &deck.store(), &thread, &first).await.unwrap();
-    assert_eq!(report.pushed.len(), 1, "{report:?}");
-    assert_eq!(server.newest(ROM_ID, BATTERY).unwrap().bytes, b"chapter 1", "the newest where the phone looks");
-    assert_eq!(server.rows(ROM_ID).len(), 3, "and nowhere else");
-}
-
-#[tokio::test]
 async fn a_first_sync_with_different_saves_on_both_sides_asks() {
     let server = FakeRomm::start().await;
     let deck = Device::new("first-both", &server);
@@ -774,7 +750,7 @@ async fn a_slot_another_client_keeps_a_different_file_in_is_settled_by_name() {
     let report = pc.launch().await;
     assert_eq!(report.pushed.len(), 1, "{report:?}");
     assert!(report.conflicts.is_empty(), "{report:?}");
-    let names: Vec<String> = server.rows(ROM_ID).iter().map(|r| crate::sync::canonical(&r.file_name)).collect();
+    let names: Vec<String> = server.rows(ROM_ID).iter().map(|r| super::names::canonical(&r.file_name)).collect();
     assert!(names.contains(&format!("{GAME}.mcd")), "the other client's card is untouched: {names:?}");
 
     // And back on the Deck it is a plain download.
@@ -877,71 +853,3 @@ async fn a_device_that_is_only_behind_takes_the_newer_save_without_a_question() 
     assert!(pc.backups().is_empty(), "and nothing to keep: RomM has it");
 }
 
-#[tokio::test]
-async fn restoring_one_save_of_a_shared_slot_does_not_trim_the_others_off_romm() {
-    let server = FakeRomm::start().await;
-    let deck = Device::new("restore-shared", &server);
-    // Two of the game's save folders: RomM pairs both on its one `autosave` slot, and its trimming
-    // counts the slot, so a push that asks for it would count another folder's save as an old
-    // version of this one.
-    write_folder(&deck, "ULUS10041DATA00", "the folder being restored");
-    write_folder(&deck, "ULUS10041SYSTEM", "another folder's only save");
-    let report = sync_folders(&deck, &["ULUS10041DATA00", "ULUS10041SYSTEM"]).await;
-    assert_eq!(report.pushed.len(), 2, "{report:?}");
-    let restoring = server.rows(ROM_ID).into_iter().find(|r| r.file_name.contains("ULUS10041DATA00")).unwrap();
-
-    // The slot filled past the ten a trimming push keeps.
-    for n in 0..9 {
-        server.advance(Duration::from_secs(60));
-        server.push_from(None, ROM_ID, AUTOSAVE, "ULUS10041DATA00.zip", format!("version {n}").as_bytes());
-    }
-    server.advance(Duration::from_secs(60));
-    let client = RommClient::new().unwrap();
-    let version = client.slot_saves(&deck.conn, ROM_ID, AUTOSAVE).await.unwrap().into_iter().find(|v| v.id == restoring.id).unwrap();
-    let thread = folder_thread(&deck, "ULUS10041DATA00");
-    let report = session::restore(&client, &deck.conn, &deck.store(), &thread, &version).await.unwrap();
-    assert_eq!(report.pushed, ["ULUS10041DATA00.zip"], "{report:?}");
-
-    let left: Vec<String> = server.rows(ROM_ID).into_iter().map(|r| r.file_name).collect();
-    assert!(left.iter().any(|n| n.contains("ULUS10041SYSTEM")), "the other folder's only save is still on RomM: {left:?}");
-    assert_eq!(read_folder(&deck, "ULUS10041DATA00").as_deref(), Some("the folder being restored"));
-}
-
-#[tokio::test]
-async fn an_older_version_restored_becomes_the_newest_everywhere_and_this_device_s_copy_is_kept() {
-    let server = FakeRomm::start().await;
-    let deck = Device::new("restore", &server);
-    let pc = Device::new("restore-pc", &server);
-    deck.play("chapter 1", server.now());
-    deck.launch().await;
-    server.advance(Duration::from_secs(600));
-    deck.play("chapter 2", server.now());
-    deck.launch().await;
-    pc.launch().await;
-    assert_eq!(pc.save().as_deref(), Some("chapter 2"));
-
-    // Chapter 1, from RomM's history of the slot, put back from the Saves page.
-    let client = RommClient::new().unwrap();
-    let versions = client.slot_saves(&deck.conn, ROM_ID, AUTOSAVE).await.unwrap();
-    let first = versions.iter().min_by_key(|v| v.updated_at.clone()).unwrap();
-    let install = retroarch::read(&deck.root.join("ra/retroarch.cfg")).unwrap();
-    let rom = deck.root.join("roms/snes").join(format!("{GAME}.sfc"));
-    let save = install.game_saves(&rom, Some("snes9x")).existing.into_iter().next().unwrap();
-    let thread = Thread { rom_id: ROM_ID, stamp: None, slot: AUTOSAVE.into(), name: format!("{GAME}.srm"), emulator: save.emulator, place: Place::File(save.path), shared: false };
-    assert!(session::holds(&thread, first));
-    server.advance(Duration::from_secs(60));
-    let report = session::restore(&client, &deck.conn, &deck.store(), &thread, first).await.unwrap();
-    assert_eq!(report.pushed, [format!("{GAME}.srm")], "{report:?}");
-    assert_eq!(deck.save().as_deref(), Some("chapter 1"));
-    assert_eq!(deck.backups(), ["chapter 2"], "what it replaced is kept");
-    assert_eq!(server.newest(ROM_ID, AUTOSAVE).unwrap().bytes, b"chapter 1", "RomM's newest is the restored one");
-
-    // It sticks: the deck's next launch moves nothing — an old version on disk is not read as being
-    // behind — and the PC takes it.
-    server.advance(Duration::from_secs(60));
-    let again = deck.launch().await;
-    assert!(again.pushed.is_empty() && again.pulled.is_empty(), "{again:?}");
-    assert_eq!(deck.save().as_deref(), Some("chapter 1"));
-    pc.launch().await;
-    assert_eq!(pc.save().as_deref(), Some("chapter 1"));
-}

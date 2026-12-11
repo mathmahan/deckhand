@@ -1830,9 +1830,12 @@ mod tests {
         assert!(run.pull_bundle(&bundle, 1, &remote, "GALE01.gci.zip").await, "{:?}", run.report);
 
         assert_eq!(fs::read(card.join("01-GALE-save.gci")).unwrap(), b"progress");
-        // Against the file it landed in, not the none it was built from — otherwise the Saves page
-        // would say the set it has just taken is not on this device.
-        assert_eq!(super::super::on_device(&store, &[(1, None)], Some("deck")), [40].into_iter().collect());
+        // Recorded against the file it landed in, not the none it was built from — otherwise the
+        // sync would read the set it has just taken as one this device does not hold.
+        let entry = super::super::index::Index::load(store.join("standalone-index.json")).get(&bundle.key).cloned().unwrap();
+        assert_eq!(entry.save_id, 40);
+        let landed = card.join("01-GALE-save.gci").to_string_lossy().to_string();
+        assert_eq!(entry.files, Some(vec![landed]), "the file it landed in, not the none it was built from");
         let _ = fs::remove_dir_all(&dir);
     }
 

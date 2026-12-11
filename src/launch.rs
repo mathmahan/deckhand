@@ -925,6 +925,9 @@ pub enum Event {
     Ended(i64, Result<Session, String>),
     /// A save changed both here and on RomM: which to keep. The sync waits on the answer.
     Conflict(i64, sync::Conflict, Reply),
+    /// This game's first sync through its channel found slots here the channel's bank has not: ask
+    /// once whether they join it. See [`crate::sync::channels::NewSlots`].
+    NewSlots(i64, crate::sync::channels::NewSlots, SharerReply),
 }
 
 /// Where a [`Event::Conflict`]'s answer goes — sent once; an event is cloned, an answer is not.
@@ -947,6 +950,31 @@ impl Reply {
 impl std::fmt::Debug for Reply {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str("Reply")
+    }
+}
+
+/// Where the answer to the once-a-game "share these slots?" goes — see
+/// [`crate::sync::channels::NewSlots`]. Separate from [`Reply`] because it answers yes or no rather
+/// than which side to keep.
+#[derive(Clone)]
+pub struct SharerReply(std::sync::Arc<std::sync::Mutex<Option<futures::channel::oneshot::Sender<bool>>>>);
+
+impl SharerReply {
+    pub fn new(sender: futures::channel::oneshot::Sender<bool>) -> Self {
+        SharerReply(std::sync::Arc::new(std::sync::Mutex::new(Some(sender))))
+    }
+
+    /// Answer. A second answer, or one nobody waits for any more, goes nowhere.
+    pub fn send(&self, share: bool) {
+        if let Some(sender) = self.0.lock().ok().and_then(|mut s| s.take()) {
+            let _ = sender.send(share);
+        }
+    }
+}
+
+impl std::fmt::Debug for SharerReply {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("SharerReply")
     }
 }
 

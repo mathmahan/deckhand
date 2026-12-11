@@ -121,19 +121,14 @@ impl App {
                 Some(extra) => self.pick_extra(rom_id, extra),
                 None => Task::none(),
             },
-            Then::Restore { tile, version } => match chosen {
-                0 => self.restore_save(tile, *version),
+            Then::ShareNewSlots { reply } => {
+                reply.send(chosen == 0);
+                Task::none()
+            }
+            Then::Restore { tile, snapshot } => match chosen {
+                0 => self.restore_save(tile, *snapshot),
                 _ => Task::none(),
             },
-            Then::PutState { tile, state } => {
-                use crate::sync::states::Target;
-                match chosen {
-                    0 => self.put_state(tile, *state, Target::Next),
-                    1 => self.put_state(tile, *state, Target::Zero),
-                    2 => self.put_state(tile, *state, Target::Auto),
-                    _ => Task::none(),
-                }
-            }
             Then::StatePictures => match chosen {
                 0 => self.turn_on_state_pictures(),
                 _ => {

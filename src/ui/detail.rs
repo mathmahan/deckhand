@@ -203,8 +203,8 @@ pub struct DetailContext<'a> {
     pub host: &'a str,
     /// Where the cursor sits in the system, so the header can say "3 of 374".
     pub position: Option<usize>,
-    /// The game's saves and states on RomM, once asked — the stats strip counts them.
-    pub saves: Option<&'a crate::game_saves::GameSaves>,
+    /// The game's save channels on RomM, once asked — the stats strip counts them.
+    pub saves: Option<&'a crate::game_saves::GameChannels>,
     /// One of its builds is in Steam's library, added from here.
     pub in_steam: bool,
     /// One of its builds is in RomM's favourites.
@@ -382,8 +382,8 @@ fn stats<'a>(ctx: &DetailContext<'a>) -> Element<'a, Message> {
         ("PLAYERS", game.players.clone().unwrap_or_else(|| "-".into())),
         ("SIZE", game.size_label().unwrap_or_else(|| "-".into())),
         // RomM's counts, once it has answered. Until then a dash: a 0 would claim it holds none.
-        ("SAVES", ctx.saves.map_or_else(|| "-".into(), |s| s.saves.len().to_string())),
-        ("STATES", ctx.saves.map_or_else(|| "-".into(), |s| s.states.len().to_string())),
+        ("PLAYTHROUGHS", ctx.saves.map_or_else(|| "-".into(), |s| s.channels.len().to_string())),
+        ("MOMENTS", ctx.saves.map_or_else(|| "-".into(), |s| s.channels.iter().map(|c| c.snapshot_count).sum::<i64>().to_string())),
         // The main story, by HowLongToBeat's players; N/A when RomM has not matched the game there.
         ("HOW LONG TO BEAT", game.beat_label()),
     ];

@@ -20,8 +20,8 @@
 //! here stays on RomM, and one deleted on RomM stays here, and neither comes back by itself: a slot
 //! this device had and no longer has is not downloaded again until RomM's changes, and a state gone
 //! from RomM is not sent up again until the slot changes. A state on RomM that no slot here holds —
-//! the web player's, another app's, another build's of the core — is on the game's Saves page, which
-//! puts one into a slot ([`Target`]).
+//! the web player's, another app's, another build's of the core — is reached by going back to the
+//! snapshot that holds it, which writes its whole bank into the slots it names.
 //!
 //! **Only the core's own states take part.** A state is a core's memory, and RetroArch refuses one
 //! another core wrote, even for the same console — a game played under SwanStation here and PCSX
@@ -39,7 +39,7 @@
 //! RomM's comes down beside the slot. A standalone emulator's state sends the picture it took too
 //! ([`picture`]), and PPSSPP's takes RomM's back as its `.jpg` ([`picture_beside`]).
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::fs;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -78,16 +78,6 @@ impl Core {
         tags.sort_unstable();
         tags.dedup();
         Core { id: Some(id.to_string()), folder, tags }
-    }
-
-    /// The core a downloaded game runs under here, as a launch of it would. Reads ES-DE's tables and
-    /// RetroArch's config, so off the UI thread.
-    pub fn for_game(settings: &crate::config::Settings, installed: &crate::downloads::Installed) -> Self {
-        let plan = crate::launch::Plan::new(settings, installed);
-        match (plan.emulator.syncs(), super::retroarch::locate(settings.retroarch_config.as_deref())) {
-            (Some(Some(id)), Ok(install)) => Core::of(Some(id), &install),
-            _ => Core::default(),
-        }
     }
 
     /// What an upload is tagged with: the core, or RetroArch when it is not known.
@@ -184,14 +174,6 @@ impl Slot {
         Some((slot, core))
     }
 
-    /// How the Saves page names it.
-    pub fn label(self) -> String {
-        match self {
-            Slot::Number(n) => format!("Slot {n}"),
-            Slot::Auto => "Auto slot".into(),
-        }
-    }
-
     /// How a sentence names it: `slot 3`, `the auto slot`.
     pub fn in_words(self) -> String {
         match self {
@@ -213,17 +195,6 @@ impl Slot {
 fn numbered(part: &str) -> Option<u32> {
     let digits = part.get(..4).filter(|p| p.eq_ignore_ascii_case("slot")).and(part.get(4..))?;
     (!digits.is_empty() && digits.chars().all(|c| c.is_ascii_digit())).then(|| digits.parse().ok()).flatten()
-}
-
-/// Where the Saves page puts a state from RomM, on this device.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Target {
-    /// The slot past every numbered one here and on RomM: one nothing is in, on either side.
-    Next,
-    /// Slot 0.
-    Zero,
-    /// The auto slot, which RetroArch loads by itself on start when "load state on start" is on.
-    Auto,
 }
 
 /// Where RetroArch keeps a state file's thumbnail: beside it, `.png` appended.
@@ -464,26 +435,6 @@ pub fn bank_here(dir: &Path, stem: &str) -> std::collections::BTreeMap<String, H
         .collect()
 }
 
-/// Which of RetroArch's slots each of a game's states on RomM is here, by id — for the Saves page,
-/// which says where to load one: the pairing a sync makes ([`remote_for`]). `states` newest first,
-/// across the game's builds. Another core's and another emulator's are in none.
-pub fn layout(states: &[SaveAsset], core: &Core) -> HashMap<i64, Slot> {
-    let tag = core.tag();
-    let ours: Vec<&SaveAsset> = states.iter().filter(|s| is_state(&s.file_name) && core.loads(s)).collect();
-    // A slot's own state first; an old one stands in only for a slot that has none.
-    let own = ours.iter().filter_map(|s| Some((*s, Slot::of_remote(&s.file_name).filter(|(_, by)| fold(by) == fold(tag))?.0)));
-    let old = ours.iter().filter_map(|s| Some((*s, Slot::Number(old_slot(&s.file_name)?))));
-    let history = ours.iter().filter(|s| old_history(&s.file_name)).map(|s| (*s, Slot::Number(0)));
-    let mut claimed = HashSet::new();
-    let mut out = HashMap::new();
-    for (state, slot) in own.chain(old).chain(history) {
-        if claimed.insert(slot) {
-            out.insert(state.id, slot);
-        }
-    }
-    out
-}
-
 /// One slot, as a sync of it sees it: the file here, and the state on RomM it is paired with.
 struct Pair<'s> {
     /// The file the index is keyed by, and the one a pull writes.
@@ -539,49 +490,6 @@ impl Run<'_> {
     async fn fetch_states(&mut self, rom_id: i64, core: &Core) -> Result<(Vec<SaveAsset>, Vec<SaveAsset>), String> {
         let all = self.client.fetch_states(self.connection, rom_id).await.map_err(|e| describe(&e))?;
         Ok(all.into_iter().filter(|s| s.rom_id.is_none_or(|id| id == rom_id) && is_state(&s.file_name)).partition(|s| core.loads(s)))
-    }
-
-    /// Put RomM's `state` into `target`, one of this device's slots for the game whose content stem
-    /// is `stem` — the Saves page's doing — and send it up as that slot's own. What the slot held is
-    /// kept in `save-backups/` first. Answers the slot it went into.
-    pub(super) async fn put(&mut self, dir: &Path, stem: &str, rom_id: i64, core: &Core, state: &SaveAsset, target: Target) -> Result<Slot, String> {
-        let tag = core.tag();
-        let (server, _) = self.fetch_states(rom_id, core).await?;
-        let slot = match target {
-            Target::Zero => Slot::Number(0),
-            Target::Auto => Slot::Auto,
-            Target::Next => {
-                let here = on_disk(dir, stem).into_iter().map(|(slot, _)| slot);
-                let there = server.iter().filter_map(|s| slot_of(s, tag));
-                let top = here.chain(there).filter_map(|slot| match slot {
-                    Slot::Number(n) => Some(n),
-                    Slot::Auto => None,
-                });
-                Slot::Number(top.max().map_or(1, |n| n + 1))
-            }
-        };
-        let key = dir.join(slot.file(stem));
-        let name = file_name(&key);
-        let bytes = self.client.download_state(self.connection, state).await.map_err(|e| describe(&e))?;
-        if let Ok(held) = fs::read(&key)
-            && !held.is_empty()
-            && held != bytes
-        {
-            let kept = self.back_up(&key, &held, &name).ok_or_else(|| format!("could not keep a copy of what {name} held"))?;
-            self.report.notes.push(format!("what {name} held is at {}", kept.display()));
-        }
-        fs::create_dir_all(dir).map_err(|e| format!("could not make {}: {e}", dir.display()))?;
-        write_atomic(&key, &bytes).map_err(|e| format!("could not write {name}: {e}"))?;
-        self.report.written.push(key.clone());
-        // RomM's picture of it beside it — or none, rather than the picture of what it replaced.
-        if state.screenshot.is_some() {
-            self.pull_thumbnail(&key, state).await;
-        } else if fs::remove_file(thumbnail(&key)).is_ok() {
-            self.report.written.push(thumbnail(&key));
-        }
-        let pair = Pair { live: Some(key.clone()), key, upload_as: slot.remote_name(stem, tag), remote: remote_for(&server, slot, tag) };
-        self.state(pair, rom_id, tag, &[]).await;
-        Ok(slot)
     }
 
     /// One state file that is a save of its own — a standalone emulator's slot, uploaded under its
@@ -811,15 +719,6 @@ mod tests {
                 .unwrap()
         }
 
-        /// The Saves page's "put into a slot", for `state`.
-        async fn put(&self, host: String, state: &SaveAsset, target: Target) -> Result<(Slot, super::super::Report), String> {
-            let install = super::super::retroarch::read(&self.0.join("ra/retroarch.cfg")).unwrap();
-            let conn = Connection { host, token: "t".into(), insecure: false, token_id: None, token_name: None, device_id: None };
-            let (client, dir) = (RommClient::new().unwrap(), self.0.join("states/snes"));
-            let mut run = Run::with_index(&client, &conn, &self.0.join("store"), dir.clone(), "state-index.json");
-            let slot = run.put(&dir, CHRONO, 1, &Core::of(Some("snes9x"), &install), state, target).await?;
-            Ok((slot, run.report))
-        }
     }
 
     impl Drop for Device {
@@ -998,72 +897,6 @@ mod tests {
         assert!(!device.state(&format!("{CHRONO}.state2")).exists(), "bsnes's slot is not snes9x's");
         assert_eq!(report.other_cores.len(), 1, "{report:?}");
         assert!(report.other_cores[0].contains("bsnes"), "{report:?}");
-    }
-
-    #[tokio::test]
-    async fn a_state_put_into_a_slot_lands_past_every_slot_and_goes_up_as_that_slot() {
-        let romm = FakeRomm::start().await;
-        let device = Device::new("put");
-        write(device.state(&format!("{CHRONO}.state1")), "one");
-        write(device.state(&format!("{CHRONO}.state3")), "three");
-        // Slot 5 is on RomM, from another device, and not here.
-        romm.state_from(1, &own("slot5"), "snes9x", b"five", None);
-        let web = romm.state_from(1, &format!("{CHRONO}.state"), "snes9x", b"web", Some(b"\x89PNG web"));
-        let web: SaveAsset = serde_json::from_value(serde_json::json!({
-            "id": web, "rom_id": 1, "file_name": format!("{CHRONO}.state"), "emulator": "snes9x",
-            "download_path": format!("/api/states/{web}/content"),
-            "screenshot": { "download_path": format!("/api/screenshots/{}/content", named(&romm, &format!("{CHRONO}.state")).picture.unwrap().0) },
-        }))
-        .unwrap();
-
-        let (slot, report) = device.put(romm.host.clone(), &web, Target::Next).await.unwrap();
-        assert_eq!(slot, Slot::Number(6), "past slot 5 too, which is RomM's");
-        assert_eq!(fs::read_to_string(device.state(&format!("{CHRONO}.state6"))).unwrap(), "web");
-        assert_eq!(fs::read(device.state(&format!("{CHRONO}.state6.png"))).unwrap(), b"\x89PNG web");
-        assert_eq!(report.pushed, [format!("{CHRONO}.state6")], "{report:?}");
-        assert_eq!(named(&romm, &own("slot6")).bytes, b"web");
-
-        // Into a slot that holds something: that goes to save-backups first.
-        let (slot, report) = device.put(romm.host.clone(), &web, Target::Auto).await.unwrap();
-        assert_eq!(slot, Slot::Auto);
-        assert!(report.notes.is_empty(), "nothing was there: {report:?}");
-        write(device.state(&format!("{CHRONO}.state")), "zero");
-        let (_, report) = device.put(romm.host.clone(), &web, Target::Zero).await.unwrap();
-        assert!(report.notes.iter().any(|n| n.contains("save-backups")), "{report:?}");
-        assert_eq!(fs::read_to_string(device.state(&format!("{CHRONO}.state"))).unwrap(), "web");
-        assert_eq!(romm.requests("POST /api/states/delete"), 0, "nothing is deleted on RomM");
-    }
-
-    #[test]
-    fn the_saves_page_says_which_slot_each_state_is_in() {
-        let by = |id: i64, name: String, emulator: &str| -> SaveAsset {
-            serde_json::from_value(serde_json::json!({ "id": id, "file_name": name, "emulator": emulator })).unwrap()
-        };
-        // Newest first, as the page holds them.
-        let states = vec![
-            by(9, own("slot2"), "snes9x"),
-            by(8, format!("{CHRONO}.slot2.deckhand.state"), "snes9x"),
-            by(7, format!("{CHRONO}.slot3.deckhand.state"), "snes9x"),
-            by(6, format!("{CHRONO} [2026-07-03 10-00-00-000].deckhand.state"), "snes9x"),
-            by(5, format!("{CHRONO} [2026-07-02 10-00-00-000].deckhand.state"), "snes9x"),
-            by(4, own("auto"), "snes9x"),
-            by(3, format!("{CHRONO}.slot7.bsnes.deckhand.state"), "bsnes"),
-            by(2, format!("{CHRONO}.state"), "snes9x"),
-            by(1, "SLUS-20946 (2C6BE434).01.p2s".into(), "pcsx2"),
-        ];
-        let dir = std::env::temp_dir().join(format!("deckhand-states-layout-{}", std::process::id()));
-        fs::create_dir_all(&dir).unwrap();
-        fs::write(dir.join("retroarch.cfg"), "").unwrap();
-        let install = super::super::retroarch::read(&dir.join("retroarch.cfg")).unwrap();
-        let _ = fs::remove_dir_all(&dir);
-        let slots = layout(&states, &Core::of(Some("snes9x"), &install));
-        assert_eq!(slots.get(&9), Some(&Slot::Number(2)), "the slot's own");
-        assert_eq!(slots.get(&8), None, "an old name only stands in for a slot with none");
-        assert_eq!(slots.get(&7), Some(&Slot::Number(3)));
-        assert_eq!(slots.get(&6), Some(&Slot::Number(0)), "the old history's newest was slot 0");
-        assert_eq!(slots.get(&5), None);
-        assert_eq!(slots.get(&4), Some(&Slot::Auto));
-        assert_eq!((slots.get(&3), slots.get(&2), slots.get(&1)), (None, None, None), "another core's, the web player's, PCSX2's");
     }
 
     #[test]

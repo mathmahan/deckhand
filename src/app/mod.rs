@@ -277,12 +277,9 @@ pub enum Message {
     InstallDetail(crate::romm::models::InstallRequest, Result<Box<crate::romm::models::RomDetail>, String>),
     /// A row of the waiting picker was clicked.
     Picked(usize),
-    /// Putting an older version of a save back went — see [`crate::sync::restore`]. Keyed by the
-    /// game's tile, whose Saves page reads it again.
+    /// Going back to a moment of a channel's history went — see [`crate::sync::restore_snapshot`].
+    /// Keyed by the game's tile, whose Saves page reads it again.
     SaveRestored(i64, Result<crate::sync::Report, String>),
-    /// A state from RomM went into one of a game's slots, or why not — see [`crate::sync::put_state`].
-    /// Keyed by the game's tile, whose Saves page reads RomM again.
-    StatePut(i64, Result<(crate::sync::states::Slot, crate::sync::Report), String>),
     /// Games went into Steam's library (`add`) or came out, each with its shortcut's app id, and
     /// what art any went in without — or why not. See [`crate::steam`].
     SteamChanged { add: bool, games: Vec<(i64, u32)>, restarted: bool, result: Result<crate::steam::Gaps, String> },
@@ -301,12 +298,21 @@ pub enum Message {
     // Saves
     /// Open a game's Saves page, from its detail page.
     OpenSaves(i64),
-    /// A game's saves and states, as RomM holds them — keyed by the tile's rom id.
-    SavesLoaded(i64, Result<Arc<crate::game_saves::GameSaves>, String>),
+    /// A game's save channels, as RomM holds them — keyed by the tile's rom id.
+    SavesLoaded(i64, Result<Arc<crate::game_saves::GameChannels>, String>),
+    /// One channel's history, newest first — keyed by the channel's id, since a game's channels are
+    /// read one at a time and each is asked for on its own.
+    HistoryLoaded(String, Result<Arc<crate::game_saves::History>, String>),
     /// RetroAchievements' list for a game, from RomM's detail of it, for the detail page.
     AchievementsLoaded(i64, Result<Arc<crate::achievements::GameAchievements>, String>),
-    /// A Saves page tab was clicked.
-    SavesTab(crate::game_saves::Tab),
+    /// A channel row of the Saves page was clicked: open that channel.
+    SavesChannel(usize),
+    /// Pin the moment under the Saves page's cursor, or unpin one already pinned: X on the page.
+    /// Keyed by the game's tile.
+    PinSnapshot(i64),
+    /// A snapshot was pinned or unpinned, which keeps it past its channel's retention — the
+    /// snapshot as RomM now has it, or why not.
+    SnapshotPinned(i64, Result<Box<crate::romm::models::Snapshot>, String>),
     /// A Saves page row was clicked: put the cursor on it.
     SavesRowClicked(usize),
 
@@ -570,9 +576,12 @@ pub struct App {
     search_cache: std::cell::RefCell<SearchCache>,
     /// Browse's view of the scope last shown — see [`App::browse_entry`].
     browse_cache: std::cell::RefCell<Option<BrowseEntry>>,
-    /// Each game's saves and states as RomM last answered, by tile rom id: asked for when its detail
+    /// Each game's save channels as RomM last answered, by tile rom id: asked for when its detail
     /// page opens, so the counts there and its Saves page are ready by the time they are looked at.
-    game_saves: HashMap<i64, Result<Arc<crate::game_saves::GameSaves>, String>>,
+    game_saves: HashMap<i64, Result<Arc<crate::game_saves::GameChannels>, String>>,
+    /// Each channel's history as RomM last answered, by channel id. Kept across pages so walking
+    /// back into a channel does not ask again, and dropped with the game's channels.
+    channel_history: HashMap<String, Result<Arc<crate::game_saves::History>, String>>,
     /// Each game's RetroAchievements list as RomM last answered, by rom id: asked for when its
     /// detail page opens, for a game that has any.
     achievements: HashMap<i64, Result<Arc<crate::achievements::GameAchievements>, String>>,
@@ -749,6 +758,7 @@ impl App {
             closing: false,
             handover: None,
             game_saves: HashMap::new(),
+            channel_history: HashMap::new(),
             achievements: HashMap::new(),
             rom_files: HashMap::new(),
             saves_focus: Default::default(),
@@ -1448,11 +1458,13 @@ enum Then {
     SystemEmulators { systems: Vec<String> },
     /// How `system`'s emulator is set.
     SystemEmulator { system: String, choices: Vec<EmulatorChoice> },
-    /// Put this older version of a save back: the first row says yes.
-    Restore { tile: i64, version: Box<crate::romm::models::SaveAsset> },
-    /// Put this state from RomM into a slot: the next free one, slot 0, or the auto slot, row for
-    /// row; the last row leaves it.
-    PutState { tile: i64, state: Box<crate::romm::models::SaveAsset> },
+    /// Answer the once-a-game question about slots the channel's bank has not: the first row says
+    /// yes. A sync waits on this, so every row answers it — the picker going away unanswered would
+    /// leave the sync hanging until its own default.
+    ShareNewSlots { reply: crate::launch::SharerReply },
+    /// Put this snapshot back on this device — its save and every state in its bank: the first row
+    /// says yes.
+    Restore { tile: i64, snapshot: Box<crate::romm::models::Snapshot> },
     /// Close Steam, put these games in its library (or take them out), and open it again: the first
     /// row says yes.
     Steam { games: Vec<i64>, add: bool },

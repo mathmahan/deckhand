@@ -188,8 +188,7 @@ impl App {
                     Screen::Browsing(route) => route.clone(),
                     _ => return Task::none(),
                 };
-                let cached = self.game_saves.get(&rom_id).and_then(|r| r.as_ref().ok()).map(Arc::as_ref);
-                self.saves_focus = crate::game_saves::SavesFocus::opening(cached);
+                self.saves_focus = crate::game_saves::SavesFocus::opening();
                 self.screen = Screen::Browsing(Route::Saves { rom_id, from: Box::new(from) });
                 // Asked again on the way in: a launch since the detail page opened may have moved it.
                 self.load_saves(rom_id)
@@ -205,20 +204,80 @@ impl App {
             }
             Message::SavesLoaded(rom_id, result) => {
                 let on_page = matches!(&self.screen, Screen::Browsing(Route::Saves { rom_id: open, .. }) if *open == rom_id);
-                let first = !self.game_saves.contains_key(&rom_id);
-                if first && on_page && let Ok(saves) = &result {
-                    self.saves_focus = crate::game_saves::SavesFocus::opening(Some(saves));
+                // A game's channels changing makes its histories stale: a snapshot pushed since
+                // would be missing from the page, and one pruned would still be on it.
+                if let Some(Ok(before)) = self.game_saves.get(&rom_id) {
+                    for channel in &before.channels {
+                        self.channel_history.remove(&channel.id);
+                    }
                 }
                 self.game_saves.insert(rom_id, result);
-                // The screenshots are known now, so the page can ask for them.
-                if on_page { self.fetch_art() } else { Task::none() }
+                // The screenshots are known now, so the page can ask for them. On the page, the
+                // open channel's history is read too, since nothing else will ask for it.
+                if !on_page {
+                    return Task::none();
+                }
+                let fetch = match self.open_channel(rom_id) {
+                    Some(id) if self.saves_focus.level == crate::game_saves::Level::History => self.load_history(id.to_string(), None),
+                    _ => Task::none(),
+                };
+                Task::batch([fetch, self.fetch_art()])
             }
-            Message::SavesTab(tab) => {
-                self.saves_focus.show(tab);
-                self.scroll_cursor_into_view()
+            Message::SavesChannel(row) => {
+                self.saves_focus.show(row);
+                self.saves_focus.enter();
+                // Asked for only once: walking back into a channel reads the history already held.
+                let fetch = match self.open_channel(self.saves_tile()) {
+                    Some(id) if !self.channel_history.contains_key(id) => self.load_history(id.to_string(), None),
+                    _ => Task::none(),
+                };
+                Task::batch([fetch, self.scroll_cursor_into_view(), self.fetch_art()])
             }
             Message::SavesRowClicked(row) => {
                 self.saves_focus.focus(row);
+                Task::none()
+            }
+            Message::HistoryLoaded(channel_id, result) => {
+                // A page behind the first is added to what is held, not put in its place.
+                match (self.channel_history.get(&channel_id), result) {
+                    (Some(Ok(held)), Ok(page)) if !held.snapshots.is_empty() => {
+                        let mut all = (**held).clone();
+                        let known: std::collections::HashSet<i64> = all.snapshots.iter().map(|s| s.id).collect();
+                        all.snapshots.extend(page.snapshots.iter().filter(|s| !known.contains(&s.id)).cloned());
+                        all.more = page.more;
+                        self.channel_history.insert(channel_id, Ok(Arc::new(all)));
+                    }
+                    (_, result) => {
+                        self.channel_history.insert(channel_id, result);
+                    }
+                }
+                self.fetch_art()
+            }
+            Message::PinSnapshot(rom_id) => self.pin_snapshot(rom_id),
+            Message::SnapshotPinned(id, result) => {
+                match result {
+                    // Put back where it was rather than read again: a pin changes nothing else
+                    // about the moment, and re-reading the page would lose the cursor's place.
+                    Ok(snapshot) => {
+                        let pinned = snapshot.is_pinned;
+                        for history in self.channel_history.values_mut() {
+                            if let Ok(history) = history
+                                && let Some(held) = history.snapshots.iter().position(|s| s.id == id)
+                            {
+                                let mut now = (**history).clone();
+                                now.snapshots[held] = (*snapshot).clone();
+                                *history = Arc::new(now);
+                                break;
+                            }
+                        }
+                        self.say(if pinned {
+                            "Pinned. RomM keeps this moment however far the playthrough goes past it.".into()
+                        } else {
+                            "Unpinned. RomM keeps it only as long as the playthrough's retention does.".into()
+                        });
+                    }
+                    Err(why) => self.say(format!("Couldn't change the pin: {why}")),
+                }
                 Task::none()
             }
             Message::SteamChanged { add, games, restarted, result } => self.steam_changed(add, games, restarted, result),
@@ -234,25 +293,6 @@ impl App {
                     Err(why) => format!("Couldn't restore it: {why}"),
                 });
                 // The page reads RomM again: the restored version is a new record, the newest.
-                self.load_saves(tile)
-            }
-            Message::StatePut(tile, result) => {
-                match &result {
-                    Ok((_, report)) => self.watcher.wrote(&report.written),
-                    Err(_) => self.watcher.rebase(),
-                }
-                self.say(match &result {
-                    Ok((slot, report)) => {
-                        let slot = slot.in_words();
-                        let kept = if report.notes.iter().any(|n| n.contains("save-backups")) { " What was in it is in save-backups." } else { "" };
-                        match report.failed.first() {
-                            Some(why) => format!("It's in {slot} here, but didn't reach RomM ({why}). The next sync sends it.{kept}"),
-                            None => format!("It's in {slot} now, here and on RomM: load it from RetroArch's Quick Menu.{kept}"),
-                        }
-                    }
-                    Err(why) => format!("Couldn't put it into a slot: {why}"),
-                });
-                // The page reads RomM again: the slot's own state is new, or changed.
                 self.load_saves(tile)
             }
             Message::OpenSearch => {
@@ -447,6 +487,14 @@ impl App {
                 // Back from the tab bar is back down into the page.
                 if self.chrome.take().is_some() {
                     return Task::none();
+                }
+                // Inside a playthrough, back is out to the game's playthroughs: the Saves page has
+                // two levels, and leaving it from the second would skip the first.
+                if matches!(self.screen, Screen::Browsing(Route::Saves { .. }))
+                    && self.saves_focus.level == crate::game_saves::Level::History
+                {
+                    self.saves_focus.leave();
+                    return self.scroll_cursor_into_view();
                 }
                 // Escape means "get me out of here" before it means "hide that message": from a
                 // detail page it goes back, and only dismisses the banner once there is nowhere

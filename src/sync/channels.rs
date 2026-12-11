@@ -600,23 +600,22 @@ pub fn bank_plan(
 /// Asked once a game, like a save's conflict, and remembered with the agreement. Nobody to ask —
 /// a sweep — shares them: adding a slot destroys nothing, and the alternative is progress sitting
 /// on one device for ever.
-pub async fn share_new_slots(game: &str, slots: &[String]) -> bool {
+pub async fn share_new_slots(slots: &[String]) -> bool {
     match SHARER.try_with(|s| s.clone()) {
-        Ok(ask) => ask(NewSlots { game: game.to_string(), slots: slots.to_vec() }).await,
+        Ok(ask) => ask(NewSlots { slots: slots.to_vec() }).await,
         Err(_) => true,
     }
 }
 
 /// The slots a first sync found here that the channel's bank does not hold.
 ///
-/// Nothing in the app answers this yet — a sweep has nobody to ask, and the window's prompt is the
-/// Saves page's work — so it is put together and taken by the fallback below. The fields are what
-/// an answerer needs; see the note on [`share_new_slots`] for what no answer means.
-#[allow(dead_code)]
+/// Answered by the window around a launch ([`crate::launch::Event::NewSlots`]). A sweep has nobody
+/// to ask — see the note on [`share_new_slots`] for what no answer means.
 #[derive(Debug, Clone)]
 pub struct NewSlots {
-    pub game: String,
-    /// Their names as the bank would spell them: `0`, `3`, `auto`.
+    /// Their names as the bank would spell them: `0`, `3`, `auto`. Which game they are of is the
+    /// answerer's to say: it is asked with the rom id, which names the game better than a save's
+    /// file name would.
     pub slots: Vec<String>,
 }
 
@@ -630,7 +629,6 @@ tokio::task_local! {
 }
 
 /// Run `work` with the question put to `ask`.
-#[allow(dead_code)]
 pub async fn with_sharer<F: std::future::Future>(ask: Sharer, work: F) -> F::Output {
     SHARER.scope(ask, work).await
 }
@@ -662,6 +660,39 @@ pub async fn sync(client: &RommClient, conn: &Connection, store: &Path, jobs: Ve
         engine.one(&job.thread, job.key, job.states.as_ref()).await;
         super::progress::step();
     }
+    super::session::prune_backups(&engine.backups);
+    Ok(engine.report)
+}
+
+/// Put one snapshot of a channel's history back on this device — the Saves page's "restore".
+///
+/// The whole snapshot: its save and every state in its bank, because a snapshot is one moment and a
+/// save restored without the states that belonged with it is a moment that never existed.
+///
+/// What is on this device is copied into `save-backups/` before anything is written over, and the
+/// restored snapshot becomes the one this device holds and agrees with. So nothing is pushed here:
+/// the next sync carries on *from* that snapshot, and if the channel has moved on meanwhile that
+/// push is a branch — which is RomM's own answer to going back, and keeps both lines.
+pub async fn restore(
+    client: &RommClient,
+    conn: &Connection,
+    store: &Path,
+    job: &Job,
+    channel_id: &str,
+    snapshot: &Snapshot,
+) -> Result<Report, String> {
+    let _one_at_a_time = super::session::exclusive(store).await?;
+    let mut engine = Engine {
+        client,
+        conn,
+        device: conn.device_id.clone(),
+        memory: Memory::load(store.join(MEMORY_FILE)),
+        backups: store.join("save-backups"),
+        report: Report::default(),
+        sharing: None,
+        bank: None,
+    };
+    engine.restore(&job.thread, job.key, channel_id, snapshot, job.states.as_ref()).await;
     super::session::prune_backups(&engine.backups);
     Ok(engine.report)
 }
@@ -860,7 +891,7 @@ impl Engine<'_> {
         } else if let Some(answer) = agreed.and_then(|a| a.shares_new_slots) {
             answer
         } else {
-            let answer = share_new_slots(name, &unknown).await;
+            let answer = share_new_slots(&unknown).await;
             self.sharing = Some(answer);
             answer
         };
@@ -1233,6 +1264,55 @@ impl Engine<'_> {
                 }
             }
             Err(e) => self.report.fail(Some(rom_id), &name, false, e),
+        }
+    }
+
+    /// Put `snapshot` back on this device — see [`restore`].
+    async fn restore(&mut self, thread: &Thread, key: ChannelKey, channel_id: &str, snapshot: &Snapshot, states: Option<&Here>) {
+        let (rom_id, name) = (thread.rom_id, thread.name.clone());
+        // Every slot the snapshot holds is taken: a restore is the whole moment, not the difference
+        // between two of them. `files` stays empty because nothing is sent — this only comes down.
+        self.bank = states.map(|here| {
+            let slots: BTreeMap<String, String> = snapshot
+                .states
+                .get(&here.core)
+                .map(|slots| slots.iter().filter_map(|(slot, state)| Some((slot.clone(), state.content_hash.clone()?))).collect())
+                .unwrap_or_default();
+            Banked {
+                here: here.clone(),
+                held: slots.clone(),
+                slots: slots.clone(),
+                files: BTreeMap::new(),
+                take: slots,
+                lists_core: false,
+            }
+        });
+        let aside = match thread.held() {
+            // Nothing is written over until this device's own copy is beside it.
+            Ok(Some(_)) => match self.back_up(thread, &name) {
+                Some(kept) => Some(kept),
+                // back_up has already said why, and a restore that cannot keep what it replaces
+                // does not go ahead.
+                None => return,
+            },
+            Ok(None) => None,
+            Err(e) => return self.report.fail(Some(rom_id), &name, false, format!("could not read this device's copy to keep it ({e})")),
+        };
+        self.pull(thread, key, channel_id, Some(snapshot), aside).await;
+        self.take_states(Some(snapshot), &name).await;
+        // `pull` recorded the agreement from the plan, before the states were written. What is on
+        // disk now is what it should say: a slot that did not arrive must not be remembered as
+        // agreed, or the next sync would take this device's silence for the channel's.
+        if let Some(here) = states {
+            let on_disk = states::bank_here(&here.dir, &here.stem).into_iter().map(|(slot, held)| (slot, held.hash)).collect();
+            if let Some(banked) = &mut self.bank
+                && banked.held != on_disk
+            {
+                banked.held = on_disk;
+                if let Ok(Some(packed)) = thread.local() {
+                    self.remember(thread, key, channel_id, snapshot, &packed.hash);
+                }
+            }
         }
     }
 
