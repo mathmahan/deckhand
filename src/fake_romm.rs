@@ -632,6 +632,16 @@ impl Server {
         }
         let id = |text: &str| text.parse::<i64>().unwrap_or_default();
         let (status, value) = match (method, parts.as_slice()) {
+            // What the client reads a server's abilities from. This stand-in is a RomM before save
+            // channels, so it states no `SAVE_SYNC` block — which is how the client tells a server
+            // that has them from one that has not, and so which save engine runs.
+            ("GET", ["api", "heartbeat"]) => (
+                200,
+                json!({
+                    "SYSTEM": { "VERSION": "5.4.0" },
+                    "FILESYSTEM": { "FS_PLATFORMS": [] },
+                }),
+            ),
             ("POST", ["api", "sync", "negotiate"]) => self.negotiate(&json_body()),
             ("POST", ["api", "sync", "sessions", session, "complete"]) => self.complete(id(session), &json_body()),
             ("GET", ["api", "sync", "sessions", session]) => match self.sessions.contains_key(&id(session)) {

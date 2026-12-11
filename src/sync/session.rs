@@ -57,7 +57,7 @@ use std::time::{Duration, SystemTime};
 
 use super::index::{Entry, Index};
 use super::standalone::{self, Bundle};
-use super::units::Unit;
+use super::units::{self, Unit};
 use super::{Choice, Report, hash, names};
 use crate::config::Connection;
 use crate::library::Stamp;
@@ -140,7 +140,7 @@ impl Held {
 }
 
 impl Thread {
-    fn key(&self) -> PathBuf {
+    pub(crate) fn key(&self) -> PathBuf {
         match &self.place {
             Place::File(path) => path.clone(),
             Place::Set(bundle) => bundle.key.clone(),
@@ -235,7 +235,7 @@ impl Thread {
     /// Put `bytes` from RomM — its file `server_name` — in place, made at `made` by RomM's clock,
     /// answering the hash of what is here now — what this device's next sync will read — and the
     /// files it was written to.
-    fn put(&self, bytes: &[u8], made: Option<SystemTime>, server_name: &str) -> Result<(String, Vec<PathBuf>), String> {
+    pub(crate) fn put(&self, bytes: &[u8], made: Option<SystemTime>, server_name: &str) -> Result<(String, Vec<PathBuf>), String> {
         match &self.place {
             Place::File(path) => {
                 super::write_atomic(path, bytes).map_err(|e| e.to_string())?;
@@ -257,8 +257,64 @@ impl Thread {
         }
     }
 
+    /// The save as it is here right now, read once — what a channel push decides from and carries
+    /// in the same breath. None when this device holds none of this game's saves.
+    ///
+    /// [`Thread::held`] answers the same question without the bytes, which is what the slot
+    /// engine's negotiation needs: it states a hash and uploads only what RomM then asks for.
+    pub(crate) fn local(&self) -> Result<Option<units::Packed>, String> {
+        match &self.place {
+            Place::File(path) => match fs::read(path) {
+                Ok(bytes) => {
+                    let hash = hash::file(&bytes);
+                    Ok(Some(units::Packed { bytes, hash, modified: modified(path) }))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(e.to_string()),
+            },
+            Place::Set(bundle) => {
+                let set = standalone::read_set(&bundle.files).map_err(|e| e.to_string())?;
+                if set.is_empty() {
+                    return Ok(None);
+                }
+                let modified = bundle.files.iter().filter_map(|(_, p)| modified(p)).max();
+                let hash = hash::set(&set);
+                let bytes = standalone::pack(&set).map_err(|e| format!("could not zip it ({e})"))?;
+                Ok(Some(units::Packed { bytes, hash, modified }))
+            }
+            Place::Sigil(unit) => unit.content(),
+        }
+    }
+
+    /// How the save travels, as RomM names it, for the `bytes` [`Thread::local`] read.
+    ///
+    /// RomM checks the shape against the bytes — a `SINGLE` save goes raw, a `MULTI` or `FOLDER`
+    /// one as a zip — and refuses a push where the two disagree, so the answer has to describe
+    /// what is actually being sent.
+    ///
+    /// A unit resolved as holding nothing that has since been written has no shape of its own to
+    /// give, and the bytes decide: a zip is read as `MULTI` rather than `FOLDER`, which RomM's own
+    /// check cannot tell apart anyway. Guessing there is better than refusing to sync a save that
+    /// is plainly here.
+    pub(crate) fn shape(&self, bytes: &[u8]) -> crate::romm::models::SaveShape {
+        use crate::romm::models::SaveShape;
+        let zipped = |bytes: &[u8]| if hash::zip_entries(bytes).is_some() { SaveShape::Multi } else { SaveShape::Single };
+        match &self.place {
+            // A battery save is one file, as it is on disk.
+            Place::File(_) => SaveShape::Single,
+            Place::Set(bundle) if bundle.folder => SaveShape::Folder,
+            Place::Set(_) => SaveShape::Multi,
+            Place::Sigil(unit) => match unit.shape {
+                crate::sigil::Shape::Single => SaveShape::Single,
+                crate::sigil::Shape::Multi => SaveShape::Multi,
+                crate::sigil::Shape::Folder => SaveShape::Folder,
+                crate::sigil::Shape::None => zipped(bytes),
+            },
+        }
+    }
+
     /// The local copy as one blob, for `save-backups/`: the file, or the set zipped.
-    fn snapshot(&self) -> Result<Vec<u8>, String> {
+    pub(crate) fn snapshot(&self) -> Result<Vec<u8>, String> {
         match &self.place {
             Place::File(path) => fs::read(path).map_err(|e| e.to_string()),
             Place::Set(bundle) => {

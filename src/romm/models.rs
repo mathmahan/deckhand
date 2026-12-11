@@ -735,6 +735,11 @@ pub struct SaveAsset {
     pub core: Option<String>,
     #[serde(default)]
     pub file_size_bytes: Option<i64>,
+    /// The save channel RomM filed this save under, where it has one. RomM's 5.5 migration tagged
+    /// every legacy save with a channel but put none of them in a snapshot, so a tagged save with
+    /// no snapshot is the progress a channel starts from — see [`crate::sync::channels`].
+    #[serde(default)]
+    pub channel_id: Option<String>,
     /// A save's slot on RomM — `autosave` for the history this app and the Kotlin app write, unless
     /// another client went on in a slot of its own. States carry none; their slot is in their name.
     #[serde(default)]
@@ -1230,8 +1235,12 @@ pub struct Manifest {
     pub channel_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub label: Option<String>,
+    /// Another double option, for the same reason as `save`: RomM reads a *null*
+    /// `expected_current_id` as "this push expects the channel to be empty", and the field being
+    /// *absent* as "use the newest current this device has seen". `None` says nothing, `Some(None)`
+    /// says the channel should be empty, `Some(Some(id))` names the snapshot expected.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub expected_current_id: Option<i64>,
+    pub expected_current_id: Option<Option<i64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_snapshot_id: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]

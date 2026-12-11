@@ -87,6 +87,16 @@ pub struct Unit {
     pub legacy_source: Option<(standalone::Emulator, PathBuf, String)>,
 }
 
+/// A game's saves as they are on this device right now, read in one go: the bytes that would go up,
+/// RomM's hash of them, and when they last changed.
+#[derive(Debug, Clone)]
+pub struct Packed {
+    pub bytes: Vec<u8>,
+    /// RomM's content hash of `bytes` — see [`super::hash::of_upload`].
+    pub hash: String,
+    pub modified: Option<SystemTime>,
+}
+
 impl Unit {
     /// One file, of its own: what the save is keyed on, and the same index entry the engine before
     /// sigil kept for a core's `.srm`.
@@ -133,14 +143,24 @@ impl Unit {
         changed.iter().any(|p| watched.iter().any(|w| p == *w || p.starts_with(w)))
     }
 
-    /// What is here: RomM's hash of the unit, its size, and when its files last changed. None when
-    /// the game has no saves here.
-    pub fn held(&self) -> Result<Option<(String, u64, Option<SystemTime>)>, String> {
+    /// The unit as it is here: its bytes, RomM's hash of them, and when its files last changed.
+    /// None when the game has no saves here.
+    ///
+    /// One sigil collect answers all three, which is why [`Unit::held`] and [`Unit::body`] both go
+    /// through it: a caller that wants the hash *and* the bytes — a channel push decides from the
+    /// one and carries the other — would otherwise pack the game's saves twice.
+    pub fn content(&self) -> Result<Option<Packed>, String> {
         let unit = self.request.collect(None).map_err(|e| e.to_string())?;
         let Some(data) = unit.data else { return Ok(None) };
         let files = if self.members.is_empty() { &self.shared } else { &self.members };
         let modified = files.iter().filter_map(|p| fs::metadata(p).and_then(|m| m.modified()).ok()).max();
-        Ok(Some((unit.content_hash, data.len() as u64, modified)))
+        Ok(Some(Packed { bytes: data, hash: unit.content_hash, modified }))
+    }
+
+    /// What is here: RomM's hash of the unit, its size, and when its files last changed. None when
+    /// the game has no saves here.
+    pub fn held(&self) -> Result<Option<(String, u64, Option<SystemTime>)>, String> {
+        Ok(self.content()?.map(|packed| (packed.hash, packed.bytes.len() as u64, packed.modified)))
     }
 
     /// RomM's hash of the save's one file as it is on disk, for a unit that is one — see
@@ -151,9 +171,8 @@ impl Unit {
 
     /// The unit as it goes up, and RomM's hash of it.
     pub fn body(&self) -> Result<(Vec<u8>, String), String> {
-        let unit = self.request.collect(None).map_err(|e| e.to_string())?;
-        let data = unit.data.ok_or("there is nothing here to send")?;
-        Ok((data, unit.content_hash))
+        let packed = self.content()?.ok_or("there is nothing here to send")?;
+        Ok((packed.bytes, packed.hash))
     }
 
     /// Put `bytes` — RomM's `server_name`, made at `made` — in place of the game's saves here,

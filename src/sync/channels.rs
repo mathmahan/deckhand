@@ -30,9 +30,12 @@ use sha2::{Digest as _, Sha256};
 use serde::{Deserialize, Serialize};
 
 use crate::library::Stamp;
+use super::session::Thread;
+use super::{Choice, Report, describe, names};
+use crate::config::Connection;
 use crate::romm::client::{Part, PushedSnapshot};
-use crate::romm::models::{Channel, Manifest, SaveFormat, SaveShape, Snapshot};
-use crate::romm::ApiError;
+use crate::romm::models::{Channel, ChannelKey, ConflictReason, Manifest, SaveEntry, SaveFormat, SaveShape, Snapshot};
+use crate::romm::{ApiError, RommClient};
 
 /// The save of a resolved snapshot, by the hash of its bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -366,14 +369,6 @@ impl Memory {
         self.write()
     }
 
-    /// Forget `save` — it is gone from this device.
-    pub fn remove(&mut self, save: &Path) -> std::io::Result<()> {
-        if self.entries.remove(&memory_key(save)).is_none() {
-            return Ok(());
-        }
-        self.write()
-    }
-
     fn write(&self) -> std::io::Result<()> {
         let json = serde_json::to_vec_pretty(&self.entries).map_err(std::io::Error::other)?;
         super::write_atomic(&self.file, &json)
@@ -450,6 +445,413 @@ where
             format!("RomM did not accept the content it asked for ({}).", again.join(", ")),
         )),
         settled => Ok(settled),
+    }
+}
+
+/// Bring each of `threads` into step with its save channel, saves only.
+///
+/// Each thread is one game's save and where it lives here; its [`ChannelKey`] is what RomM files
+/// the channel under, which [`crate::romm::models::RomDetail::channel_key`] resolves from the
+/// game's files. `store` is where the agreements and the copies of overwritten saves are kept.
+///
+/// Save states still go through [`super::states`]: moving them into the snapshot bank is its own
+/// step, and a half-moved bank would drop slots. Play sessions are not closed here either — this
+/// engine opens no RomM sync session — so the caller posts them, as it already does for a sync that
+/// recorded none.
+pub async fn sync(
+    client: &RommClient,
+    conn: &Connection,
+    store: &Path,
+    threads: Vec<(Thread, ChannelKey)>,
+) -> Result<Report, String> {
+    let mut engine = Engine {
+        client,
+        conn,
+        device: conn.device_id.clone(),
+        memory: Memory::load(store.join(MEMORY_FILE)),
+        backups: store.join("save-backups"),
+        report: Report::default(),
+    };
+    super::progress::begin(threads.len());
+    for (thread, key) in threads {
+        super::progress::at(thread.rom_id);
+        engine.one(&thread, key).await;
+        super::progress::step();
+    }
+    super::session::prune_backups(&engine.backups);
+    Ok(engine.report)
+}
+
+/// Where the channel agreements live, beside the slot engine's own indexes.
+pub const MEMORY_FILE: &str = "channel-index.json";
+
+/// One run of the channel engine.
+struct Engine<'a> {
+    client: &'a RommClient,
+    conn: &'a Connection,
+    /// RomM's id for this device. Without one a snapshot cannot be recorded as held here, so a
+    /// pull says so rather than claiming the channel silently.
+    device: Option<String>,
+    memory: Memory,
+    backups: PathBuf,
+    report: Report,
+}
+
+impl Engine<'_> {
+    /// One game's save.
+    async fn one(&mut self, thread: &Thread, key: ChannelKey) {
+        let (rom_id, name) = (thread.rom_id, thread.name.clone());
+        let local = match thread.local() {
+            Ok(local) => local,
+            Err(e) => return self.report.fail(Some(rom_id), &name, false, e),
+        };
+        let channels = match self.client.fetch_channels(self.conn, key).await {
+            Ok(channels) => channels,
+            Err(e) => return self.report.fail(Some(rom_id), &name, false, describe(&e)),
+        };
+        let remembered = self
+            .memory
+            .get(&thread.key())
+            .and_then(|a| a.channel_for(rom_id, thread.stamp.as_ref(), self.device.as_deref()))
+            .map(str::to_string);
+        let Some(mut channel) = pick(&channels, remembered.as_deref()).cloned() else {
+            // No channel of this user's to sync. A push makes `default`; with nothing to push
+            // there is nothing to say — a game nobody has saved is not news.
+            if let Some(packed) = &local {
+                self.push(thread, key, None, packed, false).await;
+            }
+            return;
+        };
+
+        // An empty channel whose game RomM already holds a save for starts from that save, before
+        // anything of this device's is pushed over it.
+        if channel.current.is_none()
+            && let Some(seeded) = self.seed(&channel, rom_id, &name).await
+        {
+            channel.current = Some(seeded);
+        }
+
+        let agreed = self
+            .memory
+            .get(&thread.key())
+            .filter(|a| a.is_about(rom_id, thread.stamp.as_ref(), self.device.as_deref(), &channel.id))
+            .cloned();
+        let current = channel.current.clone();
+        let parent = current.as_ref().map(Content::of);
+        let mine = local.as_ref().and_then(|packed| self.intent(thread, key, &channel, packed, parent.as_ref()));
+
+        let standing = Standing {
+            mine: mine.as_ref().map(|(_, content)| content),
+            hash: local.as_ref().map(|packed| packed.hash.as_str()),
+            agreed: agreed.as_ref(),
+            current: current.as_ref(),
+        };
+        match standing.plan() {
+            Plan::Nothing => {}
+            Plan::InSync => {
+                if let (Some(packed), Some(current)) = (&local, &current) {
+                    self.remember(thread, &channel, current, &packed.hash);
+                }
+                self.report.agreed(Some(rom_id), &name, false);
+            }
+            Plan::Push => {
+                let packed = local.as_ref().expect("a push has something to push");
+                self.push(thread, key, Some(&channel), packed, false).await;
+            }
+            Plan::Pull => self.pull(thread, &channel, current.as_ref(), None).await,
+            Plan::Conflict => self.settle(thread, key, &channel, current.as_ref(), local.as_ref()).await,
+        }
+    }
+
+    /// The manifest a push from here would send, and the snapshot it would make — None when the
+    /// save has no shape to declare, which is a unit sigil has not read.
+    fn intent(
+        &self,
+        thread: &Thread,
+        key: ChannelKey,
+        channel: &Channel,
+        packed: &super::units::Packed,
+        parent: Option<&Content>,
+    ) -> Option<(Manifest, Content)> {
+        // Only a save the server is to copy has no answer here, and a push from this device never
+        // names one.
+        let manifest = self.manifest(thread, key, Some(channel), packed);
+        resolve(&manifest, parent).map(|content| (manifest, content))
+    }
+
+    /// The manifest for pushing what is here into `channel`.
+    ///
+    /// `channel` is None for a game with no channel of this user's, where RomM makes `default` from
+    /// the key and the label. The expectation is always stated: left out, RomM would judge the push
+    /// against whatever current this device was last *shown*, which a listing can move.
+    fn manifest(&self, thread: &Thread, key: ChannelKey, channel: Option<&Channel>, packed: &super::units::Packed) -> Manifest {
+        let shape = thread.shape(&packed.bytes);
+        let mut manifest = Manifest {
+            save: Some(Some(SaveEntry::by_hash(packed.hash.clone(), shape, SaveFormat::Native))),
+            emulator: Some(thread.emulator.clone()),
+            ..Manifest::default()
+        };
+        match key {
+            ChannelKey::RomFile(id) => manifest.rom_file_id = Some(id),
+            ChannelKey::PhysicalGame(id) => manifest.rom_id = Some(id),
+        }
+        match channel {
+            Some(channel) => {
+                manifest.channel_id = Some(channel.id.clone());
+                manifest.expected_current_id = Some(channel.current.as_ref().map(|c| c.id));
+            }
+            None => {
+                manifest.label = Some(DEFAULT_LABEL.to_string());
+                manifest.expected_current_id = Some(None);
+            }
+        }
+        manifest
+    }
+
+    /// Give an empty channel its first snapshot from a save RomM already holds for it, answering
+    /// that snapshot.
+    ///
+    /// RomM's 5.5 migration filed every legacy save under a channel but put none of them in a
+    /// snapshot, so on a server that has just upgraded *every* channel starts empty with its
+    /// game's save sitting beside it. A push that ignored that save would make this device's copy
+    /// the channel's first snapshot, and the progress RomM was holding would be invisible to every
+    /// decision after — not lost, but never seen. Seeding puts it in the channel first, so the
+    /// ordinary rules weigh this device's copy against it.
+    ///
+    /// The save is adopted by `copy_of`, so no bytes travel and RomM keeps one row rather than a
+    /// copy of it. None when RomM holds no such save, which is every channel after the first time.
+    async fn seed(&mut self, channel: &Channel, rom_id: i64, name: &str) -> Option<Snapshot> {
+        let saves = match self.client.fetch_saves(self.conn, Some(rom_id)).await {
+            Ok(saves) => saves,
+            // Not a failure of the sync: without the seed the push below still goes, and the
+            // untouched save stays on RomM.
+            Err(e) => {
+                self.report.notes.push(format!("{name}: could not look for a save to start its channel from ({})", describe(&e)));
+                return None;
+            }
+        };
+        let newest = saves
+            .iter()
+            .filter(|s| s.channel_id.as_deref() == Some(channel.id.as_str()))
+            .max_by_key(|s| (s.updated_at.as_deref().and_then(names::parse_timestamp), s.id))?;
+        let manifest = Manifest {
+            channel_id: Some(channel.id.clone()),
+            expected_current_id: Some(None),
+            save: Some(Some(SaveEntry::copied_from(newest.id))),
+            emulator: newest.emulator.clone(),
+            ..Manifest::default()
+        };
+        match self.client.push_snapshot(self.conn, &manifest, Vec::new()).await {
+            Ok(PushedSnapshot::Created(snapshot) | PushedSnapshot::Unchanged(snapshot)) => {
+                self.report.notes.push(format!("{name}: its channel starts from the save RomM already had"));
+                Some(*snapshot)
+            }
+            // Something else filled the channel first, which is the state this was reaching for.
+            Ok(PushedSnapshot::Branched(conflict)) => conflict.current,
+            Ok(_) => None,
+            Err(e) => {
+                self.report.notes.push(format!("{name}: could not start its channel from the save RomM had ({})", describe(&e)));
+                None
+            }
+        }
+    }
+
+    /// Send what is here.
+    /// `settling` says this push is one side of a conflict being kept, which is reported as the
+    /// settlement it is rather than as an ordinary push.
+    async fn push(&mut self, thread: &Thread, key: ChannelKey, channel: Option<&Channel>, packed: &super::units::Packed, settling: bool) {
+        let (rom_id, name) = (thread.rom_id, thread.name.clone());
+        let shape = thread.shape(&packed.bytes);
+        let manifest = self.manifest(thread, key, channel, packed);
+        // RomM checks the shape against the bytes and refuses a push where they disagree. Checking
+        // here costs nothing and saves sending the save to be told so.
+        let zipped = super::hash::zip_entries(&packed.bytes).is_some();
+        if zipped != (shape != SaveShape::Single) {
+            let said = if zipped { "a zip" } else { "one file" };
+            return self.report.fail(
+                Some(rom_id),
+                &name,
+                false,
+                format!("it is packed as {said}, which is not what a {} save is", shape.as_str()),
+            );
+        }
+
+        let (client, conn) = (self.client, self.conn);
+        let parts = [Part::save(name.clone(), packed.bytes.clone())];
+        match offer(&parts, |carried| client.push_snapshot(conn, &manifest, carried)).await {
+            Ok(PushedSnapshot::Created(snapshot)) => {
+                self.keep(thread, &snapshot, &packed.hash);
+                if settling {
+                    let said = format!("{name}: kept this device's copy; RomM keeps the other");
+                    self.report.settled(Some(rom_id), &name, false, true, None, said);
+                } else {
+                    self.report.up(Some(rom_id), &name, false);
+                }
+            }
+            Ok(PushedSnapshot::Unchanged(snapshot)) => {
+                self.keep(thread, &snapshot, &packed.hash);
+                self.report.agreed(Some(rom_id), &name, false);
+            }
+            // The channel moved on while this push was being built. RomM kept the push as a branch,
+            // so nothing is lost — settling it is the next step's work.
+            Ok(PushedSnapshot::Branched(conflict)) => {
+                let moved = match conflict.reason() {
+                    ConflictReason::MovedFromOlder => "it was built on a snapshot older than the one this device last saw",
+                    _ => "the channel moved on while this was being sent",
+                };
+                self.report.fail(
+                    Some(rom_id),
+                    &name,
+                    false,
+                    format!("{moved}, so RomM kept this device's copy beside the channel rather than over it"),
+                );
+            }
+            Ok(PushedSnapshot::HardcoreDowngrade) => self.report.fail(
+                Some(rom_id),
+                &name,
+                false,
+                "the channel holds a hardcore run, and replacing one of those is not a sync's call",
+            ),
+            // `offer` turns a second request for content into an error, so this cannot be reached
+            // by a well-behaved server; it is reported rather than retried.
+            Ok(PushedSnapshot::Missing(wanted)) => {
+                self.report.fail(Some(rom_id), &name, false, format!("RomM kept asking for {}", wanted.join(", ")))
+            }
+            Err(e) => self.report.fail(Some(rom_id), &name, false, describe(&e)),
+        }
+    }
+
+    /// Take the channel's current snapshot. `aside` is where this device's copy went, when it held
+    /// progress of its own.
+    ///
+    /// Nothing is set aside for a plain pull, and nothing needs to be: [`Plan::Pull`] is only
+    /// reached with a local save when this device's copy is the very content both sides last
+    /// agreed on, which the channel holds a snapshot of. A copy that had moved on would have been
+    /// a [`Plan::Conflict`] instead, and that goes through [`Engine::settle`], which keeps it
+    /// first. On a device with no save at all there is nothing to keep.
+    async fn pull(&mut self, thread: &Thread, channel: &Channel, current: Option<&Snapshot>, aside: Option<PathBuf>) {
+        let (rom_id, name) = (thread.rom_id, thread.name.clone());
+        let Some(current) = current else { return };
+        let Some(save) = current.save.as_ref() else {
+            return self.report.left(Some(rom_id), &name, false, "the channel's newest snapshot holds no save".into());
+        };
+        let bytes = match self.client.download_snapshot_save(self.conn, save).await {
+            Ok(bytes) => bytes,
+            Err(e) => return self.report.fail(Some(rom_id), &name, false, describe(&e)),
+        };
+        // What arrived is checked against what RomM said it is before it goes over anything.
+        if let Some(expected) = save.content_hash.as_deref()
+            && super::hash::of_upload(&bytes) != expected
+        {
+            return self.report.fail(Some(rom_id), &name, false, "what arrived from RomM is not what it described");
+        }
+        let made = current.created_at.as_deref().and_then(names::parse_timestamp);
+        let server_name = save.file_name.as_deref().unwrap_or(&name);
+        match thread.put(&bytes, made, server_name) {
+            Ok((here, written)) => {
+                self.report.written.extend(written);
+                self.remember(thread, channel, current, &here);
+                self.hold(current.id, &name).await;
+                match aside {
+                    Some(kept) => {
+                        let said = format!("{name}: kept RomM's copy; this device's is at {}", kept.display());
+                        self.report.settled(Some(rom_id), &name, false, false, Some(kept), said);
+                    }
+                    None => self.report.down(Some(rom_id), &name, false),
+                }
+            }
+            Err(e) => self.report.fail(Some(rom_id), &name, false, e),
+        }
+    }
+
+    /// Both sides moved since they last agreed. Whoever is asked decides; nothing is lost either
+    /// way — RomM keeps its copy in the channel's history, and this device's goes to `save-backups/`
+    /// before RomM's is written over it.
+    async fn settle(
+        &mut self,
+        thread: &Thread,
+        key: ChannelKey,
+        channel: &Channel,
+        current: Option<&Snapshot>,
+        local: Option<&super::units::Packed>,
+    ) {
+        let name = thread.name.clone();
+        let Some(packed) = local else { return };
+        let remote_time = current.and_then(|c| c.created_at.as_deref()).and_then(names::parse_timestamp);
+        if super::choose(&name, packed.modified, remote_time, packed.bytes.len() as u64).await == Choice::Remote {
+            // The local copy holds progress the channel has never seen, so it is set aside first.
+            let Some(kept) = self.back_up(thread, &name) else { return };
+            self.pull(thread, channel, current, Some(kept)).await;
+        } else {
+            self.push(thread, key, Some(channel), packed, true).await;
+        }
+    }
+
+    /// Tell RomM this device plays from `snapshot`, which is what applying a download means.
+    async fn hold(&mut self, snapshot_id: i64, name: &str) {
+        let Some(device) = self.device.clone() else {
+            self.report.notes.push(format!("{name}: this install is not registered with RomM, so RomM does not record it as holding this save"));
+            return;
+        };
+        if let Err(e) = self.client.fetch_snapshot(self.conn, snapshot_id, Some(&device)).await {
+            // The sync stands; only RomM's record of who holds what is behind, which the next one
+            // brings up to date.
+            self.report.notes.push(format!("{name}: synced, but RomM was not told this device holds it ({})", describe(&e)));
+        }
+    }
+
+    /// Copy what is here into the backups folder before anything is written over it.
+    fn back_up(&mut self, thread: &Thread, name: &str) -> Option<PathBuf> {
+        let bytes = match thread.snapshot() {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                self.report.fail(Some(thread.rom_id), name, false, format!("could not read this device's copy to keep it ({e})"));
+                return None;
+            }
+        };
+        match super::session::back_up(&self.backups, name, &bytes) {
+            Ok(kept) => Some(kept),
+            // Without the copy the overwrite would lose the only one, so it does not happen.
+            Err(e) => {
+                self.report.fail(Some(thread.rom_id), name, false, format!("could not keep a copy of this device's save ({e})"));
+                None
+            }
+        }
+    }
+
+    /// Record the agreement a push reached, taking the channel from the snapshot RomM answered with
+    /// — which is the one it made where this device asked for none.
+    fn keep(&mut self, thread: &Thread, snapshot: &Snapshot, hash: &str) {
+        let agreed = Agreed {
+            rom_id: thread.rom_id,
+            channel_id: snapshot.channel_id.clone().unwrap_or_default(),
+            snapshot_id: snapshot.id,
+            digest: snapshot.digest.clone(),
+            hash: hash.to_string(),
+            stamp: thread.stamp.clone(),
+            device: self.device.clone(),
+        };
+        self.write(thread, agreed);
+    }
+
+    /// Record the agreement a pull or an unchanged sweep reached.
+    fn remember(&mut self, thread: &Thread, channel: &Channel, snapshot: &Snapshot, hash: &str) {
+        let agreed = Agreed {
+            rom_id: thread.rom_id,
+            channel_id: channel.id.clone(),
+            snapshot_id: snapshot.id,
+            digest: snapshot.digest.clone(),
+            hash: hash.to_string(),
+            stamp: thread.stamp.clone(),
+            device: self.device.clone(),
+        };
+        self.write(thread, agreed);
+    }
+
+    fn write(&mut self, thread: &Thread, agreed: Agreed) {
+        if let Err(e) = self.memory.set(&thread.key(), agreed) {
+            self.report.notes.push(format!("{}: synced, but could not record it ({e})", thread.name));
+        }
     }
 }
 
@@ -760,13 +1162,10 @@ mod tests {
         memory.set(&here, agreed(&"1".repeat(32), 5)).expect("written");
         memory.set(&there, agreed(&"2".repeat(32), 6)).expect("written");
 
-        let reloaded = Memory::load(file.clone());
+        let reloaded = Memory::load(file);
         assert_eq!(reloaded.get(&here).map(|a| a.snapshot_id), Some(5));
         assert_eq!(reloaded.get(&there).map(|a| a.snapshot_id), Some(6), "one save's agreement is not the other's");
-
-        let mut memory = Memory::load(file.clone());
-        memory.remove(&here).expect("removed");
-        assert!(Memory::load(file).get(&here).is_none());
+        assert!(reloaded.get(&dir.join("c").join("game.srm")).is_none(), "and a save with no agreement has none");
         let _ = fs::remove_dir_all(&dir);
     }
 

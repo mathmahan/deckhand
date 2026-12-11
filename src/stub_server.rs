@@ -35,7 +35,14 @@ pub async fn start_bytes(routes: Vec<(&'static str, u16, Vec<u8>)>) -> String {
     serve(routes).await.0
 }
 
-async fn serve(routes: Vec<(&'static str, u16, Vec<u8>)>) -> (String, Requests) {
+/// What a RomM before save channels answers `GET /api/heartbeat` with: no `SAVE_SYNC` block, which
+/// is how the client tells a server that has channels from one that has not. Served unless a test's
+/// own routes name the heartbeat first, so every stub is a pre-channels server by default and a
+/// test for the channel engine says so by serving its own.
+const PRE_CHANNELS_HEARTBEAT: &str = r#"{"SYSTEM":{"VERSION":"5.4.0"},"FILESYSTEM":{"FS_PLATFORMS":[]}}"#;
+
+async fn serve(mut routes: Vec<(&'static str, u16, Vec<u8>)>) -> (String, Requests) {
+    routes.push(("GET /api/heartbeat", 200, PRE_CHANNELS_HEARTBEAT.as_bytes().to_vec()));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind an ephemeral port");
     let addr = listener.local_addr().expect("the bound address");
     let routes = Arc::new(routes);

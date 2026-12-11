@@ -33,9 +33,6 @@
 
 mod index;
 pub(crate) mod names;
-// Until the channel engine calls it, nothing here has a caller outside its own tests. The engine
-// lands in step 3 of the save-channels work and takes this off with it.
-#[allow(dead_code)]
 pub mod channels;
 pub mod device;
 pub mod hash;
@@ -102,7 +99,7 @@ pub async fn with_resolver<F: std::future::Future>(resolver: Resolver, work: F) 
 
 /// Decide a conflict: the resolver in scope if there is one, else the newer side. Unknown times keep
 /// this device's — RomM holds the other in its history regardless.
-async fn choose(name: &str, local_time: Option<SystemTime>, remote_time: Option<SystemTime>, local_bytes: u64) -> Choice {
+pub(crate) async fn choose(name: &str, local_time: Option<SystemTime>, remote_time: Option<SystemTime>, local_bytes: u64) -> Choice {
     let newer = if matches!((remote_time, local_time), (Some(r), Some(l)) if r > l) { Choice::Remote } else { Choice::Local };
     let conflict = Conflict { name: name.to_string(), local_time, remote_time, local_bytes, newer };
     match RESOLVER.try_with(|r| r.clone()) {
@@ -874,13 +871,20 @@ pub async fn sync_rom(
             (launched(&saves).map(|save| retroarch_thread(rom_id, stamp.cloned(), save)).into_iter().collect(), folder.to_path_buf())
         }
     };
-    let mut report = match session::sync(client, connection, store, threads, &[rom_id], plays, &|_| None).await? {
-        Outcome::Done(report) => Report { folder: folder.clone(), ..*report },
-        Outcome::Unsupported(why) => {
-            let mut report = legacy_rom(client, connection, store, &folder, &saves, rom_id, stamp).await?;
-            report.notes.push(format!("synced without a RomM sync session: {why}"));
-            report
+    let mut report = match save_route(client, connection, rom_id).await? {
+        // RomM 5.5: the game's save is a channel's newest snapshot — see [`channels`].
+        Some(key) => {
+            let of_channel = threads.into_iter().map(|thread| (thread, key)).collect();
+            Report { folder: folder.clone(), ..channels::sync(client, connection, store, of_channel).await? }
         }
+        None => match session::sync(client, connection, store, threads, &[rom_id], plays, &|_| None).await? {
+            Outcome::Done(report) => Report { folder: folder.clone(), ..*report },
+            Outcome::Unsupported(why) => {
+                let mut report = legacy_rom(client, connection, store, &folder, &saves, rom_id, stamp).await?;
+                report.notes.push(format!("synced without a RomM sync session: {why}"));
+                report
+            }
+        },
     };
     report.notes.extend(notes);
     if saves.existing.is_empty() && saves.target.is_none() && !std::mem::take(&mut report.homeless).is_empty() {
@@ -902,6 +906,41 @@ pub async fn sync_rom(
         (_, None) => {}
     }
     Ok(report)
+}
+
+/// Which engine this RomM's saves go through, and the channel key for the game `rom_id` when it is
+/// the channel engine.
+///
+/// `Some(key)` is RomM 5.5 or later, where a game's save is a channel's newest snapshot. `None` is
+/// a server before that, which keeps the slot engine — step 8 of the save-channels work retires it,
+/// and until then a 5.4 server syncs exactly as it did.
+///
+/// The key is the game's as RomM files it: one of its files, chosen by RomM's own rule, or the game
+/// itself for a physical one — see [`crate::romm::models::RomDetail::channel_key`]. A game RomM
+/// holds no file for and does not call physical has nowhere to hang a channel, which is a failure
+/// rather than a reason to fall back: the slot engine would write a save outside every channel, and
+/// the channel engine would never see it.
+///
+/// One `GET /api/roms/{id}` per sync, which a launch can afford. A whole-device sweep cannot — it
+/// would be one per game — so it still goes through the slot engine; it joins this one by taking
+/// the channel from [`channels::Agreed`] where a game has synced before, and asking only for the
+/// games that have not.
+async fn save_route(client: &RommClient, conn: &Connection, rom_id: i64) -> Result<Option<crate::romm::models::ChannelKey>, String> {
+    if client
+        .save_sync(conn)
+        .await
+        .map_err(|e| format!("Could not ask RomM what its save sync can do: {}", describe(&e)))?
+        .is_none()
+    {
+        return Ok(None);
+    }
+    client
+        .fetch_rom_detail(conn, rom_id)
+        .await
+        .map_err(|e| format!("Could not read the game on RomM: {}", describe(&e)))?
+        .channel_key()
+        .map(Some)
+        .ok_or_else(|| "RomM holds no file of this game for its save channel to hang off".to_string())
 }
 
 /// The save a launch syncs: the file the core about to run reads, when it is on disk; else the one
@@ -1283,7 +1322,7 @@ fn keys(stem: &str) -> [String; 3] {
 ///
 /// The client's messages are written for pairing, where a 404 means a stale code; here it means
 /// RomM refused this save, and saying anything about pairing would send the user the wrong way.
-fn describe(error: &ApiError) -> String {
+pub(crate) fn describe(error: &ApiError) -> String {
     match error.status {
         400 | 404 | 422 => format!("RomM refused it (HTTP {})", error.status),
         _ => error.message.clone(),
@@ -1982,5 +2021,182 @@ mod tests {
         let device = Device::sorted("not-in-library");
         let error = device.launch("http://127.0.0.1:9".into(), "snes/Homebrew Thing.sfc", Some("snes9x")).await;
         assert!(error.unwrap_err().contains("not in the library"));
+    }
+
+    /// What a RomM with save channels answers the heartbeat with. The `SAVE_SYNC` block's presence
+    /// is the whole test — RomM 5.5 reports it and nothing before it does — so a stub that serves
+    /// this is a server whose saves go through [`channels`], and one that does not is a server
+    /// whose saves go through the slot engine.
+    const CHANNEL_HEARTBEAT: &str =
+        r#"{"SYSTEM":{"VERSION":"5.5.2"},"SAVE_SYNC":{"SNAPSHOT_RETENTION":10,"SNAPSHOT_BRANCH_LIFETIME_DAYS":30}}"#;
+
+    /// The game as `GET /api/roms/{id}` gives it: one file, which is what its channel hangs off.
+    fn rom_with_one_file() -> String {
+        serde_json::json!({
+            "id": 1,
+            "files": [{ "id": 7, "file_name": format!("{CHRONO}.sfc"), "category": "game" }],
+        })
+        .to_string()
+    }
+
+    /// A snapshot holding `bytes` as its save, as RomM describes one.
+    fn server_snapshot(id: i64, bytes: &str) -> String {
+        serde_json::json!({
+            "id": id,
+            "digest": format!("sha256:{id}"),
+            "kind": "channel",
+            "channel_id": "01a265ed-0000-7000-8000-000000000001",
+            "created_at": "2026-07-01T10:00:00+00:00",
+            "save": {
+                "id": 5,
+                "file_name": format!("{CHRONO} [2026-07-01_10-00-00-000].srm"),
+                "file_size_bytes": bytes.len(),
+                "content_hash": hash::file(bytes.as_bytes()),
+                "shape": "SINGLE",
+                "format": "native",
+                "download_path": "/api/saves/5/content",
+            },
+            "states": {},
+        })
+        .to_string()
+    }
+
+    fn as_device(host: String, device: &str) -> Connection {
+        Connection { device_id: Some(device.to_string()), ..connection(host) }
+    }
+
+    /// [`Device::launch`] against a server with save channels, as this device.
+    async fn launch_as(device: &Device, conn: &Connection, core: Option<&str>) -> Result<Report, String> {
+        let install = retroarch::read(&device.root.join("ra/retroarch.cfg")).unwrap();
+        let rom = device.root.join("roms").join(format!("snes/{CHRONO}.sfc"));
+        sync_game(&RommClient::new().unwrap(), conn, &install, &chrono(), &device.store(), &rom, core, Vec::new()).await
+    }
+
+    #[tokio::test]
+    async fn on_a_server_with_channels_a_new_save_goes_up_as_a_snapshot_and_not_as_a_slot_version() {
+        let device = Device::sorted("channel-push");
+        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{CHRONO}.srm"));
+        fs::create_dir_all(save.parent().unwrap()).unwrap();
+        fs::write(&save, "progress").unwrap();
+
+        let (host, requests) = stub_server::start_recording(vec![
+            ("GET /api/heartbeat", 200, CHANNEL_HEARTBEAT.into()),
+            ("GET /api/roms/", 200, rom_with_one_file()),
+            // No channel yet, so the push names the key and the label and RomM makes `default`.
+            ("GET /api/channels", 200, "[]".into()),
+            ("POST /api/snapshots", 201, server_snapshot(1, "progress")),
+            ("GET /api/states", 200, "[]".into()),
+        ])
+        .await;
+        let conn = as_device(host, "this-deck");
+        let report = launch_as(&device, &conn, Some("snes9x")).await.unwrap();
+
+        assert_eq!(report.pushed, vec![format!("{CHRONO}.srm")], "{report:?}");
+        let asked = requests.lock().unwrap().clone();
+        assert!(asked.iter().any(|r| r.starts_with("POST /api/snapshots")), "{asked:?}");
+        assert!(
+            !asked.iter().any(|r| r.starts_with("POST /api/saves")),
+            "the slot engine's upload is not used on a server with channels: {asked:?}"
+        );
+
+        // The agreement is kept against the channel RomM answered with, not against a slot.
+        let agreed = channels::Memory::load(device.store().join(channels::MEMORY_FILE));
+        let kept = agreed.get(&save).expect("an agreement for the save");
+        assert_eq!((kept.snapshot_id, kept.channel_id.as_str()), (1, "01a265ed-0000-7000-8000-000000000001"));
+        assert_eq!(kept.hash, hash::file(b"progress"), "and against the content that went up");
+    }
+
+    #[tokio::test]
+    async fn a_channels_snapshot_comes_down_to_where_the_core_will_read_it_and_romm_is_told_so() {
+        // A device that has never had this save: the channel's current is what it takes.
+        let device = Device::sorted("channel-pull");
+        let channel = serde_json::json!([{
+            "id": "01a265ed-0000-7000-8000-000000000001",
+            "label": "default",
+            "is_own": true,
+            "current_snapshot_id": 9,
+            "rom_file_id": 7,
+            "snapshot_count": 1,
+            "current": serde_json::from_str::<serde_json::Value>(&server_snapshot(9, "progress from the other device")).unwrap(),
+        }])
+        .to_string();
+
+        let (host, requests) = stub_server::start_recording(vec![
+            ("GET /api/heartbeat", 200, CHANNEL_HEARTBEAT.into()),
+            ("GET /api/roms/", 200, rom_with_one_file()),
+            ("GET /api/channels", 200, channel),
+            // Ahead of any other `/api/saves` route, which this prefix would otherwise match.
+            ("GET /api/saves/5/content", 200, "progress from the other device".into()),
+            ("GET /api/snapshots/9", 200, server_snapshot(9, "progress from the other device")),
+            ("GET /api/states", 200, "[]".into()),
+        ])
+        .await;
+        let conn = as_device(host, "this-deck");
+        let report = launch_as(&device, &conn, Some("snes9x")).await.unwrap();
+
+        assert_eq!(report.pulled, vec![format!("{CHRONO}.srm")], "{report:?}");
+        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{CHRONO}.srm"));
+        assert_eq!(fs::read_to_string(&save).unwrap(), "progress from the other device");
+
+        let asked = requests.lock().unwrap().clone();
+        assert!(
+            asked.iter().any(|r| r.contains("/api/snapshots/9") && r.contains("hold=true") && r.contains("device_id=this-deck")),
+            "applying a snapshot records this device as playing from it: {asked:?}"
+        );
+        let agreed = channels::Memory::load(device.store().join(channels::MEMORY_FILE));
+        assert_eq!(agreed.get(&save).expect("an agreement").snapshot_id, 9);
+    }
+
+    #[tokio::test]
+    async fn an_empty_channel_starts_from_the_save_romm_already_held_rather_than_from_this_device() {
+        // What every channel looks like on a server that has just migrated: filed against the
+        // game's save, but holding no snapshot of it. This device's copy must not become the
+        // channel's first snapshot without that save being in it.
+        let device = Device::sorted("channel-seed");
+        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{CHRONO}.srm"));
+        fs::create_dir_all(save.parent().unwrap()).unwrap();
+        fs::write(&save, "progress made here").unwrap();
+
+        let empty = serde_json::json!([{
+            "id": "01a265ed-0000-7000-8000-000000000001",
+            "label": "default",
+            "is_own": true,
+            "current_snapshot_id": null,
+            "rom_file_id": 7,
+            "snapshot_count": 0,
+            "current": null,
+        }])
+        .to_string();
+        let migrated = serde_json::json!([{
+            "id": 11,
+            "rom_id": 1,
+            "file_name": format!("{CHRONO} [2026-07-01_10-00-00].srm"),
+            "emulator": "snes9x",
+            "updated_at": "2026-07-01T10:00:00Z",
+            "channel_id": "01a265ed-0000-7000-8000-000000000001",
+        }])
+        .to_string();
+
+        let (host, requests) = stub_server::start_recording(vec![
+            ("GET /api/heartbeat", 200, CHANNEL_HEARTBEAT.into()),
+            ("GET /api/roms/", 200, rom_with_one_file()),
+            ("GET /api/channels", 200, empty),
+            ("GET /api/saves/5/content", 200, "progress from the other device".into()),
+            ("GET /api/saves", 200, migrated),
+            ("POST /api/snapshots", 201, server_snapshot(9, "progress from the other device")),
+            ("GET /api/snapshots/9", 200, server_snapshot(9, "progress from the other device")),
+            ("GET /api/states", 200, "[]".into()),
+        ])
+        .await;
+        let conn = as_device(host, "this-deck");
+        let report = launch_as(&device, &conn, Some("snes9x")).await.unwrap();
+
+        let asked = requests.lock().unwrap().clone();
+        let pushes: Vec<&String> = asked.iter().filter(|r| r.starts_with("POST /api/snapshots")).collect();
+        assert!(!pushes.is_empty(), "the channel is seeded from the save RomM held: {asked:?}");
+        assert!(
+            report.notes.iter().any(|n| n.contains("starts from the save RomM already had")),
+            "and says so: {report:?}"
+        );
     }
 }

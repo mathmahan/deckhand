@@ -1093,6 +1093,21 @@ impl RommClient {
         self.execute_json(self.api(conn, reqwest::Method::GET, url)).await
     }
 
+    /// The bytes of a snapshot's save.
+    ///
+    /// A snapshot has no content route of its own: its save is an ordinary asset, so this is
+    /// [`RommClient::download_save`]'s path rule over a snapshot's entry. The id stands in where
+    /// the entry carries no path.
+    pub async fn download_snapshot_save(&self, conn: &Connection, save: &crate::romm::models::SnapshotSave) -> Result<Vec<u8>> {
+        let host = conn.host.trim_end_matches('/');
+        let url = match save.download_path.as_deref().filter(|p| !p.trim().is_empty()) {
+            Some(path) if path.starts_with("http://") || path.starts_with("https://") => path.to_string(),
+            Some(path) => format!("{host}/{}", path.trim_start_matches('/')),
+            None => format!("{host}/api/saves/{}/content", save.id.unwrap_or_default()),
+        };
+        self.fetch_asset(conn, &url).await
+    }
+
     /// Pin or unpin a snapshot for this user (`PATCH /api/snapshots/{id}`), which keeps it past the
     /// channel's retention.
     pub async fn pin_snapshot(&self, conn: &Connection, snapshot_id: i64, pinned: bool) -> Result<Snapshot> {
