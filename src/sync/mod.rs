@@ -2369,4 +2369,341 @@ mod tests {
         let save = device.root.join("ra/saves").join(format!("{CHRONO}.srm"));
         assert_eq!(kept.get(&save).and_then(|a| a.key), Some(ChannelKey::RomFile(7)));
     }
+
+    /// A conflict chooser that always answers `choice`, and remembers what it was asked.
+    fn chooser(choice: Choice) -> (Resolver, std::sync::Arc<std::sync::Mutex<Vec<Conflict>>>) {
+        let asked = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        let resolver: Resolver = std::sync::Arc::new(move |conflict: Conflict| {
+            seen.lock().unwrap().push(conflict);
+            Box::pin(async move { choice })
+        });
+        (resolver, asked)
+    }
+
+    /// Saves big enough that a request carrying one is unmistakable beside one that only names it:
+    /// what "no bytes travel twice" is read from.
+    fn mine() -> String {
+        "mine".repeat(512)
+    }
+
+    fn theirs() -> String {
+        "theirs".repeat(512)
+    }
+
+    /// A channel whose current is `snapshot`, as `GET /api/channels` lists one.
+    fn channel_holding(snapshot: i64, bytes: &str) -> String {
+        serde_json::json!([{
+            "id": "01a265ed-0000-7000-8000-000000000001",
+            "label": "default",
+            "is_own": true,
+            "current_snapshot_id": snapshot,
+            "rom_file_id": 7,
+            "snapshot_count": 1,
+            "current": serde_json::from_str::<serde_json::Value>(&server_snapshot(snapshot, bytes)).unwrap(),
+        }])
+        .to_string()
+    }
+
+    /// RomM's 409: the push went in as a branch, and `current` is the snapshot it missed.
+    fn branched_onto(current: i64, current_bytes: &str, branch: i64, reason: &str) -> String {
+        serde_json::json!({
+            "current": serde_json::from_str::<serde_json::Value>(&server_snapshot(current, current_bytes)).unwrap(),
+            "branch": serde_json::from_str::<serde_json::Value>(&server_snapshot(branch, &mine())).unwrap(),
+            "reason": reason,
+        })
+        .to_string()
+    }
+
+    /// A device whose save has moved on since its channel agreement, so a sync pushes it.
+    fn device_owing(name: &str) -> (Device, PathBuf) {
+        let device = Device::sorted(name);
+        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{CHRONO}.srm"));
+        fs::create_dir_all(save.parent().unwrap()).unwrap();
+        fs::write(&save, mine()).unwrap();
+        let mut memory = channels::Memory::load(device.store().join(channels::MEMORY_FILE));
+        memory
+            .set(
+                &save,
+                channels::Agreed {
+                    rom_id: 1,
+                    channel_id: "01a265ed-0000-7000-8000-000000000001".into(),
+                    snapshot_id: 9,
+                    digest: "sha256:9".into(),
+                    hash: hash::file(b"what both sides had"),
+                    key: Some(ChannelKey::RomFile(7)),
+                    device: Some("this-deck".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        (device, save)
+    }
+
+    /// The body size of each `POST /api/snapshots`, in order — [`stub_server::Requests`] records it.
+    ///
+    /// A push's first lap is the manifest alone; RomM answers what it lacks and the second lap
+    /// carries it. So a lap of a few hundred bytes named the save and a lap of thousands sent it.
+    fn push_bodies(asked: &[String]) -> Vec<usize> {
+        asked
+            .iter()
+            .filter(|r| r.starts_with("POST /api/snapshots"))
+            .filter_map(|r| r.rsplit_once("body=").and_then(|(_, n)| n.parse().ok()))
+            .collect()
+    }
+
+    /// The `manifest` part of each `POST /api/snapshots`, in order.
+    ///
+    /// A push is multipart, and the manifest is the JSON part of it. Read as text, so a test can
+    /// say what the push claimed — which current it expected, which channel it named.
+    fn pushed_manifests(asked: &[String], bodies: &[String]) -> Vec<String> {
+        asked
+            .iter()
+            .zip(bodies)
+            .filter(|(request, _)| request.starts_with("POST /api/snapshots"))
+            .map(|(_, body)| {
+                let from = body.find('{').expect("a manifest in the push");
+                let to = body.rfind('}').expect("a manifest in the push");
+                body[from..=to].to_string()
+            })
+            .collect()
+    }
+
+    /// What RomM answers a push that names content it does not hold.
+    const WANTS_THE_SAVE: &str = r#"{"missing": ["save"]}"#;
+
+    #[tokio::test]
+    async fn keeping_this_devices_copy_of_a_branch_moves_the_channel_rather_than_sending_it_again() {
+        let (device, save) = device_owing("branch-keep-mine");
+        let (host, requests, bodies) = stub_server::start_scripted(vec![
+            ("GET /api/heartbeat", vec![(200, CHANNEL_HEARTBEAT.into())]),
+            ("GET /api/roms/", vec![(200, rom_with_one_file())]),
+            // The channel reads as holding 9, which is what this device last agreed on.
+            ("GET /api/channels", vec![(200, channel_holding(9, "what both sides had"))]),
+            (
+                "POST /api/snapshots",
+                vec![
+                    (400, WANTS_THE_SAVE.into()),
+                    // The save is stored — and only then is the push found stale, because another
+                    // device got 10 in first. So the bytes are on RomM, as branch 11.
+                    (409, branched_onto(10, &theirs(), 11, "moved")),
+                    // The same manifest, now expecting 10, becomes the channel's current.
+                    (201, server_snapshot(12, &mine())),
+                ],
+            ),
+            ("GET /api/states", vec![(200, "[]".into())]),
+        ])
+        .await;
+
+        let conn = as_device(host, "this-deck");
+        let (resolver, put_to_player) = chooser(Choice::Local);
+        let report = with_resolver(resolver, launch_as(&device, &conn, Some("snes9x"))).await.unwrap();
+
+        assert_eq!(put_to_player.lock().unwrap().len(), 1, "the branch is put to the player once: {report:?}");
+        assert!(report.failed.is_empty(), "and settling it is not a failure: {report:?}");
+        assert!(report.conflicts.iter().any(|c| c.contains("kept this device's copy")), "{:?}", report.conflicts);
+
+        // Keeping this device's copy moves a pointer: the last lap names the save RomM already has.
+        let asked = requests.lock().unwrap().clone();
+        let sizes = push_bodies(&asked);
+        assert_eq!(sizes.len(), 3, "three laps, not a fourth: {asked:?}");
+        assert!(sizes[1] > mine().len(), "the second lap carried the save: {sizes:?}");
+        assert!(sizes[2] < sizes[1] - mine().len(), "and the third did not carry it again: {sizes:?}");
+
+        // The first two laps expect the current the listing showed; the third expects the one the
+        // 409 named, which is what stops RomM filing it aside a second time.
+        let said = pushed_manifests(&asked, &bodies.lock().unwrap());
+        assert!(said[0].contains(r#""expected_current_id":9"#), "{}", said[0]);
+        assert!(said[1].contains(r#""expected_current_id":9"#), "{}", said[1]);
+        assert!(said[2].contains(r#""expected_current_id":10"#), "the re-post expects what beat it: {}", said[2]);
+        assert!(
+            said[2].contains(r#""channel_id":"01a265ed-0000-7000-8000-000000000001""#),
+            "and names the channel rather than asking for a new one: {}",
+            said[2]
+        );
+        assert!(!said[2].contains(r#""label""#), "{}", said[2]);
+        assert!(!said[2].contains(r#""approve_hardcore_downgrade":true"#), "nothing is waved through: {}", said[2]);
+
+        // And the agreement now names the snapshot the channel points at.
+        let agreed = channels::Memory::load(device.store().join(channels::MEMORY_FILE));
+        let kept = agreed.get(&save).expect("an agreement");
+        assert_eq!(kept.snapshot_id, 12);
+        assert_eq!(kept.hash, hash::file(mine().as_bytes()));
+        assert_eq!(fs::read_to_string(&save).unwrap(), mine(), "nothing came down over it");
+    }
+
+    #[tokio::test]
+    async fn keeping_romms_copy_of_a_branch_takes_it_down_and_puts_this_devices_aside() {
+        let (device, save) = device_owing("branch-keep-theirs");
+        let (host, requests, bodies) = stub_server::start_scripted(vec![
+            ("GET /api/heartbeat", vec![(200, CHANNEL_HEARTBEAT.into())]),
+            ("GET /api/roms/", vec![(200, rom_with_one_file())]),
+            ("GET /api/channels", vec![(200, channel_holding(9, "what both sides had"))]),
+            (
+                "POST /api/snapshots",
+                vec![(400, WANTS_THE_SAVE.into()), (409, branched_onto(10, &theirs(), 11, "moved"))],
+            ),
+            ("GET /api/saves/5/content", vec![(200, theirs())]),
+            ("GET /api/snapshots/10", vec![(200, server_snapshot(10, &theirs()))]),
+            ("GET /api/states", vec![(200, "[]".into())]),
+        ])
+        .await;
+
+        let conn = as_device(host, "this-deck");
+        let (resolver, put_to_player) = chooser(Choice::Remote);
+        let report = with_resolver(resolver, launch_as(&device, &conn, Some("snes9x"))).await.unwrap();
+
+        assert_eq!(put_to_player.lock().unwrap().len(), 1, "{report:?}");
+        assert_eq!(fs::read_to_string(&save).unwrap(), theirs(), "RomM's copy is what the core will read");
+        // This device's own copy is kept here, and the branch holds it on RomM besides.
+        let kept = report.conflicts.iter().find(|c| c.contains("kept RomM's copy")).unwrap_or_else(|| panic!("{report:?}"));
+        let aside = kept.rsplit_once(" at ").expect("where it went").1;
+        assert_eq!(fs::read_to_string(aside).unwrap(), mine());
+
+        let asked = requests.lock().unwrap().clone();
+        assert_eq!(push_bodies(&asked).len(), 2, "keeping RomM's copy pushes nothing more: {asked:?}");
+        let said = pushed_manifests(&asked, &bodies.lock().unwrap());
+        assert!(said.iter().all(|m| m.contains(r#""expected_current_id":9"#)), "and re-posts nothing: {said:?}");
+        assert!(
+            asked.iter().any(|r| r.contains("/api/snapshots/10") && r.contains("hold=true")),
+            "and this device now plays from the channel's current: {asked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_channel_that_moves_twice_leaves_the_copy_as_a_branch_rather_than_racing_it() {
+        let (device, save) = device_owing("branch-twice");
+        let (host, requests, bodies) = stub_server::start_scripted(vec![
+            ("GET /api/heartbeat", vec![(200, CHANNEL_HEARTBEAT.into())]),
+            ("GET /api/roms/", vec![(200, rom_with_one_file())]),
+            ("GET /api/channels", vec![(200, channel_holding(9, "what both sides had"))]),
+            (
+                "POST /api/snapshots",
+                vec![
+                    (400, WANTS_THE_SAVE.into()),
+                    (409, branched_onto(10, &theirs(), 11, "moved")),
+                    // Moved again between the 409 and the re-post.
+                    (409, branched_onto(13, &theirs(), 14, "moved")),
+                ],
+            ),
+            ("GET /api/states", vec![(200, "[]".into())]),
+        ])
+        .await;
+
+        let conn = as_device(host, "this-deck");
+        let (resolver, _) = chooser(Choice::Local);
+        let report = with_resolver(resolver, launch_as(&device, &conn, Some("snes9x"))).await.unwrap();
+
+        let asked = requests.lock().unwrap().clone();
+        assert_eq!(push_bodies(&asked).len(), 3, "three laps, and no race after");
+        let said = pushed_manifests(&asked, &bodies.lock().unwrap());
+        assert!(said[2].contains(r#""expected_current_id":10"#), "the one re-post was made: {}", said[2]);
+        assert!(
+            !said.iter().any(|m| m.contains(r#""expected_current_id":13"#)),
+            "and the second 409 is not chased: {said:?}"
+        );
+        let said = report.failed.first().unwrap_or_else(|| panic!("{report:?}"));
+        assert!(said.contains("stays beside the channel"), "{said}");
+        assert_eq!(fs::read_to_string(&save).unwrap(), mine(), "and the copy here is untouched");
+        // Nothing new is agreed, so the next sync reads the channel afresh rather than from a guess.
+        let agreed = channels::Memory::load(device.store().join(channels::MEMORY_FILE));
+        assert_eq!(agreed.get(&save).map(|a| a.snapshot_id), Some(9), "the old agreement stands");
+    }
+
+    #[tokio::test]
+    async fn a_hardcore_channel_is_not_written_over_by_a_sync() {
+        let (device, save) = device_owing("hardcore");
+        let (host, requests, bodies) = stub_server::start_scripted(vec![
+            ("GET /api/heartbeat", vec![(200, CHANNEL_HEARTBEAT.into())]),
+            ("GET /api/roms/", vec![(200, rom_with_one_file())]),
+            ("GET /api/channels", vec![(200, channel_holding(9, "what both sides had"))]),
+            (
+                "POST /api/snapshots",
+                vec![(400, WANTS_THE_SAVE.into()), (409, r#"{"hardcore_downgrade": true}"#.into())],
+            ),
+            ("GET /api/states", vec![(200, "[]".into())]),
+        ])
+        .await;
+
+        let conn = as_device(host, "this-deck");
+        let (resolver, put_to_player) = chooser(Choice::Local);
+        let report = with_resolver(resolver, launch_as(&device, &conn, Some("snes9x"))).await.unwrap();
+
+        assert_eq!(put_to_player.lock().unwrap().len(), 0, "this is a refusal, not a conflict to settle");
+        let said = report.failed.first().unwrap_or_else(|| panic!("{report:?}"));
+        assert!(said.contains("hardcore"), "{said}");
+        let asked = requests.lock().unwrap().clone();
+        assert_eq!(push_bodies(&asked).len(), 2, "and it is not tried again");
+        let said = pushed_manifests(&asked, &bodies.lock().unwrap());
+        assert!(
+            said.iter().all(|m| !m.contains("approve_hardcore_downgrade")),
+            "a sync never asks RomM to allow it: {said:?}"
+        );
+        assert_eq!(fs::read_to_string(&save).unwrap(), mine());
+    }
+
+    #[tokio::test]
+    async fn a_branch_romm_names_no_current_for_is_reported_rather_than_settled() {
+        let (device, _) = device_owing("branch-headless");
+        let (host, _requests, bodies) = stub_server::start_scripted(vec![
+            ("GET /api/heartbeat", vec![(200, CHANNEL_HEARTBEAT.into())]),
+            ("GET /api/roms/", vec![(200, rom_with_one_file())]),
+            ("GET /api/channels", vec![(200, channel_holding(9, "what both sides had"))]),
+            // A branch with no current: there is nothing to put to the player and nothing to take.
+            (
+                "POST /api/snapshots",
+                vec![(400, WANTS_THE_SAVE.into()), (409, r#"{"reason": "moved_from_older"}"#.into())],
+            ),
+            ("GET /api/states", vec![(200, "[]".into())]),
+        ])
+        .await;
+
+        let conn = as_device(host, "this-deck");
+        let (resolver, put_to_player) = chooser(Choice::Local);
+        let report = with_resolver(resolver, launch_as(&device, &conn, Some("snes9x"))).await.unwrap();
+
+        assert_eq!(put_to_player.lock().unwrap().len(), 0, "{report:?}");
+        let said = report.failed.first().unwrap_or_else(|| panic!("{report:?}"));
+        assert!(said.contains("behind the channel's current"), "the reason RomM gave is the one reported: {said}");
+        assert!(said.contains("did not say what to"), "{said}");
+        assert_eq!(bodies.lock().unwrap().iter().filter(|b| b.contains("expected_current_id")).count(), 2, "nothing is re-posted");
+    }
+
+    #[tokio::test]
+    async fn a_conflict_the_player_already_settled_is_not_put_to_them_twice_when_the_channel_moves_again() {
+        // Both sides moved since the agreement, so this is a conflict before it is ever a branch.
+        let (device, save) = device_owing("branch-after-settling");
+        let (host, requests, bodies) = stub_server::start_scripted(vec![
+            ("GET /api/heartbeat", vec![(200, CHANNEL_HEARTBEAT.into())]),
+            ("GET /api/roms/", vec![(200, rom_with_one_file())]),
+            ("GET /api/channels", vec![(200, channel_holding(10, &theirs()))]),
+            (
+                "POST /api/snapshots",
+                vec![
+                    (400, WANTS_THE_SAVE.into()),
+                    // And moved again to 15 while the player's answer was being carried out.
+                    (409, branched_onto(15, "a third copy", 16, "moved")),
+                    (201, server_snapshot(17, &mine())),
+                ],
+            ),
+            ("GET /api/states", vec![(200, "[]".into())]),
+        ])
+        .await;
+
+        let conn = as_device(host, "this-deck");
+        let (resolver, put_to_player) = chooser(Choice::Local);
+        let report = with_resolver(resolver, launch_as(&device, &conn, Some("snes9x"))).await.unwrap();
+
+        assert_eq!(
+            put_to_player.lock().unwrap().len(),
+            1,
+            "the standing answer is honoured rather than asked again, since no copy is destroyed: {report:?}"
+        );
+        let asked = requests.lock().unwrap().clone();
+        let said = pushed_manifests(&asked, &bodies.lock().unwrap());
+        assert!(said[1].contains(r#""expected_current_id":10"#), "{}", said[1]);
+        assert!(said[2].contains(r#""expected_current_id":15"#), "and the re-post expects the third copy: {}", said[2]);
+        assert_eq!(fs::read_to_string(&save).unwrap(), mine(), "which is this device's, kept");
+        assert!(report.failed.is_empty(), "{report:?}");
+    }
 }

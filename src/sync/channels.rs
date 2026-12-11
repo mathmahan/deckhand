@@ -34,7 +34,9 @@ use super::session::Thread;
 use super::{Choice, Report, describe, names};
 use crate::config::Connection;
 use crate::romm::client::{Part, PushedSnapshot};
-use crate::romm::models::{Channel, ChannelKey, ConflictReason, Manifest, SaveEntry, SaveFormat, SaveShape, Snapshot};
+use crate::romm::models::{
+    Channel, ChannelKey, ConflictReason, Manifest, SaveEntry, SaveFormat, SaveShape, Snapshot, SnapshotConflict,
+};
 use crate::romm::{ApiError, RommClient};
 
 /// The save of a resolved snapshot, by the hash of its bytes.
@@ -501,6 +503,32 @@ pub async fn sync(
     Ok(engine.report)
 }
 
+/// Where a push is aimed: a channel of this user's and the current it expects, or no channel yet,
+/// which RomM answers by making `default` from the key and the label.
+///
+/// The expectation is always stated. Left out, RomM judges the push against whatever current this
+/// device was last *shown* — a listing with a device id moves that — so stating it is what makes a
+/// 409 mean "the channel moved since this was read", and nothing else.
+#[derive(Debug, Clone, Copy)]
+enum Aim<'a> {
+    Channel { id: &'a str, expecting: Option<i64> },
+    New,
+}
+
+impl<'a> Aim<'a> {
+    /// At `channel`, expecting the current it was listed with.
+    fn at(channel: &'a Channel) -> Self {
+        Self::Channel { id: &channel.id, expecting: channel.current.as_ref().map(|c| c.id) }
+    }
+
+    fn id(&self) -> Option<&'a str> {
+        match self {
+            Self::Channel { id, .. } => Some(id),
+            Self::New => None,
+        }
+    }
+}
+
 /// Where the channel agreements live, beside the slot engine's own indexes.
 pub const MEMORY_FILE: &str = "channel-index.json";
 
@@ -537,7 +565,7 @@ impl Engine<'_> {
             // No channel of this user's to sync. A push makes `default`; with nothing to push
             // there is nothing to say — a game nobody has saved is not news.
             if let Some(packed) = &local {
-                self.push(thread, key, None, packed, false).await;
+                self.push(thread, key, Aim::New, packed, false).await;
             }
             return;
         };
@@ -569,15 +597,15 @@ impl Engine<'_> {
             Plan::Nothing => {}
             Plan::InSync => {
                 if let (Some(packed), Some(current)) = (&local, &current) {
-                    self.remember(thread, key, &channel, current, &packed.hash);
+                    self.remember(thread, key, &channel.id, current, &packed.hash);
                 }
                 self.report.agreed(Some(rom_id), &name, false);
             }
             Plan::Push => {
                 let packed = local.as_ref().expect("a push has something to push");
-                self.push(thread, key, Some(&channel), packed, false).await;
+                self.push(thread, key, Aim::at(&channel), packed, false).await;
             }
-            Plan::Pull => self.pull(thread, key, &channel, current.as_ref(), None).await,
+            Plan::Pull => self.pull(thread, key, &channel.id, current.as_ref(), None).await,
             Plan::Conflict => self.settle(thread, key, &channel, current.as_ref(), local.as_ref()).await,
         }
     }
@@ -594,16 +622,12 @@ impl Engine<'_> {
     ) -> Option<(Manifest, Content)> {
         // Only a save the server is to copy has no answer here, and a push from this device never
         // names one.
-        let manifest = self.manifest(thread, key, Some(channel), packed);
+        let manifest = self.manifest(thread, key, Aim::at(channel), packed);
         resolve(&manifest, parent).map(|content| (manifest, content))
     }
 
-    /// The manifest for pushing what is here into `channel`.
-    ///
-    /// `channel` is None for a game with no channel of this user's, where RomM makes `default` from
-    /// the key and the label. The expectation is always stated: left out, RomM would judge the push
-    /// against whatever current this device was last *shown*, which a listing can move.
-    fn manifest(&self, thread: &Thread, key: ChannelKey, channel: Option<&Channel>, packed: &super::units::Packed) -> Manifest {
+    /// The manifest for pushing what is here, aimed as `aim` says — see [`Aim`].
+    fn manifest(&self, thread: &Thread, key: ChannelKey, aim: Aim<'_>, packed: &super::units::Packed) -> Manifest {
         let shape = thread.shape(&packed.bytes);
         let mut manifest = Manifest {
             save: Some(Some(SaveEntry::by_hash(packed.hash.clone(), shape, SaveFormat::Native))),
@@ -614,12 +638,12 @@ impl Engine<'_> {
             ChannelKey::RomFile(id) => manifest.rom_file_id = Some(id),
             ChannelKey::PhysicalGame(id) => manifest.rom_id = Some(id),
         }
-        match channel {
-            Some(channel) => {
-                manifest.channel_id = Some(channel.id.clone());
-                manifest.expected_current_id = Some(channel.current.as_ref().map(|c| c.id));
+        match aim {
+            Aim::Channel { id, expecting } => {
+                manifest.channel_id = Some(id.to_string());
+                manifest.expected_current_id = Some(expecting);
             }
-            None => {
+            Aim::New => {
                 manifest.label = Some(DEFAULT_LABEL.to_string());
                 manifest.expected_current_id = Some(None);
             }
@@ -678,10 +702,10 @@ impl Engine<'_> {
     /// Send what is here.
     /// `settling` says this push is one side of a conflict being kept, which is reported as the
     /// settlement it is rather than as an ordinary push.
-    async fn push(&mut self, thread: &Thread, key: ChannelKey, channel: Option<&Channel>, packed: &super::units::Packed, settling: bool) {
+    async fn push(&mut self, thread: &Thread, key: ChannelKey, aim: Aim<'_>, packed: &super::units::Packed, settling: bool) {
         let (rom_id, name) = (thread.rom_id, thread.name.clone());
         let shape = thread.shape(&packed.bytes);
-        let manifest = self.manifest(thread, key, channel, packed);
+        let manifest = self.manifest(thread, key, aim, packed);
         // RomM checks the shape against the bytes and refuses a push where they disagree. Checking
         // here costs nothing and saves sending the save to be told so.
         let zipped = super::hash::zip_entries(&packed.bytes).is_some();
@@ -711,20 +735,8 @@ impl Engine<'_> {
                 self.keep(thread, key, &snapshot, &packed.hash);
                 self.report.agreed(Some(rom_id), &name, false);
             }
-            // The channel moved on while this push was being built. RomM kept the push as a branch,
-            // so nothing is lost — settling it is the next step's work.
-            Ok(PushedSnapshot::Branched(conflict)) => {
-                let moved = match conflict.reason() {
-                    ConflictReason::MovedFromOlder => "it was built on a snapshot older than the one this device last saw",
-                    _ => "the channel moved on while this was being sent",
-                };
-                self.report.fail(
-                    Some(rom_id),
-                    &name,
-                    false,
-                    format!("{moved}, so RomM kept this device's copy beside the channel rather than over it"),
-                );
-            }
+            // The channel moved on between the listing this push was built from and the push.
+            Ok(PushedSnapshot::Branched(conflict)) => self.branched(thread, key, aim, &conflict, packed, settling).await,
             Ok(PushedSnapshot::HardcoreDowngrade) => self.report.fail(
                 Some(rom_id),
                 &name,
@@ -740,6 +752,128 @@ impl Engine<'_> {
         }
     }
 
+    /// RomM kept the push as a branch: the channel moved on between the listing this push was
+    /// built from and the push itself.
+    ///
+    /// Nothing is lost, and that is what makes this answerable at all. The bytes are already on
+    /// RomM — the branch *is* this device's copy, stored as a snapshot of the channel's — and the
+    /// current that beat it is a snapshot too. So the only question is which of the two the channel
+    /// should point at, and neither answer destroys the other. That is why a branch is the same
+    /// question as any other conflict, and goes to the same prompt.
+    ///
+    /// Keeping this device's copy therefore moves a pointer rather than sending anything, and
+    /// keeping RomM's takes its current down after this device's goes to `save-backups/` — the same
+    /// path a conflict found *before* a push takes.
+    async fn branched(
+        &mut self,
+        thread: &Thread,
+        key: ChannelKey,
+        aim: Aim<'_>,
+        conflict: &SnapshotConflict,
+        packed: &super::units::Packed,
+        settling: bool,
+    ) {
+        let (rom_id, name) = (thread.rom_id, thread.name.clone());
+        let moved = match conflict.reason() {
+            // Deckhand states `expected_current_id` on every push, and RomM then builds the push on
+            // that same snapshot, so its own pushes cannot provoke this reason — the parent and the
+            // expectation are never different snapshots. It is read all the same, so a server that
+            // does report it is not described as the other thing.
+            ConflictReason::MovedFromOlder => "this device was working from a snapshot behind the channel's current",
+            _ => "the channel moved on while this was being sent",
+        };
+        // RomM answers a stale push with the current it missed. Without one there is nothing to put
+        // to the player and nothing to take, so it stops — the copy is safe in the channel either
+        // way, and the next sync reads the channel afresh.
+        let Some(current) = conflict.current.as_ref() else {
+            return self.report.fail(
+                Some(rom_id),
+                &name,
+                false,
+                format!("{moved}, and RomM did not say what to, so this device's copy is kept beside the channel"),
+            );
+        };
+        let Some(channel_id) = aim
+            .id()
+            .map(str::to_string)
+            .or_else(|| current.channel_id.clone())
+            .or_else(|| conflict.branch.as_ref().and_then(|branch| branch.channel_id.clone()))
+        else {
+            return self.report.fail(Some(rom_id), &name, false, format!("{moved}, and RomM did not say which channel it is"));
+        };
+
+        // A settling push is one the player has already answered, choosing this device's copy over
+        // RomM's. The channel has since moved to a third copy, which they were not shown — but no
+        // copy is destroyed by either answer, so the standing choice is honoured rather than put to
+        // them twice for the same save.
+        let keep_mine = if settling {
+            true
+        } else {
+            let theirs = current.created_at.as_deref().and_then(names::parse_timestamp);
+            super::choose(&name, packed.modified, theirs, packed.bytes.len() as u64).await == Choice::Local
+        };
+
+        if keep_mine {
+            self.repost(thread, key, &channel_id, current, packed, moved).await;
+        } else {
+            let Some(kept) = self.back_up(thread, &name) else { return };
+            self.pull(thread, key, &channel_id, Some(current), Some(kept)).await;
+        }
+    }
+
+    /// Point the channel at this device's copy, which RomM is already holding as a branch.
+    ///
+    /// The manifest goes again, naming the current RomM answered the 409 with, so the push is no
+    /// longer stale and becomes the channel's current. No bytes travel: the branch stored the
+    /// content, and a manifest names it by a hash the server now has. [`offer`] is still what
+    /// sends it, so a server that does ask for a part gets it rather than an error.
+    async fn repost(
+        &mut self,
+        thread: &Thread,
+        key: ChannelKey,
+        channel_id: &str,
+        current: &Snapshot,
+        packed: &super::units::Packed,
+        moved: &str,
+    ) {
+        let (rom_id, name) = (thread.rom_id, thread.name.clone());
+        let aim = Aim::Channel { id: channel_id, expecting: Some(current.id) };
+        let manifest = self.manifest(thread, key, aim, packed);
+        let (client, conn) = (self.client, self.conn);
+        let parts = [Part::save(name.clone(), packed.bytes.clone())];
+        match offer(&parts, |carried| client.push_snapshot(conn, &manifest, carried)).await {
+            Ok(PushedSnapshot::Created(snapshot)) => {
+                self.keep(thread, key, &snapshot, &packed.hash);
+                let said = format!("{name}: kept this device's copy; RomM keeps the other in the channel's history");
+                self.report.settled(Some(rom_id), &name, false, true, None, said);
+            }
+            // The copy that beat it holds the same progress after all, so there was no conflict to
+            // settle — only two devices that had got to the same place.
+            Ok(PushedSnapshot::Unchanged(snapshot)) => {
+                self.keep(thread, key, &snapshot, &packed.hash);
+                self.report.agreed(Some(rom_id), &name, false);
+            }
+            // Moved again between the 409 and this. Another lap would race the same way, so it
+            // stops with the copy safe as a branch and the next sync reading the channel afresh.
+            Ok(PushedSnapshot::Branched(_)) => self.report.fail(
+                Some(rom_id),
+                &name,
+                false,
+                format!("{moved}, and again while this device's copy was being kept, so it stays beside the channel"),
+            ),
+            Ok(PushedSnapshot::HardcoreDowngrade) => self.report.fail(
+                Some(rom_id),
+                &name,
+                false,
+                "the channel has moved to a hardcore run, and replacing one of those is not a sync's call",
+            ),
+            Ok(PushedSnapshot::Missing(wanted)) => {
+                self.report.fail(Some(rom_id), &name, false, format!("RomM kept asking for {}", wanted.join(", ")))
+            }
+            Err(e) => self.report.fail(Some(rom_id), &name, false, describe(&e)),
+        }
+    }
+
     /// Take the channel's current snapshot. `aside` is where this device's copy went, when it held
     /// progress of its own.
     ///
@@ -748,7 +882,7 @@ impl Engine<'_> {
     /// agreed on, which the channel holds a snapshot of. A copy that had moved on would have been
     /// a [`Plan::Conflict`] instead, and that goes through [`Engine::settle`], which keeps it
     /// first. On a device with no save at all there is nothing to keep.
-    async fn pull(&mut self, thread: &Thread, key: ChannelKey, channel: &Channel, current: Option<&Snapshot>, aside: Option<PathBuf>) {
+    async fn pull(&mut self, thread: &Thread, key: ChannelKey, channel_id: &str, current: Option<&Snapshot>, aside: Option<PathBuf>) {
         let (rom_id, name) = (thread.rom_id, thread.name.clone());
         let Some(current) = current else { return };
         let Some(save) = current.save.as_ref() else {
@@ -769,7 +903,7 @@ impl Engine<'_> {
         match thread.put(&bytes, made, server_name) {
             Ok((here, written)) => {
                 self.report.written.extend(written);
-                self.remember(thread, key, channel, current, &here);
+                self.remember(thread, key, channel_id, current, &here);
                 self.hold(current.id, &name).await;
                 match aside {
                     Some(kept) => {
@@ -800,9 +934,9 @@ impl Engine<'_> {
         if super::choose(&name, packed.modified, remote_time, packed.bytes.len() as u64).await == Choice::Remote {
             // The local copy holds progress the channel has never seen, so it is set aside first.
             let Some(kept) = self.back_up(thread, &name) else { return };
-            self.pull(thread, key, channel, current, Some(kept)).await;
+            self.pull(thread, key, &channel.id, current, Some(kept)).await;
         } else {
-            self.push(thread, key, Some(channel), packed, true).await;
+            self.push(thread, key, Aim::at(channel), packed, true).await;
         }
     }
 
@@ -855,10 +989,10 @@ impl Engine<'_> {
     }
 
     /// Record the agreement a pull or an unchanged sweep reached.
-    fn remember(&mut self, thread: &Thread, key: ChannelKey, channel: &Channel, snapshot: &Snapshot, hash: &str) {
+    fn remember(&mut self, thread: &Thread, key: ChannelKey, channel_id: &str, snapshot: &Snapshot, hash: &str) {
         let agreed = Agreed {
             rom_id: thread.rom_id,
-            channel_id: channel.id.clone(),
+            channel_id: channel_id.to_string(),
             snapshot_id: snapshot.id,
             digest: snapshot.digest.clone(),
             hash: hash.to_string(),
