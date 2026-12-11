@@ -25,7 +25,10 @@ use std::collections::BTreeMap;
 
 use sha2::{Digest as _, Sha256};
 
-use crate::romm::models::{Manifest, SaveFormat, SaveShape, Snapshot};
+use serde::{Deserialize, Serialize};
+
+use crate::library::Stamp;
+use crate::romm::models::{Channel, Manifest, SaveFormat, SaveShape, Snapshot};
 
 /// The save of a resolved snapshot, by the hash of its bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -194,6 +197,128 @@ fn quoted(value: Option<&str>) -> String {
     }
     out.push('"');
     out
+}
+
+/// The label RomM's own migration gives a channel made from the `autosave` or `default` slot, and
+/// so the one Deckhand's saves belong in — see `handler/snapshots/legacy.channel_label`.
+pub const DEFAULT_LABEL: &str = "default";
+
+/// Which of a game's channels this device syncs, out of what RomM holds for it.
+///
+/// A game can have several. RomM's migration made one per slot, so a game Deckhand synced and the
+/// web player also wrote has a `default` channel and a `battery` one holding the same bytes, and a
+/// playthrough someone started by hand has whatever they called it. Deckhand writes one save per
+/// game, so it has to pick one and leave the others alone rather than treat the newest as the
+/// game's.
+///
+/// In order: the one this device last agreed with, else the one labelled `default`, else the newest
+/// — and `None` when there is nothing to pick, which is the caller's cue to make `default`.
+///
+/// Two kinds are never picked. Someone else's channel is read-only here, whatever it is labelled.
+/// A hardcore channel is a run recorded under RetroAchievements' rules, and an ordinary save pushed
+/// into it is the downgrade RomM refuses, so a sync that chose one would fail every time it ran.
+pub fn pick<'a>(channels: &'a [Channel], last: Option<&str>) -> Option<&'a Channel> {
+    let ours: Vec<&Channel> = channels.iter().filter(|c| c.is_own && !c.is_hardcore).collect();
+    if let Some(last) = last
+        && let Some(found) = ours.iter().copied().find(|c| c.id == last)
+    {
+        return Some(found);
+    }
+    ours.iter()
+        .copied()
+        // RomM keys a migrated channel by its label lower-cased, so the match is too.
+        .find(|c| c.label.eq_ignore_ascii_case(DEFAULT_LABEL))
+        .or_else(|| ours.iter().copied().max_by_key(|c| (c.updated_at.clone(), c.created_at.clone(), c.id.clone())))
+}
+
+/// What this device last agreed with one channel — the memory that says which side moved since.
+///
+/// The slot engine's [`super::index::Entry`] cannot answer this: it remembers a save id, and a
+/// channel's history is a line of snapshots whose content is identified by a digest. Both are kept
+/// while the two engines run side by side.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Agreed {
+    pub rom_id: i64,
+    /// The channel's UUID, as RomM spells it.
+    pub channel_id: String,
+    /// The snapshot both sides held. Zero in an agreement about an empty channel.
+    pub snapshot_id: i64,
+    /// That snapshot's digest, `sha256:` and all. Kept so a channel wound back to content this
+    /// device already holds is recognised by what it holds rather than by which snapshot it is.
+    pub digest: String,
+    /// RomM's content hash of this device's save at the time — see [`super::hash::of_upload`].
+    pub hash: String,
+    /// Which rom `rom_id` was, so an agreement is not read against a rebuilt library — see
+    /// [`super::index::Entry::stamp`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stamp: Option<Stamp>,
+    /// RomM's id for this device when this was written: which server the agreement is with. A
+    /// snapshot id is one database's, so an agreement without this is not read as another's.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub device: Option<String>,
+}
+
+/// What each side holds for one channel, as the decision is made from it.
+#[derive(Debug, Clone, Copy)]
+pub struct Standing<'a> {
+    /// The snapshot a push from this device would make — [`resolve`] of its manifest against the
+    /// channel's current. None when this device has no save for the game.
+    pub mine: Option<&'a Content>,
+    /// RomM's content hash of this device's save now. None with `mine`.
+    pub hash: Option<&'a str>,
+    /// What this device last agreed with *this* channel, and no other.
+    pub agreed: Option<&'a Agreed>,
+    /// The channel's current snapshot. None while the channel is empty.
+    pub current: Option<&'a Snapshot>,
+}
+
+/// What one game's save needs, from what each side has done since they last agreed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Plan {
+    /// Neither side holds anything. A sweep says nothing about it.
+    Nothing,
+    InSync,
+    Push,
+    Pull,
+    /// Both sides moved since they last agreed, and they do not hold the same thing.
+    Conflict,
+}
+
+impl Standing<'_> {
+    /// The plan, which costs no request: the digest settles it where the two sides agree, and the
+    /// remembered snapshot settles it where they do not.
+    ///
+    /// The digest is what makes this cheaper than the slot engine's equivalent. There, two sides
+    /// that had both changed to the *same* content could only be found to agree by downloading
+    /// RomM's copy and comparing the bytes. Here the content is named by a hash RomM computed and
+    /// this device can compute, so a save that another device already pushed is recognised as
+    /// already up without a byte moving.
+    pub fn plan(&self) -> Plan {
+        match (self.mine, self.current) {
+            (None, None) => Plan::Nothing,
+            // RomM holds a playthrough this device has no save for: the first pull.
+            (None, Some(_)) => Plan::Pull,
+            // An empty channel, which the first push seeds.
+            (Some(_), None) => Plan::Push,
+            (Some(mine), Some(current)) => {
+                if mine.matches(current) {
+                    return Plan::InSync;
+                }
+                let local_changed = self.agreed.is_none_or(|a| Some(a.hash.as_str()) != self.hash);
+                let server_changed = self.agreed.is_none_or(|a| a.snapshot_id != current.id);
+                match (local_changed, server_changed) {
+                    // The digests differ while nothing has moved on either side, which is not
+                    // progress: the snapshot describes the same save another way — a shape or
+                    // format this device would now declare differently. The next real change
+                    // carries the correction up with it; a push now would only be noise.
+                    (false, false) => Plan::InSync,
+                    (true, false) => Plan::Push,
+                    (false, true) => Plan::Pull,
+                    (true, true) => Plan::Conflict,
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -369,5 +494,121 @@ mod tests {
         assert!(resolve(&manifest, None).is_none(), "only the server knows what it will copy");
         // Everything else about that push is still decidable, so the None is about the save alone.
         assert!(resolve(&Manifest::default(), None).is_some());
+    }
+
+    fn channel(id: &str, label: &str, updated: &str) -> Channel {
+        Channel {
+            id: id.to_string(),
+            label: label.to_string(),
+            is_own: true,
+            updated_at: Some(updated.to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_channel_agreed_with_last_is_the_one_picked_again() {
+        let channels = [channel("c-1", "default", "2026-01-01"), channel("c-2", "battery", "2026-06-01")];
+        assert_eq!(pick(&channels, Some("c-2")).map(|c| c.id.as_str()), Some("c-2"));
+        assert_eq!(
+            pick(&channels, Some("c-gone")).map(|c| c.id.as_str()),
+            Some("c-1"),
+            "a remembered channel that is no longer there falls through rather than stopping the pick"
+        );
+    }
+
+    #[test]
+    fn default_is_preferred_over_a_newer_channel_of_another_label() {
+        // The migration made one channel per slot, so a game the web player also wrote has a
+        // second channel holding the same bytes. Deckhand's save belongs in `default`, whichever
+        // of them RomM touched most recently.
+        let channels = [channel("c-battery", "battery", "2026-09-01"), channel("c-default", "DEFAULT", "2026-01-01")];
+        assert_eq!(pick(&channels, None).map(|c| c.id.as_str()), Some("c-default"), "the label matches whatever its case");
+    }
+
+    #[test]
+    fn with_no_default_the_newest_channel_is_picked_and_with_nothing_to_pick_there_is_none() {
+        let channels = [channel("c-old", "run one", "2026-01-01"), channel("c-new", "run two", "2026-09-01")];
+        assert_eq!(pick(&channels, None).map(|c| c.id.as_str()), Some("c-new"));
+        assert_eq!(pick(&[], None).map(|c| c.id.as_str()), None, "nothing to pick is the cue to make `default`");
+    }
+
+    #[test]
+    fn a_channel_that_is_not_ours_or_is_hardcore_is_never_picked() {
+        let someone_elses = Channel { is_own: false, ..channel("c-theirs", "default", "2026-09-01") };
+        let hardcore = Channel { is_hardcore: true, ..channel("c-hardcore", "default", "2026-09-01") };
+        assert!(pick(std::slice::from_ref(&someone_elses), None).is_none(), "someone else's channel is read-only here");
+        assert!(pick(std::slice::from_ref(&hardcore), None).is_none(), "pushing an ordinary save into a hardcore run is refused");
+        assert!(
+            pick(&[someone_elses, hardcore], Some("c-hardcore")).is_none(),
+            "nor is one picked by having been agreed with before"
+        );
+    }
+
+    fn agreed(hash: &str, snapshot_id: i64) -> Agreed {
+        Agreed { rom_id: 1, channel_id: "c-1".into(), snapshot_id, hash: hash.into(), ..Default::default() }
+    }
+
+    fn content(hash: &str) -> Content {
+        Content { save: Some(saved(hash, SaveShape::Single, SaveFormat::Native)), ..Default::default() }
+    }
+
+    /// A snapshot holding exactly `content`, which is what RomM would have stored for it.
+    fn holding(id: i64, content: &Content) -> Snapshot {
+        Snapshot { id, digest: content.digest(), ..Default::default() }
+    }
+
+    #[test]
+    fn an_empty_channel_takes_a_push_and_an_empty_device_takes_a_pull() {
+        let mine = content(&"1".repeat(32));
+        let theirs = holding(5, &content(&"2".repeat(32)));
+        assert_eq!(
+            Standing { mine: Some(&mine), hash: Some(&"1".repeat(32)), agreed: None, current: None }.plan(),
+            Plan::Push
+        );
+        assert_eq!(Standing { mine: None, hash: None, agreed: None, current: Some(&theirs) }.plan(), Plan::Pull);
+        assert_eq!(Standing { mine: None, hash: None, agreed: None, current: None }.plan(), Plan::Nothing);
+    }
+
+    #[test]
+    fn a_save_another_device_already_pushed_is_in_sync_without_a_byte_moving() {
+        // Never synced here, so the slot engine would call this a conflict and download RomM's
+        // copy to find the two equal. The digest says so outright.
+        let mine = content(&"1".repeat(32));
+        let current = holding(5, &mine);
+        assert_eq!(
+            Standing { mine: Some(&mine), hash: Some(&"1".repeat(32)), agreed: None, current: Some(&current) }.plan(),
+            Plan::InSync
+        );
+    }
+
+    #[test]
+    fn which_side_moved_since_the_agreement_decides_the_rest() {
+        let (old, new) = ("1".repeat(32), "2".repeat(32));
+        let mine_new = content(&new);
+        let mine_old = content(&old);
+        let theirs = holding(9, &content(&"3".repeat(32)));
+
+        let only_here = Standing { mine: Some(&mine_new), hash: Some(&new), agreed: Some(&agreed(&old, 9)), current: Some(&theirs) };
+        assert_eq!(only_here.plan(), Plan::Push, "this device changed, RomM is where it was");
+
+        let only_there = Standing { mine: Some(&mine_old), hash: Some(&old), agreed: Some(&agreed(&old, 5)), current: Some(&theirs) };
+        assert_eq!(only_there.plan(), Plan::Pull, "RomM moved to a snapshot this device has not seen");
+
+        let both = Standing { mine: Some(&mine_new), hash: Some(&new), agreed: Some(&agreed(&old, 5)), current: Some(&theirs) };
+        assert_eq!(both.plan(), Plan::Conflict);
+    }
+
+    #[test]
+    fn a_disagreement_that_is_not_progress_is_left_alone() {
+        // The hash on both sides is the one last agreed and the channel is on the snapshot last
+        // agreed, yet the digests differ — the snapshot describes the same bytes with another
+        // shape or format. Nothing moved, so nothing is sent.
+        let hash = "1".repeat(32);
+        let mine = Content { save: Some(saved(&hash, SaveShape::Multi, SaveFormat::Neutral)), ..Default::default() };
+        let current = holding(5, &content(&hash));
+        assert_ne!(mine.digest(), current.digest);
+        let standing = Standing { mine: Some(&mine), hash: Some(&hash), agreed: Some(&agreed(&hash, 5)), current: Some(&current) };
+        assert_eq!(standing.plan(), Plan::InSync);
     }
 }
