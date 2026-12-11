@@ -90,7 +90,8 @@ impl RomQuery {
 
 #[derive(Debug, Clone)]
 pub struct ApiError {
-    /// HTTP status, or `-1` when the request never reached a server (DNS, TLS, refused).
+    /// HTTP status, `-1` when the request never reached a server (DNS, TLS, refused), or
+    /// [`LOCAL`] when the answer arrived and this client could not act on it.
     pub status: i32,
     pub message: String,
     /// What the server said about it, when it said something — FastAPI's `detail`. The status alone
@@ -98,9 +99,22 @@ pub struct ApiError {
     pub detail: Option<String>,
 }
 
+/// [`ApiError::status`] for a failure this client diagnosed rather than a server reported.
+pub const LOCAL: i32 = -2;
+
 impl ApiError {
     pub(crate) fn new(status: i32, message: impl Into<String>) -> Self {
         Self { status, message: message.into(), detail: None }
+    }
+
+    /// Not a server's answer but this client's reading of one: the request got through and was
+    /// understood, and what came back cannot be acted on.
+    ///
+    /// Kept apart from a status because [`crate::sync::describe`] replaces the message of a 400,
+    /// 404 or 422 with a line about RomM refusing the request — true of RomM's own refusals, whose
+    /// bodies say little, and wrong of a message written here to explain what went wrong.
+    pub(crate) fn local(message: impl Into<String>) -> Self {
+        Self { status: LOCAL, message: message.into(), detail: None }
     }
 
     /// A transport failure, which is what makes a host candidate worth retrying under another
@@ -1104,6 +1118,19 @@ impl RommClient {
             Some(path) if path.starts_with("http://") || path.starts_with("https://") => path.to_string(),
             Some(path) => format!("{host}/{}", path.trim_start_matches('/')),
             None => format!("{host}/api/saves/{}/content", save.id.unwrap_or_default()),
+        };
+        self.fetch_asset(conn, &url).await
+    }
+
+    /// One of a snapshot's states, by the path RomM gave it (`GET /api/states/{id}/content`).
+    ///
+    /// A state travels raw, whatever its emulator, so what comes back is the file itself.
+    pub async fn download_snapshot_state(&self, conn: &Connection, state: &crate::romm::models::SnapshotState) -> Result<Vec<u8>> {
+        let host = conn.host.trim_end_matches('/');
+        let url = match state.download_path.as_deref().filter(|p| !p.trim().is_empty()) {
+            Some(path) if path.starts_with("http://") || path.starts_with("https://") => path.to_string(),
+            Some(path) => format!("{host}/{}", path.trim_start_matches('/')),
+            None => format!("{host}/api/states/{}/content", state.id.unwrap_or_default()),
         };
         self.fetch_asset(conn, &url).await
     }

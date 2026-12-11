@@ -432,6 +432,38 @@ pub fn on_disk(dir: &Path, stem: &str) -> Vec<(Slot, SystemTime)> {
     found
 }
 
+/// The slot a snapshot bank calls `name` — [`Slot::number`] read back.
+pub fn slot_named(name: &str) -> Option<Slot> {
+    if name.eq_ignore_ascii_case("auto") {
+        return Some(Slot::Auto);
+    }
+    // As written, so `03` and `+3` are not slot 3 under another spelling.
+    name.parse::<u32>().ok().filter(|n| n.to_string() == name).map(Slot::Number)
+}
+
+/// One of this device's states, as the snapshot bank names it.
+#[derive(Debug, Clone)]
+pub struct Held {
+    pub path: PathBuf,
+    /// RomM's content hash of the file: a state travels raw, so this is its MD5.
+    pub hash: String,
+}
+
+/// Every slot of the game whose stem is `stem` that holds a state in `dir`, hashed, by the name the
+/// bank gives it.
+///
+/// A state travels raw — no zip, no unit — so RomM's content hash of one is the MD5 of the file.
+pub fn bank_here(dir: &Path, stem: &str) -> std::collections::BTreeMap<String, Held> {
+    on_disk(dir, stem)
+        .into_iter()
+        .filter_map(|(slot, _)| {
+            let path = dir.join(slot.file(stem));
+            let bytes = fs::read(&path).ok()?;
+            Some((slot.number(), Held { hash: md5_hex(&bytes), path }))
+        })
+        .collect()
+}
+
 /// Which of RetroArch's slots each of a game's states on RomM is here, by id — for the Saves page,
 /// which says where to load one: the pairing a sync makes ([`remote_for`]). `states` newest first,
 /// across the game's builds. Another core's and another emulator's are in none.

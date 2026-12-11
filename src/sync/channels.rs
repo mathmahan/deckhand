@@ -31,6 +31,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::library::Stamp;
 use super::session::Thread;
+use super::states;
 use super::{Choice, Report, describe, names};
 use crate::config::Connection;
 use crate::romm::client::{Part, PushedSnapshot};
@@ -257,6 +258,16 @@ pub struct Agreed {
     pub digest: String,
     /// RomM's content hash of this device's save at the time — see [`super::hash::of_upload`].
     pub hash: String,
+    /// The slots this device agreed with, core → slot → content hash. Read for what became of a
+    /// slot since: one gone from here was deleted here, and one gone from the channel was taken out
+    /// there. Empty in an agreement made before the bank was synced, which reads as "no slot was
+    /// agreed" and so sends this device's up.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub bank: BTreeMap<String, BTreeMap<String, String>>,
+    /// The answer to the one question the slots cannot settle: on a first sync, whether slots here
+    /// that the channel's bank lacks are added to it. Asked once a game.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shares_new_slots: Option<bool>,
     /// Which of the game's rows RomM files its channels under. Kept so a sweep need not ask: only
     /// `GET /api/roms/{id}` says which files a game has, and asking that of every game on the
     /// device would be a request each. None in an agreement from before this was kept.
@@ -280,6 +291,9 @@ pub struct Standing<'a> {
     pub mine: Option<&'a Content>,
     /// RomM's content hash of this device's save now. None with `mine`.
     pub hash: Option<&'a str>,
+    /// This device's slots now, core → slot → content hash: the other half of what "changed here"
+    /// means, a snapshot being a save *and* a bank at one moment.
+    pub bank: &'a BTreeMap<String, BTreeMap<String, String>>,
     /// What this device last agreed with *this* channel, and no other.
     pub agreed: Option<&'a Agreed>,
     /// The channel's current snapshot. None while the channel is empty.
@@ -318,7 +332,9 @@ impl Standing<'_> {
                 if mine.matches(current) {
                     return Plan::InSync;
                 }
-                let local_changed = self.agreed.is_none_or(|a| Some(a.hash.as_str()) != self.hash);
+                let local_changed = self
+                    .agreed
+                    .is_none_or(|a| Some(a.hash.as_str()) != self.hash || &a.bank != self.bank);
                 let server_changed = self.agreed.is_none_or(|a| a.snapshot_id != current.id);
                 match (local_changed, server_changed) {
                     // The digests differ while nothing has moved on either side, which is not
@@ -454,19 +470,169 @@ where
         // only have it ask once more, so it stops here and says which part was wanted.
         let held: Vec<String> = parts.iter().map(Part::key).collect();
         let short: Vec<&str> = wanted.iter().filter(|k| !held.contains(k)).map(String::as_str).collect();
-        return Err(ApiError::new(
-            400,
-            format!("RomM asked for content this device does not hold ({}).", short.join(", ")),
-        ));
+        return Err(ApiError::local(format!(
+            "RomM asked for content this device does not hold ({}).",
+            short.join(", ")
+        )));
     }
     match send(carried).await? {
         // Asked for the same content twice, having been given it. Nothing is gained by a third.
-        PushedSnapshot::Missing(again) => Err(ApiError::new(
-            400,
-            format!("RomM did not accept the content it asked for ({}).", again.join(", ")),
-        )),
+        PushedSnapshot::Missing(again) => Err(ApiError::local(format!(
+            "RomM did not accept the content it asked for ({}).",
+            again.join(", ")
+        ))),
         settled => Ok(settled),
     }
+}
+
+/// Where a game's save states are on this device, and the core they belong to in the bank.
+///
+/// A snapshot holds one bank for every core that has played the game; this device plays it under
+/// one, and touches only that core's slots. Another core's carry over untouched, which is what
+/// leaving them out of the manifest does.
+#[derive(Debug, Clone)]
+pub struct Here {
+    /// The folder RetroArch keeps this game's states in.
+    pub dir: PathBuf,
+    /// The content stem its state files are named after.
+    pub stem: String,
+    /// The core tag the bank files them under.
+    pub core: String,
+}
+
+/// One game to bring into step: its save, the channel that save belongs to, and where its states
+/// are. `states` is None for a game whose states are not synced — no core named, no state folder.
+pub struct Job {
+    pub thread: Thread,
+    pub key: ChannelKey,
+    pub states: Option<Here>,
+}
+
+/// What becomes of one slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Fate {
+    /// It is in the bank and on this device, and this device's is what the bank holds.
+    Share,
+    /// It is in the bank, this device does not have it, and this device has never had it: it is
+    /// listed with the hash it already has — so a push replacing the core's slots does not drop it
+    /// — and it comes down.
+    Take,
+    /// It is in the bank and this device had it, and it is gone from here. Left out, which removes
+    /// it — the player deleted it here, and the bank follows.
+    Drop,
+    /// This device has it and the bank had it and no longer does: another device removed it, so it
+    /// is not put back.
+    Removed,
+}
+
+/// What a push would make of one core's bank, and what it asks of the player.
+#[derive(Debug, Clone, Default)]
+pub struct Plans {
+    /// The core's slots as the push lists them: slot → content hash.
+    pub slots: BTreeMap<String, String>,
+    /// The slots to download, with the hash each should arrive as.
+    pub take: Vec<String>,
+    /// Why each slot ended as it did, for the report and for tests.
+    pub fates: BTreeMap<String, Fate>,
+}
+
+/// What a push should make of the bank for one core, given this device's slots, the channel's and
+/// what the two last agreed.
+///
+/// A core listed in a manifest replaces **all** of its slots, so a push that named only this
+/// device's would drop every other slot the bank held for it. Everything that stays has to be
+/// listed, with the hash it already has — which is why `theirs` is read as well as `mine`.
+///
+/// What each slot becomes follows from the three of them, and needs no asking in any ordinary case:
+///
+/// - on both sides: this device's, which is either the same state or a newer one;
+/// - theirs alone, never agreed here: it comes down, as a save would;
+/// - theirs alone, agreed here before: this device had it and deleted it, so the bank follows;
+/// - ours alone, never agreed: new here, so it goes up;
+/// - ours alone, agreed before: another device removed it from the bank, so it is not put back —
+///   the same rule the slot engine keeps, that a state gone from RomM does not come back by itself.
+///
+/// `sharing` answers the one case the three cannot: a first sync, where there is no agreement to
+/// read and the channel already holds a bank. Slots here that it does not hold are either progress
+/// it has never seen or states another device took out before this one ever synced, and nothing in
+/// the data says which.
+pub fn bank_plan(
+    mine: &BTreeMap<String, states::Held>,
+    theirs: &BTreeMap<String, String>,
+    agreed: Option<&BTreeMap<String, String>>,
+    sharing: bool,
+) -> Plans {
+    let mut plan = Plans::default();
+    let had = |slot: &str| agreed.is_some_and(|bank| bank.contains_key(slot));
+    for (slot, held) in mine {
+        let fate = if theirs.contains_key(slot) {
+            Fate::Share
+        } else if had(slot) {
+            Fate::Removed
+        } else if agreed.is_none() && !theirs.is_empty() && !sharing {
+            // A first sync against a bank that already has slots, and the player said to leave
+            // this device's out of it.
+            Fate::Removed
+        } else {
+            Fate::Share
+        };
+        plan.fates.insert(slot.clone(), fate);
+        if fate == Fate::Share {
+            plan.slots.insert(slot.clone(), held.hash.clone());
+        }
+    }
+    for (slot, hash) in theirs {
+        if mine.contains_key(slot) {
+            continue;
+        }
+        let fate = if had(slot) { Fate::Drop } else { Fate::Take };
+        plan.fates.insert(slot.clone(), fate);
+        if fate == Fate::Take {
+            plan.slots.insert(slot.clone(), hash.clone());
+            plan.take.push(slot.clone());
+        }
+    }
+    plan
+}
+
+/// Whether a first sync adds this device's extra slots to a bank that already has some.
+///
+/// Asked once a game, like a save's conflict, and remembered with the agreement. Nobody to ask —
+/// a sweep — shares them: adding a slot destroys nothing, and the alternative is progress sitting
+/// on one device for ever.
+pub async fn share_new_slots(game: &str, slots: &[String]) -> bool {
+    match SHARER.try_with(|s| s.clone()) {
+        Ok(ask) => ask(NewSlots { game: game.to_string(), slots: slots.to_vec() }).await,
+        Err(_) => true,
+    }
+}
+
+/// The slots a first sync found here that the channel's bank does not hold.
+///
+/// Nothing in the app answers this yet — a sweep has nobody to ask, and the window's prompt is the
+/// Saves page's work — so it is put together and taken by the fallback below. The fields are what
+/// an answerer needs; see the note on [`share_new_slots`] for what no answer means.
+#[allow(dead_code)]
+#[derive(Debug, Clone)]
+pub struct NewSlots {
+    pub game: String,
+    /// Their names as the bank would spell them: `0`, `3`, `auto`.
+    pub slots: Vec<String>,
+}
+
+/// Something that answers [`NewSlots`] — the window's prompt, around a launch.
+pub type Sharer =
+    std::sync::Arc<dyn Fn(NewSlots) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> + Send + Sync>;
+
+tokio::task_local! {
+    /// The answerer for a sync running inside [`with_sharer`].
+    static SHARER: Sharer;
+}
+
+/// Run `work` with the question put to `ask`.
+#[allow(dead_code)]
+pub async fn with_sharer<F: std::future::Future>(ask: Sharer, work: F) -> F::Output {
+    SHARER.scope(ask, work).await
 }
 
 /// Bring each of `threads` into step with its save channel, saves only.
@@ -479,12 +645,7 @@ where
 /// step, and a half-moved bank would drop slots. Play sessions are not closed here either — this
 /// engine opens no RomM sync session — so the caller posts them, as it already does for a sync that
 /// recorded none.
-pub async fn sync(
-    client: &RommClient,
-    conn: &Connection,
-    store: &Path,
-    threads: Vec<(Thread, ChannelKey)>,
-) -> Result<Report, String> {
+pub async fn sync(client: &RommClient, conn: &Connection, store: &Path, jobs: Vec<Job>) -> Result<Report, String> {
     let mut engine = Engine {
         client,
         conn,
@@ -492,11 +653,13 @@ pub async fn sync(
         memory: Memory::load(store.join(MEMORY_FILE)),
         backups: store.join("save-backups"),
         report: Report::default(),
+        sharing: None,
+        bank: None,
     };
-    super::progress::begin(threads.len());
-    for (thread, key) in threads {
-        super::progress::at(thread.rom_id);
-        engine.one(&thread, key).await;
+    super::progress::begin(jobs.len());
+    for job in jobs {
+        super::progress::at(job.thread.rom_id);
+        engine.one(&job.thread, job.key, job.states.as_ref()).await;
         super::progress::step();
     }
     super::session::prune_backups(&engine.backups);
@@ -542,12 +705,52 @@ struct Engine<'a> {
     memory: Memory,
     backups: PathBuf,
     report: Report,
+    /// The answer to the once-a-game question for the game in hand, to be recorded with its
+    /// agreement so it is not asked twice.
+    sharing: Option<bool>,
+    /// The bank of the game in hand, worked out once by [`Engine::one`] for the methods it calls.
+    /// Held here rather than passed through each of them: a run is strictly one game at a time, and
+    /// the manifest, the push and the pull all need the same answer.
+    bank: Option<Banked>,
+}
+
+/// What a push would make of the bank for the game in hand.
+#[derive(Debug, Clone)]
+struct Banked {
+    here: Here,
+    /// This device's own slots now, slot → content hash: what an agreement records and what says
+    /// whether the bank moved here since.
+    held: BTreeMap<String, String>,
+    /// The core's slots as the manifest lists them, slot → content hash. Not the same as `held`:
+    /// it also carries the slots the channel holds that this device is about to take, and leaves
+    /// out the ones that are to go.
+    slots: BTreeMap<String, String>,
+    /// The file to send for each slot this device holds.
+    files: BTreeMap<String, PathBuf>,
+    /// The slots to bring down, and the hash each should arrive as.
+    take: BTreeMap<String, String>,
+    /// Whether the push names the core at all. Naming it replaces every slot it had, so a push
+    /// with nothing to say about a core leaves it out — and one that means to empty it names it
+    /// with no slots.
+    lists_core: bool,
+}
+
+impl Banked {
+    /// This device's own slots, keyed by the core, as an agreement records them.
+    fn as_held(&self) -> BTreeMap<String, BTreeMap<String, String>> {
+        if self.held.is_empty() {
+            return BTreeMap::new();
+        }
+        BTreeMap::from([(self.here.core.clone(), self.held.clone())])
+    }
 }
 
 impl Engine<'_> {
     /// One game's save.
-    async fn one(&mut self, thread: &Thread, key: ChannelKey) {
+    async fn one(&mut self, thread: &Thread, key: ChannelKey, states: Option<&Here>) {
         let (rom_id, name) = (thread.rom_id, thread.name.clone());
+        self.bank = None;
+        self.sharing = None;
         let local = match thread.local() {
             Ok(local) => local,
             Err(e) => return self.report.fail(Some(rom_id), &name, false, e),
@@ -571,7 +774,15 @@ impl Engine<'_> {
         let Some(mut channel) = pick(&channels, remembered.as_deref()).cloned() else {
             // No channel of this user's to sync. A push makes `default`; with nothing to push
             // there is nothing to say — a game nobody has saved is not news.
+            //
+            // The bank is planned here too, and against nothing: there is no snapshot to read a
+            // bank from and no agreement to read slots from, so every state here is new and goes
+            // up with the save. Planning it only after a channel was picked would send the save
+            // of a game's very first push without its states.
             if let Some(packed) = &local {
+                if let Some(here) = states {
+                    self.bank = self.plan_bank(here, &name, None, None).await;
+                }
                 self.push(thread, key, Aim::New, packed, false).await;
             }
             return;
@@ -592,11 +803,17 @@ impl Engine<'_> {
             .cloned();
         let current = channel.current.clone();
         let parent = current.as_ref().map(Content::of);
+        self.bank = match states {
+            Some(here) => self.plan_bank(here, &name, parent.as_ref(), agreed.as_ref()).await,
+            None => None,
+        };
+        let held = self.bank.as_ref().map(Banked::as_held).unwrap_or_default();
         let mine = local.as_ref().and_then(|packed| self.intent(thread, key, &channel, packed, parent.as_ref()));
 
         let standing = Standing {
             mine: mine.as_ref().map(|(_, content)| content),
             hash: local.as_ref().map(|packed| packed.hash.as_str()),
+            bank: &held,
             agreed: agreed.as_ref(),
             current: current.as_ref(),
         };
@@ -614,6 +831,94 @@ impl Engine<'_> {
             }
             Plan::Pull => self.pull(thread, key, &channel.id, current.as_ref(), None).await,
             Plan::Conflict => self.settle(thread, key, &channel, current.as_ref(), local.as_ref()).await,
+        }
+
+        // A slot the channel holds that this device has never had comes down whatever the save
+        // did: the two are one snapshot, but they are not one decision — a save that agrees, one
+        // that went up and one that came down all leave the same slot to fetch.
+        self.take_states(current.as_ref(), &name).await;
+    }
+
+    /// What a push would make of this game's bank: the plan, the parts to send and the slots to
+    /// take. None where this device holds no state and the channel's bank says nothing about the
+    /// core, which is the common case and costs no question.
+    async fn plan_bank(&mut self, here: &Here, name: &str, parent: Option<&Content>, agreed: Option<&Agreed>) -> Option<Banked> {
+        let mine = states::bank_here(&here.dir, &here.stem);
+        let theirs = parent.and_then(|p| p.bank.get(&here.core)).cloned().unwrap_or_default();
+        if mine.is_empty() && theirs.is_empty() {
+            return None;
+        }
+        let agreed_slots = agreed.map(|a| a.bank.get(&here.core).cloned().unwrap_or_default());
+        // The one case the slots cannot settle: a first sync against a bank that already has some.
+        let unknown: Vec<String> = if agreed_slots.is_none() && !theirs.is_empty() {
+            mine.keys().filter(|slot| !theirs.contains_key(*slot)).cloned().collect()
+        } else {
+            Vec::new()
+        };
+        let sharing = if unknown.is_empty() {
+            true
+        } else if let Some(answer) = agreed.and_then(|a| a.shares_new_slots) {
+            answer
+        } else {
+            let answer = share_new_slots(name, &unknown).await;
+            self.sharing = Some(answer);
+            answer
+        };
+
+        let plan = bank_plan(&mine, &theirs, agreed_slots.as_ref(), sharing);
+        for (slot, fate) in &plan.fates {
+            let said = match fate {
+                Fate::Removed => Some("was taken out of the channel elsewhere, so it is not put back"),
+                Fate::Drop => Some("is gone from here, so it goes out of the channel too"),
+                _ => None,
+            };
+            if let Some(said) = said {
+                let words = states::slot_named(slot).map_or_else(|| format!("slot {slot}"), states::Slot::in_words);
+                self.report.notes.push(format!("{name}: {words} {said}"));
+            }
+        }
+        let held = mine.iter().map(|(slot, h)| (slot.clone(), h.hash.clone())).collect();
+        let files = mine.into_iter().map(|(slot, h)| (slot, h.path)).collect();
+        let take = plan.take.iter().filter_map(|slot| plan.slots.get(slot).map(|h| (slot.clone(), h.clone()))).collect();
+        let lists_core = plan.slots != theirs;
+        Some(Banked { here: here.clone(), held, slots: plan.slots, files, take, lists_core })
+    }
+
+    /// Bring down the slots the channel holds that this device has never had, writing each where
+    /// RetroArch reads it.
+    ///
+    /// A state travels raw, so what arrives is checked against the hash the bank named before it
+    /// goes anywhere — the same check a save's download gets.
+    async fn take_states(&mut self, current: Option<&Snapshot>, name: &str) {
+        let Some(banked) = self.bank.clone() else { return };
+        if banked.take.is_empty() {
+            return;
+        }
+        let Some(current) = current else { return };
+        for (slot, hash) in &banked.take {
+            let Some(state) = current.states.get(&banked.here.core).and_then(|slots| slots.get(slot)) else { continue };
+            let words = states::slot_named(slot).map_or_else(|| format!("slot {slot}"), states::Slot::in_words);
+            let bytes = match self.client.download_snapshot_state(self.conn, state).await {
+                Ok(bytes) => bytes,
+                Err(e) => {
+                    self.report.notes.push(format!("{name}: {words} did not come down ({})", describe(&e)));
+                    continue;
+                }
+            };
+            if super::hash::file(&bytes) != *hash {
+                self.report.notes.push(format!("{name}: what arrived for {words} is not what the channel described"));
+                continue;
+            }
+            let Some(into) = states::slot_named(slot).map(|s| banked.here.dir.join(s.file(&banked.here.stem))) else {
+                continue;
+            };
+            match super::write_atomic(&into, &bytes) {
+                Ok(()) => {
+                    self.report.written.push(into);
+                    self.report.notes.push(format!("{name}: {words} came down from the channel"));
+                }
+                Err(e) => self.report.notes.push(format!("{name}: {words} could not be written ({e})")),
+            }
         }
     }
 
@@ -644,6 +949,11 @@ impl Engine<'_> {
         match key {
             ChannelKey::RomFile(id) => manifest.rom_file_id = Some(id),
             ChannelKey::PhysicalGame(id) => manifest.rom_id = Some(id),
+        }
+        if let Some(banked) = &self.bank
+            && banked.lists_core
+        {
+            manifest.states.insert(banked.here.core.clone(), banked.slots.clone());
         }
         match aim {
             Aim::Channel { id, expecting } => {
@@ -727,7 +1037,8 @@ impl Engine<'_> {
         }
 
         let (client, conn) = (self.client, self.conn);
-        let parts = [Part::save(name.clone(), packed.bytes.clone())];
+        let mut parts = vec![Part::save(name.clone(), packed.bytes.clone())];
+        parts.extend(self.state_parts());
         match offer(&parts, |carried| client.push_snapshot(conn, &manifest, carried)).await {
             Ok(PushedSnapshot::Created(snapshot)) => {
                 self.keep(thread, key, &snapshot, &packed.hash);
@@ -847,7 +1158,8 @@ impl Engine<'_> {
         let aim = Aim::Channel { id: channel_id, expecting: Some(current.id) };
         let manifest = self.manifest(thread, key, aim, packed);
         let (client, conn) = (self.client, self.conn);
-        let parts = [Part::save(name.clone(), packed.bytes.clone())];
+        let mut parts = vec![Part::save(name.clone(), packed.bytes.clone())];
+        parts.extend(self.state_parts());
         match offer(&parts, |carried| client.push_snapshot(conn, &manifest, carried)).await {
             Ok(PushedSnapshot::Created(snapshot)) => {
                 self.keep(thread, key, &snapshot, &packed.hash);
@@ -947,6 +1259,32 @@ impl Engine<'_> {
         }
     }
 
+    /// A part for each slot the push lists that this device holds, so RomM can be given the ones
+    /// it does not already have.
+    ///
+    /// [`offer`] sends only the parts the server asks for, and RomM finds a state it already holds
+    /// by hash — an older client's slot upload among them, which is how the bank takes those up
+    /// without a byte moving. So these are read from disk and almost never sent.
+    fn state_parts(&mut self) -> Vec<Part> {
+        let Some(banked) = &self.bank else { return Vec::new() };
+        let core = banked.here.core.clone();
+        let mut parts = Vec::new();
+        let mut unreadable = Vec::new();
+        for (slot, path) in &banked.files {
+            if !banked.slots.contains_key(slot) {
+                continue;
+            }
+            match fs::read(path) {
+                Ok(bytes) => parts.push(Part::state(core.clone(), slot.clone(), super::file_name(path), bytes)),
+                Err(e) => unreadable.push(format!("{slot} ({e})")),
+            }
+        }
+        for said in unreadable {
+            self.report.notes.push(format!("a save state could not be read to send it: {said}"));
+        }
+        parts
+    }
+
     /// Tell RomM this device plays from `snapshot`, which is what applying a download means.
     async fn hold(&mut self, snapshot_id: i64, name: &str) {
         let Some(device) = self.device.clone() else {
@@ -988,6 +1326,8 @@ impl Engine<'_> {
             snapshot_id: snapshot.id,
             digest: snapshot.digest.clone(),
             hash: hash.to_string(),
+            bank: self.bank.as_ref().map(Banked::as_held).unwrap_or_default(),
+            shares_new_slots: self.sharing,
             key: Some(key),
             stamp: thread.stamp.clone(),
             device: self.device.clone(),
@@ -1003,6 +1343,8 @@ impl Engine<'_> {
             snapshot_id: snapshot.id,
             digest: snapshot.digest.clone(),
             hash: hash.to_string(),
+            bank: self.bank.as_ref().map(Banked::as_held).unwrap_or_default(),
+            shares_new_slots: self.sharing,
             key: Some(key),
             stamp: thread.stamp.clone(),
             device: self.device.clone(),
@@ -1259,11 +1601,11 @@ mod tests {
         let mine = content(&"1".repeat(32));
         let theirs = holding(5, &content(&"2".repeat(32)));
         assert_eq!(
-            Standing { mine: Some(&mine), hash: Some(&"1".repeat(32)), agreed: None, current: None }.plan(),
+            Standing { mine: Some(&mine), hash: Some(&"1".repeat(32)), bank: &BTreeMap::new(), agreed: None, current: None }.plan(),
             Plan::Push
         );
-        assert_eq!(Standing { mine: None, hash: None, agreed: None, current: Some(&theirs) }.plan(), Plan::Pull);
-        assert_eq!(Standing { mine: None, hash: None, agreed: None, current: None }.plan(), Plan::Nothing);
+        assert_eq!(Standing { mine: None, hash: None, bank: &BTreeMap::new(), agreed: None, current: Some(&theirs) }.plan(), Plan::Pull);
+        assert_eq!(Standing { mine: None, hash: None, bank: &BTreeMap::new(), agreed: None, current: None }.plan(), Plan::Nothing);
     }
 
     #[test]
@@ -1273,7 +1615,7 @@ mod tests {
         let mine = content(&"1".repeat(32));
         let current = holding(5, &mine);
         assert_eq!(
-            Standing { mine: Some(&mine), hash: Some(&"1".repeat(32)), agreed: None, current: Some(&current) }.plan(),
+            Standing { mine: Some(&mine), hash: Some(&"1".repeat(32)), bank: &BTreeMap::new(), agreed: None, current: Some(&current) }.plan(),
             Plan::InSync
         );
     }
@@ -1285,13 +1627,13 @@ mod tests {
         let mine_old = content(&old);
         let theirs = holding(9, &content(&"3".repeat(32)));
 
-        let only_here = Standing { mine: Some(&mine_new), hash: Some(&new), agreed: Some(&agreed(&old, 9)), current: Some(&theirs) };
+        let only_here = Standing { mine: Some(&mine_new), hash: Some(&new), bank: &BTreeMap::new(), agreed: Some(&agreed(&old, 9)), current: Some(&theirs) };
         assert_eq!(only_here.plan(), Plan::Push, "this device changed, RomM is where it was");
 
-        let only_there = Standing { mine: Some(&mine_old), hash: Some(&old), agreed: Some(&agreed(&old, 5)), current: Some(&theirs) };
+        let only_there = Standing { mine: Some(&mine_old), hash: Some(&old), bank: &BTreeMap::new(), agreed: Some(&agreed(&old, 5)), current: Some(&theirs) };
         assert_eq!(only_there.plan(), Plan::Pull, "RomM moved to a snapshot this device has not seen");
 
-        let both = Standing { mine: Some(&mine_new), hash: Some(&new), agreed: Some(&agreed(&old, 5)), current: Some(&theirs) };
+        let both = Standing { mine: Some(&mine_new), hash: Some(&new), bank: &BTreeMap::new(), agreed: Some(&agreed(&old, 5)), current: Some(&theirs) };
         assert_eq!(both.plan(), Plan::Conflict);
     }
 
@@ -1304,8 +1646,85 @@ mod tests {
         let mine = Content { save: Some(saved(&hash, SaveShape::Multi, SaveFormat::Neutral)), ..Default::default() };
         let current = holding(5, &content(&hash));
         assert_ne!(mine.digest(), current.digest);
-        let standing = Standing { mine: Some(&mine), hash: Some(&hash), agreed: Some(&agreed(&hash, 5)), current: Some(&current) };
+        let standing = Standing { mine: Some(&mine), hash: Some(&hash), bank: &BTreeMap::new(), agreed: Some(&agreed(&hash, 5)), current: Some(&current) };
         assert_eq!(standing.plan(), Plan::InSync);
+    }
+
+    // ---- The snapshot bank -----------------------------------------------------------------
+
+    fn held(of: &[(&str, &str)]) -> BTreeMap<String, states::Held> {
+        of.iter()
+            .map(|(slot, hash)| (slot.to_string(), states::Held { path: PathBuf::from(slot), hash: hash.to_string() }))
+            .collect()
+    }
+
+    fn slots(of: &[(&str, &str)]) -> BTreeMap<String, String> {
+        of.iter().map(|(slot, hash)| (slot.to_string(), hash.to_string())).collect()
+    }
+
+    #[test]
+    fn a_slot_on_both_sides_is_this_devices_and_one_only_the_channel_has_comes_down() {
+        let plan = bank_plan(&held(&[("0", "aaa")]), &slots(&[("0", "old"), ("3", "ccc")]), Some(&slots(&[("0", "old")])), true);
+        assert_eq!(plan.fates["0"], Fate::Share, "ours is newer, and ours is what the bank takes");
+        assert_eq!(plan.fates["3"], Fate::Take, "and a slot this device has never had comes down");
+        assert_eq!(plan.slots, slots(&[("0", "aaa"), ("3", "ccc")]), "both are listed, so neither is dropped");
+        assert_eq!(plan.take, ["3"]);
+    }
+
+    #[test]
+    fn a_slot_deleted_here_goes_out_of_the_bank_and_one_deleted_elsewhere_stays_out() {
+        // Slot 3 was agreed and is gone from here: the player deleted it, and the bank follows.
+        let gone_here = bank_plan(&held(&[("0", "aaa")]), &slots(&[("0", "aaa"), ("3", "ccc")]), Some(&slots(&[("0", "aaa"), ("3", "ccc")])), true);
+        assert_eq!(gone_here.fates["3"], Fate::Drop);
+        assert_eq!(gone_here.slots, slots(&[("0", "aaa")]), "listing the core without it is what removes it");
+        assert!(gone_here.take.is_empty(), "and it is not fetched back first");
+
+        // Slot 3 was agreed and is gone from the channel: another device took it out.
+        let gone_there = bank_plan(&held(&[("0", "aaa"), ("3", "ccc")]), &slots(&[("0", "aaa")]), Some(&slots(&[("0", "aaa"), ("3", "ccc")])), true);
+        assert_eq!(gone_there.fates["3"], Fate::Removed);
+        assert_eq!(gone_there.slots, slots(&[("0", "aaa")]), "so this device does not put it back");
+    }
+
+    #[test]
+    fn a_slot_new_here_goes_up_without_asking_when_there_is_an_agreement_to_read() {
+        let plan = bank_plan(&held(&[("0", "aaa"), ("5", "eee")]), &slots(&[("0", "aaa")]), Some(&slots(&[("0", "aaa")])), false);
+        assert_eq!(plan.fates["5"], Fate::Share, "never agreed, so it is progress the bank has not seen");
+        assert_eq!(plan.slots, slots(&[("0", "aaa"), ("5", "eee")]), "and `sharing` is not consulted");
+    }
+
+    #[test]
+    fn a_first_sync_against_a_bank_that_has_slots_is_the_one_case_the_player_decides() {
+        let mine = held(&[("0", "aaa"), ("5", "eee")]);
+        let theirs = slots(&[("0", "aaa")]);
+        let sharing = bank_plan(&mine, &theirs, None, true);
+        assert_eq!(sharing.slots, slots(&[("0", "aaa"), ("5", "eee")]));
+        let leaving = bank_plan(&mine, &theirs, None, false);
+        assert_eq!(leaving.fates["5"], Fate::Removed, "left out of the bank, and still here");
+        assert_eq!(leaving.slots, theirs, "which leaves the bank as it was");
+    }
+
+    #[test]
+    fn a_first_sync_against_an_empty_bank_needs_no_answer_because_nothing_can_be_resurrected() {
+        let plan = bank_plan(&held(&[("0", "aaa"), ("5", "eee")]), &BTreeMap::new(), None, false);
+        assert_eq!(plan.slots, slots(&[("0", "aaa"), ("5", "eee")]), "even with `sharing` false");
+    }
+
+    #[test]
+    fn a_core_the_push_says_nothing_about_keeps_every_slot_it_had() {
+        // What `Engine::manifest` reads: the core is named only when the push would change it.
+        let same = bank_plan(&held(&[("0", "aaa")]), &slots(&[("0", "aaa")]), Some(&slots(&[("0", "aaa")])), true);
+        assert_eq!(same.slots, slots(&[("0", "aaa")]), "and `slots == theirs`, so the manifest leaves the core out");
+        // Which `resolve` then carries, bank and all.
+        let parent = Content { save: None, bank: BTreeMap::from([("snes9x".into(), slots(&[("0", "aaa")]))]) };
+        let carried = resolve(&Manifest::default(), Some(&parent)).expect("a resolution");
+        assert_eq!(carried.bank, parent.bank);
+    }
+
+    #[test]
+    fn emptying_a_core_is_the_one_time_it_is_named_with_nothing() {
+        let parent = Content { save: None, bank: BTreeMap::from([("snes9x".into(), slots(&[("0", "aaa")]))]) };
+        let manifest = Manifest { states: BTreeMap::from([("snes9x".into(), BTreeMap::new())]), ..Manifest::default() };
+        assert!(resolve(&manifest, Some(&parent)).expect("a resolution").bank.is_empty());
     }
 
     fn scratch(name: &str) -> PathBuf {
@@ -1446,9 +1865,10 @@ mod tests {
     }
 
     /// Values a real 5.5.2 server produced for content pushed to it, so these are the protocol as
-    /// deployed rather than as read. A save of `b"deckhand probe save bytes"` declared SINGLE and
-    /// native came back with this digest; a two-member unit holding `save.sram` and `clock.rtc`
-    /// came back with this content hash.
+    /// deployed rather than as read. A save declared SINGLE and native came back with this digest;
+    /// a two-member unit holding `save.sram` and `clock.rtc` came back with this content hash; and
+    /// two snapshots whose bank held one state came back with the last two digests, which is the
+    /// bank taking part in the digest exactly as computed here.
     #[test]
     fn the_digest_and_the_unit_hash_are_the_ones_a_real_server_returned() {
         let probe = Content {
@@ -1462,6 +1882,23 @@ mod tests {
             super::super::hash::set(&unit),
             "370c2619393cc168cdacc44518b295ce",
             "what the server stored as the unit's content_hash"
+        );
+
+        // Two snapshots on the same server that shared one state and differed only in their save.
+        let banked = |hash: &str| Content {
+            save: Some(saved(hash, SaveShape::Single, SaveFormat::Native)),
+            bank: BTreeMap::from([(
+                "snes9x".to_string(),
+                BTreeMap::from([("0".to_string(), "33b29b51796c80d0a043c4340403dd3f".to_string())]),
+            )]),
+        };
+        assert_eq!(
+            banked("28b76410c7038841837346e742a29858").digest(),
+            "sha256:760ba4b19e733585ab66b4768ce6e2d0a696233ad038c14d669446b41e70ed6c"
+        );
+        assert_eq!(
+            banked("c06ee96f3402acc264004057eab5107a").digest(),
+            "sha256:5036559b8bbf5490ccac64412466b1eb2c99f69aa2bb7dc4194ac2562860303b"
         );
     }
 }

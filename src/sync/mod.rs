@@ -537,6 +537,9 @@ pub async fn run(
     // outside every channel, and a snapshot's save listed without a slot is not a slot's for a
     // negotiation to reason about.
     if has_channels(client, connection).await? {
+        // The sweep's states are not in these jobs: they go through [`states`] as before, since a
+        // sweep has no core named for a game it did not launch, and a bank is one core's. Stage 8's
+        // removal of the slot engine is where the two meet.
         let (of_channel, keyless) = with_channel_keys(client, connection, store, threads).await;
         let mut report = Report { folder: install.saves.clone(), ..channels::sync(client, connection, store, of_channel).await? };
         for name in &unmatched {
@@ -893,10 +896,21 @@ pub async fn sync_rom(
             (launched(&saves).map(|save| retroarch_thread(rom_id, stamp.cloned(), save)).into_iter().collect(), folder.to_path_buf())
         }
     };
-    let mut report = match save_route(client, connection, rom_id).await? {
+    let route = save_route(client, connection, rom_id).await?;
+    // A snapshot is a save and a bank at one moment, so the states go up with the save rather than
+    // after it. Where the state folder cannot be worked out there is no bank to send, and the
+    // note below says so for the slot engine as much as for this one.
+    let bank = route.and(install.game_states_dir(rom, core).ok()).and_then(|dir| {
+        let stem = rom.file_stem().and_then(|s| s.to_str())?;
+        Some(channels::Here { dir, stem: stem.to_string(), core: states::Core::of(core, install).tag().to_string() })
+    });
+    let mut report = match route {
         // RomM 5.5: the game's save is a channel's newest snapshot — see [`channels`].
         Some(key) => {
-            let of_channel = threads.into_iter().map(|thread| (thread, key)).collect();
+            let of_channel = threads
+                .into_iter()
+                .map(|thread| channels::Job { thread, key, states: bank.clone() })
+                .collect();
             Report { folder: folder.clone(), ..channels::sync(client, connection, store, of_channel).await? }
         }
         None => match session::sync(client, connection, store, threads, &[rom_id], plays, &|_| None).await? {
@@ -918,7 +932,13 @@ pub async fn sync_rom(
 
     // Its save states, beside — see [`states`]. Tagged with the core, which is what decides whether
     // a state loads anywhere else.
+    //
+    // Not on a server with channels: there the states went up *inside* the snapshot, as its bank,
+    // and running the slot engine over them as well would file every one of them a second time
+    // under its own name. The two engines keep their own indexes, so neither would be wrong — only
+    // RomM would hold each state twice until stage 8 takes the old names away.
     match (install.game_states_dir(rom, core), rom.file_stem().and_then(|s| s.to_str())) {
+        _ if bank.is_some() => {}
         (Ok(dir), Some(stem)) => {
             let mut states = Run::with_index(client, connection, store, dir.clone(), "state-index.json").stamped(stamp.cloned());
             states.states(&dir, stem, rom_id, &states::Core::of(core, install)).await;
@@ -988,7 +1008,7 @@ async fn with_channel_keys(
     conn: &Connection,
     store: &Path,
     threads: Vec<Thread>,
-) -> (Vec<(Thread, ChannelKey)>, Vec<String>) {
+) -> (Vec<channels::Job>, Vec<String>) {
     use futures::StreamExt;
 
     let memory = channels::Memory::load(store.join(channels::MEMORY_FILE));
@@ -1020,7 +1040,9 @@ async fn with_channel_keys(
     let mut of_channel = Vec::with_capacity(threads.len());
     for thread in threads {
         match known.get(&thread.rom_id) {
-            Some(key) => of_channel.push((thread, *key)),
+            // No bank: a sweep does not know which core a game it did not launch runs under, and
+            // a bank is one core's.
+            Some(key) => of_channel.push(channels::Job { thread, key: *key, states: None }),
             // Its game has a note above already; the save stays as it is rather than going up
             // outside every channel.
             None => continue,
@@ -2706,5 +2728,130 @@ mod tests {
         assert!(said[2].contains(r#""expected_current_id":15"#), "and the re-post expects the third copy: {}", said[2]);
         assert_eq!(fs::read_to_string(&save).unwrap(), mine(), "which is this device's, kept");
         assert!(report.failed.is_empty(), "{report:?}");
+    }
+
+    /// A snapshot holding `bytes` as its save and `bank` as its states.
+    fn snapshot_with_bank(id: i64, bytes: &str, bank: serde_json::Value) -> String {
+        let mut value: serde_json::Value = serde_json::from_str(&server_snapshot(id, bytes)).unwrap();
+        value["states"] = bank;
+        value.to_string()
+    }
+
+    /// One state in a snapshot's bank, as RomM describes it.
+    fn server_state(id: i64, bytes: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "file_name": format!("{CHRONO}.state"),
+            "file_size_bytes": bytes.len(),
+            "content_hash": hash::file(bytes.as_bytes()),
+            "download_path": format!("/api/states/{id}/content"),
+        })
+    }
+
+    #[tokio::test]
+    async fn a_launchs_save_states_go_up_inside_the_snapshot_as_its_bank() {
+        let device = Device::sorted("bank-push");
+        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{CHRONO}.srm"));
+        fs::create_dir_all(save.parent().unwrap()).unwrap();
+        fs::write(&save, "progress").unwrap();
+        // With no savestate directory configured, RetroArch keeps states beside the game.
+        fs::create_dir_all(device.root.join("roms/snes")).unwrap();
+        let state = device.root.join("roms/snes").join(format!("{CHRONO}.state"));
+        fs::write(&state, "a state").unwrap();
+
+        let (host, requests, bodies) = stub_server::start_scripted(vec![
+            ("GET /api/heartbeat", vec![(200, CHANNEL_HEARTBEAT.into())]),
+            ("GET /api/roms/", vec![(200, rom_with_one_file())]),
+            ("GET /api/channels", vec![(200, "[]".into())]),
+            (
+                "POST /api/snapshots",
+                vec![
+                    // RomM has neither the save nor the state, and names both.
+                    (400, r#"{"missing": ["save", "state:snes9x:0"]}"#.into()),
+                    (201, server_snapshot(1, "progress")),
+                ],
+            ),
+        ])
+        .await;
+        let conn = as_device(host, "this-deck");
+        let report = launch_as(&device, &conn, Some("snes9x")).await.unwrap();
+
+        assert_eq!(report.pushed, vec![format!("{CHRONO}.srm")], "{report:?}");
+        let asked = requests.lock().unwrap().clone();
+        let said = pushed_manifests(&asked, &bodies.lock().unwrap());
+        assert!(
+            said[0].contains(&format!(r#""states":{{"snes9x":{{"0":"{}"}}}}"#, hash::file(b"a state"))),
+            "the bank names the slot and its hash: {}",
+            said[0]
+        );
+        // And the slot engine does not file the same state under a name of its own as well.
+        assert!(
+            !asked.iter().any(|r| r.starts_with("POST /api/states") || r.starts_with("GET /api/states")),
+            "the states went up inside the snapshot, not beside it: {asked:?}"
+        );
+        // Both parts were asked for, and both were carried on the second lap.
+        let sizes = push_bodies(&asked);
+        assert!(sizes[1] > sizes[0], "the second lap carried the content: {sizes:?}");
+    }
+
+    #[tokio::test]
+    async fn a_slot_in_the_channels_bank_that_this_device_has_never_had_comes_down_to_it() {
+        let device = Device::sorted("bank-pull");
+        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{CHRONO}.srm"));
+        fs::create_dir_all(save.parent().unwrap()).unwrap();
+        fs::write(&save, "progress").unwrap();
+        fs::create_dir_all(device.root.join("roms/snes")).unwrap();
+        // An agreement on snapshot 9 with an empty bank: the save agrees and the slot is new.
+        let mut memory = channels::Memory::load(device.store().join(channels::MEMORY_FILE));
+        memory
+            .set(
+                &save,
+                channels::Agreed {
+                    rom_id: 1,
+                    channel_id: "01a265ed-0000-7000-8000-000000000001".into(),
+                    snapshot_id: 9,
+                    digest: "sha256:9".into(),
+                    hash: hash::file(b"progress"),
+                    key: Some(ChannelKey::RomFile(7)),
+                    device: Some("this-deck".into()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let bank = serde_json::json!({ "snes9x": { "3": server_state(44, "their state") } });
+        let channel = serde_json::json!([{
+            "id": "01a265ed-0000-7000-8000-000000000001",
+            "label": "default",
+            "is_own": true,
+            "current_snapshot_id": 9,
+            "rom_file_id": 7,
+            "snapshot_count": 1,
+            "current": serde_json::from_str::<serde_json::Value>(&snapshot_with_bank(9, "progress", bank)).unwrap(),
+        }])
+        .to_string();
+
+        let (host, requests, bodies) = stub_server::start_scripted(vec![
+            ("GET /api/heartbeat", vec![(200, CHANNEL_HEARTBEAT.into())]),
+            ("GET /api/roms/", vec![(200, rom_with_one_file())]),
+            ("GET /api/channels", vec![(200, channel)]),
+            ("GET /api/states/44/content", vec![(200, "their state".into())]),
+            ("POST /api/snapshots", vec![(200, snapshot_with_bank(9, "progress", serde_json::json!({})))]),
+        ])
+        .await;
+        let conn = as_device(host, "this-deck");
+        let report = launch_as(&device, &conn, Some("snes9x")).await.unwrap();
+
+        let landed = device.root.join("roms/snes").join(format!("{CHRONO}.state3"));
+        assert_eq!(fs::read_to_string(&landed).unwrap(), "their state", "{report:?}");
+        // The save already agrees, so this is the bank moving on its own.
+        let asked = requests.lock().unwrap().clone();
+        assert!(asked.iter().any(|r| r.contains("/api/states/44/content")), "{asked:?}");
+        // And the push that follows keeps the slot in the bank rather than dropping it.
+        let said = pushed_manifests(&asked, &bodies.lock().unwrap());
+        assert!(
+            said.iter().all(|m| !m.contains(r#""states":{"snes9x":{}}"#)),
+            "a core is never emptied by a device that simply did not have its slots: {said:?}"
+        );
     }
 }
