@@ -883,4 +883,24 @@ mod tests {
         assert_eq!(*calls.borrow(), 2);
         assert!(error.message.contains("did not accept"), "{}", error.message);
     }
+
+    /// Values a real 5.5.2 server produced for content pushed to it, so these are the protocol as
+    /// deployed rather than as read. A save of `b"deckhand probe save bytes"` declared SINGLE and
+    /// native came back with this digest; a two-member unit holding `save.sram` and `clock.rtc`
+    /// came back with this content hash.
+    #[test]
+    fn the_digest_and_the_unit_hash_are_the_ones_a_real_server_returned() {
+        let probe = Content {
+            save: Some(saved("7dc971cc4b83f5c2e27ed38e5caee2ab", SaveShape::Single, SaveFormat::Native)),
+            ..Default::default()
+        };
+        assert_eq!(probe.digest(), "sha256:24f8affc82e08b8d66bf9a385a34f7b828c6178f95b412881513af566e05824b");
+
+        let unit = [("clock.rtc".to_string(), b"probe rtc".to_vec()), ("save.sram".to_string(), b"probe sram".to_vec())];
+        assert_eq!(
+            super::super::hash::set(&unit),
+            "370c2619393cc168cdacc44518b295ce",
+            "what the server stored as the unit's content_hash"
+        );
+    }
 }

@@ -1026,6 +1026,12 @@ impl RommClient {
     /// The channels of one rom file, or of a physical game (`GET /api/channels`).
     ///
     /// Newest first is not promised, so a caller that wants the newest sorts by `updated_at`.
+    ///
+    /// No `device_id` is sent, deliberately. Naming one has RomM record each channel's current as
+    /// the current that device knows, which is then what a push *without* `expected_current_id`
+    /// expects — so a listing would quietly move the baseline a later push is judged against.
+    /// Deckhand states `expected_current_id` on every push instead, and records what this device
+    /// holds only when it actually takes a snapshot ([`RommClient::fetch_snapshot`] with `hold`).
     pub async fn fetch_channels(&self, conn: &Connection, key: ChannelKey) -> Result<Vec<Channel>> {
         let mut url = endpoint(conn, "/api/channels")?;
         match key {
@@ -1062,21 +1068,27 @@ impl RommClient {
         self.execute_json(self.api(conn, reqwest::Method::PATCH, url).json(&Value::Object(body))).await
     }
 
-    /// Stop recording this device as holding anything in a channel (`DELETE /api/channels/{id}/held`).
-    pub async fn clear_held(&self, conn: &Connection, channel_id: &str) -> Result<()> {
-        let url = endpoint(conn, &format!("/api/channels/{}/held", urlencode(channel_id)))?;
+    /// Stop recording a device as holding anything in a channel
+    /// (`DELETE /api/channels/{id}/held`).
+    ///
+    /// `device_id` is this device's. RomM refuses the call with 400 when the request names no
+    /// device and the token is not bound to one, so it is named rather than left to the token.
+    pub async fn clear_held(&self, conn: &Connection, channel_id: &str, device_id: &str) -> Result<()> {
+        let mut url = endpoint(conn, &format!("/api/channels/{}/held", urlencode(channel_id)))?;
+        url.query_pairs_mut().append_pair("device_id", device_id);
         self.execute(self.api(conn, reqwest::Method::DELETE, url)).await.map(|_| ())
     }
 
     /// One snapshot (`GET /api/snapshots/{id}`).
     ///
-    /// With `hold`, RomM records it as the snapshot this device plays from, which is what a download
-    /// applying it means. Held is recorded against the device the client token is bound to, so this
-    /// names none itself.
-    pub async fn fetch_snapshot(&self, conn: &Connection, snapshot_id: i64, hold: bool) -> Result<Snapshot> {
+    /// `hold` records it as the snapshot that device plays from, which is what applying a download
+    /// means. It needs a device: RomM answers 400 "A device is required" when the request names
+    /// none and the client token is not bound to one, so the device is named rather than left to
+    /// the token. Naming this device's own needs no extra scope.
+    pub async fn fetch_snapshot(&self, conn: &Connection, snapshot_id: i64, hold: Option<&str>) -> Result<Snapshot> {
         let mut url = endpoint(conn, &format!("/api/snapshots/{snapshot_id}"))?;
-        if hold {
-            url.query_pairs_mut().append_pair("hold", "true");
+        if let Some(device_id) = hold {
+            url.query_pairs_mut().append_pair("hold", "true").append_pair("device_id", device_id);
         }
         self.execute_json(self.api(conn, reqwest::Method::GET, url)).await
     }
