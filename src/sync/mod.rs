@@ -34,6 +34,7 @@
 mod index;
 pub(crate) mod names;
 pub mod channels;
+pub mod neutral;
 pub mod device;
 pub mod hash;
 pub mod progress;

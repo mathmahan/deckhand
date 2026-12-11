@@ -267,7 +267,9 @@ impl Thread {
             Place::File(path) => match fs::read(path) {
                 Ok(bytes) => {
                     let hash = hash::file(&bytes);
-                    Ok(Some(units::Packed { bytes, hash, modified: modified(path) }))
+                    // A battery save is the emulator's own file, whatever form it keeps it in.
+                    let format = crate::romm::models::SaveFormat::Native;
+                    Ok(Some(units::Packed { bytes, hash, modified: modified(path), format, disagreement: None }))
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e.to_string()),
@@ -280,7 +282,9 @@ impl Thread {
                 let modified = bundle.files.iter().filter_map(|(_, p)| modified(p)).max();
                 let hash = hash::set(&set);
                 let bytes = standalone::pack(&set).map_err(|e| format!("could not zip it ({e})"))?;
-                Ok(Some(units::Packed { bytes, hash, modified }))
+                // The shape before sigil: the save folder's own files under their own names.
+                let format = crate::romm::models::SaveFormat::Native;
+                Ok(Some(units::Packed { bytes, hash, modified, format, disagreement: None }))
             }
             Place::Sigil(unit) => unit.content(),
         }

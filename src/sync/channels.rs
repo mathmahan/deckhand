@@ -552,6 +552,13 @@ impl Engine<'_> {
             Ok(local) => local,
             Err(e) => return self.report.fail(Some(rom_id), &name, false, e),
         };
+        // Sigil collected the unit but RomM's rule would refuse its names as neutral: the two
+        // specifications disagree, so the save goes up native and the disagreement is said once.
+        if let Some(packed) = &local
+            && let Some(why) = &packed.disagreement
+        {
+            self.report.notes.push(format!("{name}: sent in the emulator's own form ({why})"));
+        }
         let channels = match self.client.fetch_channels(self.conn, key).await {
             Ok(channels) => channels,
             Err(e) => return self.report.fail(Some(rom_id), &name, false, describe(&e)),
@@ -630,7 +637,7 @@ impl Engine<'_> {
     fn manifest(&self, thread: &Thread, key: ChannelKey, aim: Aim<'_>, packed: &super::units::Packed) -> Manifest {
         let shape = thread.shape(&packed.bytes);
         let mut manifest = Manifest {
-            save: Some(Some(SaveEntry::by_hash(packed.hash.clone(), shape, SaveFormat::Native))),
+            save: Some(Some(SaveEntry::by_hash(packed.hash.clone(), shape, packed.format))),
             emulator: Some(thread.emulator.clone()),
             ..Manifest::default()
         };

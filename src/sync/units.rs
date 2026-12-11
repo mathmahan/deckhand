@@ -29,6 +29,7 @@ use super::retroarch::Install;
 use super::session::{self, Place, Thread};
 use super::standalone;
 use crate::library::Stamp;
+use crate::romm::models::{SaveFormat, SaveShape};
 use crate::sigil::{self, Shape};
 
 /// A game, as much of it as finding its saves takes.
@@ -95,6 +96,11 @@ pub struct Packed {
     /// RomM's content hash of `bytes` — see [`super::hash::of_upload`].
     pub hash: String,
     pub modified: Option<SystemTime>,
+    /// The form `bytes` are in, as a snapshot's save declares it — see [`super::neutral`].
+    pub format: SaveFormat,
+    /// Why the unit is not neutral though sigil collected it: the two specifications disagreed,
+    /// which is worth saying rather than passing over. None in every ordinary case.
+    pub disagreement: Option<String>,
 }
 
 impl Unit {
@@ -151,10 +157,45 @@ impl Unit {
     /// one and carries the other — would otherwise pack the game's saves twice.
     pub fn content(&self) -> Result<Option<Packed>, String> {
         let unit = self.request.collect(None).map_err(|e| e.to_string())?;
+        let located = unit.located;
+        let artifact = unit.artifact.clone();
         let Some(data) = unit.data else { return Ok(None) };
         let files = if self.members.is_empty() { &self.shared } else { &self.members };
         let modified = files.iter().filter_map(|p| fs::metadata(p).and_then(|m| m.modified()).ok()).max();
-        Ok(Some(Packed { bytes: data, hash: unit.content_hash, modified }))
+        let (format, disagreement) = self.form_of(&data, &artifact, located);
+        Ok(Some(Packed { bytes: data, hash: unit.content_hash, modified, format, disagreement }))
+    }
+
+    /// Which form the unit is in, and why it is not the neutral one where sigil collected it.
+    ///
+    /// Sigil collecting the unit is what makes it neutral: a system it syncs is packed into its own
+    /// cross-emulator form, and one it only locates keeps the emulator's file names. RomM's rule
+    /// over those names is then a cross-check, not the decision — see [`super::neutral`].
+    fn form_of(&self, bytes: &[u8], artifact: &str, located: bool) -> (SaveFormat, Option<String>) {
+        if located {
+            return (SaveFormat::Native, None);
+        }
+        let Some(platform) = self.request.platform.as_deref() else { return (SaveFormat::Native, None) };
+        let shape = self.travels_as(bytes);
+        let members = match super::hash::zip_entries(bytes) {
+            Some(entries) => entries.into_iter().map(|(name, _)| name).collect(),
+            None => vec![artifact.to_string()],
+        };
+        match super::neutral::accepts(platform, shape, &members) {
+            Ok(()) => (SaveFormat::Neutral, None),
+            Err(why) => (SaveFormat::Native, Some(why)),
+        }
+    }
+
+    /// The shape RomM would read `bytes` as — [`super::session::Thread::shape`] for a unit.
+    fn travels_as(&self, bytes: &[u8]) -> SaveShape {
+        match self.shape {
+            Shape::Single => SaveShape::Single,
+            Shape::Multi => SaveShape::Multi,
+            Shape::Folder => SaveShape::Folder,
+            Shape::None if super::hash::zip_entries(bytes).is_some() => SaveShape::Multi,
+            Shape::None => SaveShape::Single,
+        }
     }
 
     /// What is here: RomM's hash of the unit, its size, and when its files last changed. None when
@@ -769,6 +810,75 @@ mod tests {
         let (_, written) = unit.put(&body, None, "Super Mario 64 (USA).zip").unwrap();
         assert!(written.iter().all(|p| !p.to_string_lossy().contains("Super Mario 64 (USA)/")), "{written:?}");
         assert_eq!(&fs::read(dir.join("saves/Super Mario 64 (USA).srm")).unwrap()[..8], b"PROGRESS");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_n64_units_zip_of_save_types_goes_up_as_the_neutral_form_it_is() {
+        let dir = temp("n64-format");
+        let mut rom = vec![0u8; 0x1000];
+        rom[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
+        rom[0x20..0x34].copy_from_slice(b"SUPER MARIO 64      ");
+        rom[0x3B..0x3F].copy_from_slice(b"NSME");
+        let rom_path = dir.join("Super Mario 64 (USA).z64");
+        fs::write(&rom_path, &rom).unwrap();
+        fs::create_dir_all(dir.join("saves")).unwrap();
+        let mut srm = vec![0u8; 0x48800];
+        srm[..8].copy_from_slice(b"PROGRESS");
+        fs::write(dir.join("saves/Super Mario 64 (USA).srm"), &srm).unwrap();
+        let identity = sigil::identify(&rom_path, Some("n64")).unwrap();
+        let unit = unit(
+            sigil::Request {
+                layout: "mupen64plus_next".into(),
+                platform: Some("n64".into()),
+                content: rom_path.clone(),
+                identity: Some(identity),
+                options: Vec::new(),
+                root: dir.join("saves"),
+                profile: None,
+                game_ids: vec![identity.title_id()],
+            },
+            Vec::new(),
+        );
+
+        let packed = unit.content().unwrap().expect("a unit");
+        assert_eq!(packed.format, SaveFormat::Neutral, "{:?}", packed.disagreement);
+        assert_eq!(packed.disagreement, None);
+        // And the names in it are the save types RomM's rule names, not the core's file.
+        let entries: Vec<String> = super::super::hash::zip_entries(&packed.bytes).unwrap().into_iter().map(|(n, _)| n).collect();
+        assert!(entries.iter().all(|n| !n.contains(".srm")), "{entries:?}");
+        assert_eq!(super::super::neutral::accepts("n64", SaveShape::Multi, &entries), Ok(()), "{entries:?}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_snes_save_goes_up_in_the_cores_own_form_because_sigil_has_no_sync_for_it() {
+        let dir = temp("snes-format");
+        let rom_path = dir.join("Chrono Trigger (USA).sfc");
+        fs::write(&rom_path, vec![0u8; 0x8000]).unwrap();
+        fs::create_dir_all(dir.join("saves")).unwrap();
+        fs::write(dir.join("saves/Chrono Trigger (USA).srm"), b"progress").unwrap();
+        let unit = unit(
+            sigil::Request {
+                layout: "snes9x".into(),
+                platform: Some("snes".into()),
+                content: rom_path.clone(),
+                identity: None,
+                options: Vec::new(),
+                root: dir.join("saves"),
+                profile: None,
+                game_ids: Vec::new(),
+            },
+            Vec::new(),
+        );
+
+        let packed = unit.content().unwrap().expect("a unit");
+        // Sigil only locates the family — RomM calls them native-save platforms itself — so the
+        // unit is the core's own `.srm`, which RomM's `save.sram` form would refuse as neutral.
+        assert_eq!(packed.format, SaveFormat::Native);
+        assert_eq!(packed.disagreement, None, "and that is no disagreement: sigil never claimed otherwise");
+        assert_eq!(packed.bytes, b"progress", "the file as it is on disk");
+        assert!(super::super::neutral::accepts("snes", SaveShape::Single, &["Chrono Trigger (USA).srm".to_string()]).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

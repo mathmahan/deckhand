@@ -276,6 +276,12 @@ pub struct Collected {
     pub data: Option<Vec<u8>>,
     /// RomM's `content_hash` of the unit.
     pub content_hash: String,
+    /// True when sigil has no sync for this system, so the located files were packed under their
+    /// own names ([`Request::pack_located`]) rather than collected into sigil's form.
+    ///
+    /// This is what says whether the unit is RomM's `neutral` form or its `native` one — see
+    /// [`crate::sync::neutral`].
+    pub located: bool,
 }
 
 /// What putting a unit back did — see [`Request::restore`].
@@ -445,12 +451,12 @@ impl Request {
         }
         // No saves at all is an empty unit, not a failure: a game never played here.
         if rc == ffi::SIGIL_ERR_NOT_FOUND {
-            return Ok(Collected { artifact: result.artifact, data: None, content_hash: String::new() });
+            return Ok(Collected { artifact: result.artifact, data: None, content_hash: String::new(), located: false });
         }
         if rc != ffi::SIGIL_OK {
             return Err(Error::new(rc, Some(result.problem)));
         }
-        Ok(Collected { artifact: result.artifact, data: result.data, content_hash: result.content_hash })
+        Ok(Collected { artifact: result.artifact, data: result.data, content_hash: result.content_hash, located: false })
     }
 
     /// Put `unit` — RomM's — in place of the game's saves here, writing only this game's files and
@@ -482,7 +488,7 @@ impl Request {
     fn pack_located(&self) -> Result<Collected, Error> {
         let resolved = self.resolve()?;
         if resolved.members.is_empty() {
-            return Ok(Collected { artifact: resolved.artifact, data: None, content_hash: String::new() });
+            return Ok(Collected { artifact: resolved.artifact, data: None, content_hash: String::new(), located: true });
         }
         let io = |e: std::io::Error, path: &Path| Error { code: -2, message: format!("can't read {}: {e}", path.display()), problem: None };
         let data = match resolved.shape {
@@ -499,7 +505,7 @@ impl Request {
             }
         };
         let content_hash = crate::sync::hash::of_upload(&data);
-        Ok(Collected { artifact: resolved.artifact, data: Some(data), content_hash })
+        Ok(Collected { artifact: resolved.artifact, data: Some(data), content_hash, located: true })
     }
 
     /// [`Request::restore`] for a system sigil only locates: each file of `unit` written where the
