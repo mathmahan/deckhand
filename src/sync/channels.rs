@@ -255,6 +255,11 @@ pub struct Agreed {
     pub digest: String,
     /// RomM's content hash of this device's save at the time — see [`super::hash::of_upload`].
     pub hash: String,
+    /// Which of the game's rows RomM files its channels under. Kept so a sweep need not ask: only
+    /// `GET /api/roms/{id}` says which files a game has, and asking that of every game on the
+    /// device would be a request each. None in an agreement from before this was kept.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<ChannelKey>,
     /// Which rom `rom_id` was, so an agreement is not read against a rebuilt library — see
     /// [`super::index::Entry::stamp`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -408,6 +413,20 @@ impl Agreed {
     pub fn channel_for(&self, rom_id: i64, stamp: Option<&Stamp>, device: Option<&str>) -> Option<&str> {
         self.is_about(rom_id, stamp, device, &self.channel_id).then_some(self.channel_id.as_str())
     }
+
+    /// The channel key recorded for this save, if the agreement is one to go by.
+    ///
+    /// The rom row is checked but the server is not: a key is the library's, not one database's
+    /// numbering of its saves, and the stamp is what says the library still has the game where it
+    /// was. A key read against the wrong row is caught by RomM, which answers 404 for a file that
+    /// is not there.
+    pub fn key_for(&self, rom_id: i64, stamp: Option<&Stamp>) -> Option<ChannelKey> {
+        let same_row = match (&self.stamp, stamp) {
+            (Some(then), Some(now)) => then.same_row(now),
+            _ => true,
+        };
+        (self.rom_id == rom_id && same_row).then_some(self.key).flatten()
+    }
 }
 
 /// Make the push, carrying only the content RomM says it does not already have.
@@ -550,7 +569,7 @@ impl Engine<'_> {
             Plan::Nothing => {}
             Plan::InSync => {
                 if let (Some(packed), Some(current)) = (&local, &current) {
-                    self.remember(thread, &channel, current, &packed.hash);
+                    self.remember(thread, key, &channel, current, &packed.hash);
                 }
                 self.report.agreed(Some(rom_id), &name, false);
             }
@@ -558,7 +577,7 @@ impl Engine<'_> {
                 let packed = local.as_ref().expect("a push has something to push");
                 self.push(thread, key, Some(&channel), packed, false).await;
             }
-            Plan::Pull => self.pull(thread, &channel, current.as_ref(), None).await,
+            Plan::Pull => self.pull(thread, key, &channel, current.as_ref(), None).await,
             Plan::Conflict => self.settle(thread, key, &channel, current.as_ref(), local.as_ref()).await,
         }
     }
@@ -680,7 +699,7 @@ impl Engine<'_> {
         let parts = [Part::save(name.clone(), packed.bytes.clone())];
         match offer(&parts, |carried| client.push_snapshot(conn, &manifest, carried)).await {
             Ok(PushedSnapshot::Created(snapshot)) => {
-                self.keep(thread, &snapshot, &packed.hash);
+                self.keep(thread, key, &snapshot, &packed.hash);
                 if settling {
                     let said = format!("{name}: kept this device's copy; RomM keeps the other");
                     self.report.settled(Some(rom_id), &name, false, true, None, said);
@@ -689,7 +708,7 @@ impl Engine<'_> {
                 }
             }
             Ok(PushedSnapshot::Unchanged(snapshot)) => {
-                self.keep(thread, &snapshot, &packed.hash);
+                self.keep(thread, key, &snapshot, &packed.hash);
                 self.report.agreed(Some(rom_id), &name, false);
             }
             // The channel moved on while this push was being built. RomM kept the push as a branch,
@@ -729,7 +748,7 @@ impl Engine<'_> {
     /// agreed on, which the channel holds a snapshot of. A copy that had moved on would have been
     /// a [`Plan::Conflict`] instead, and that goes through [`Engine::settle`], which keeps it
     /// first. On a device with no save at all there is nothing to keep.
-    async fn pull(&mut self, thread: &Thread, channel: &Channel, current: Option<&Snapshot>, aside: Option<PathBuf>) {
+    async fn pull(&mut self, thread: &Thread, key: ChannelKey, channel: &Channel, current: Option<&Snapshot>, aside: Option<PathBuf>) {
         let (rom_id, name) = (thread.rom_id, thread.name.clone());
         let Some(current) = current else { return };
         let Some(save) = current.save.as_ref() else {
@@ -750,7 +769,7 @@ impl Engine<'_> {
         match thread.put(&bytes, made, server_name) {
             Ok((here, written)) => {
                 self.report.written.extend(written);
-                self.remember(thread, channel, current, &here);
+                self.remember(thread, key, channel, current, &here);
                 self.hold(current.id, &name).await;
                 match aside {
                     Some(kept) => {
@@ -781,7 +800,7 @@ impl Engine<'_> {
         if super::choose(&name, packed.modified, remote_time, packed.bytes.len() as u64).await == Choice::Remote {
             // The local copy holds progress the channel has never seen, so it is set aside first.
             let Some(kept) = self.back_up(thread, &name) else { return };
-            self.pull(thread, channel, current, Some(kept)).await;
+            self.pull(thread, key, channel, current, Some(kept)).await;
         } else {
             self.push(thread, key, Some(channel), packed, true).await;
         }
@@ -821,13 +840,14 @@ impl Engine<'_> {
 
     /// Record the agreement a push reached, taking the channel from the snapshot RomM answered with
     /// — which is the one it made where this device asked for none.
-    fn keep(&mut self, thread: &Thread, snapshot: &Snapshot, hash: &str) {
+    fn keep(&mut self, thread: &Thread, key: ChannelKey, snapshot: &Snapshot, hash: &str) {
         let agreed = Agreed {
             rom_id: thread.rom_id,
             channel_id: snapshot.channel_id.clone().unwrap_or_default(),
             snapshot_id: snapshot.id,
             digest: snapshot.digest.clone(),
             hash: hash.to_string(),
+            key: Some(key),
             stamp: thread.stamp.clone(),
             device: self.device.clone(),
         };
@@ -835,13 +855,14 @@ impl Engine<'_> {
     }
 
     /// Record the agreement a pull or an unchanged sweep reached.
-    fn remember(&mut self, thread: &Thread, channel: &Channel, snapshot: &Snapshot, hash: &str) {
+    fn remember(&mut self, thread: &Thread, key: ChannelKey, channel: &Channel, snapshot: &Snapshot, hash: &str) {
         let agreed = Agreed {
             rom_id: thread.rom_id,
             channel_id: channel.id.clone(),
             snapshot_id: snapshot.id,
             digest: snapshot.digest.clone(),
             hash: hash.to_string(),
+            key: Some(key),
             stamp: thread.stamp.clone(),
             device: self.device.clone(),
         };

@@ -1295,7 +1295,8 @@ impl Manifest {
 
 /// Which game a channel belongs to. RomM takes exactly one of the two: a physical game has no files
 /// and is named by its rom id, and every other game by one of its files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum ChannelKey {
     RomFile(i64),
     PhysicalGame(i64),

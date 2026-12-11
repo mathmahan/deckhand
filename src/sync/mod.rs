@@ -57,7 +57,7 @@ use md5::{Digest, Md5};
 
 use crate::config::Connection;
 use crate::library::{Library, Stamp};
-use crate::romm::models::{PlaySession, SaveAsset};
+use crate::romm::models::{ChannelKey, PlaySession, SaveAsset};
 use crate::romm::{ApiError, RommClient};
 use index::{Entry, Index};
 use retroarch::{GameSaves, Install, LocalSave};
@@ -531,6 +531,27 @@ pub async fn run(
         standalone::late(*emulator, &game.rom, &game.title, game.rom_id, stamp.as_ref(), op)
     };
 
+    // RomM 5.5: every save on this device goes through its channel, the same engine a launch uses.
+    // Both paths have to be the one engine, not one each — a save pushed into a slot by a sweep is
+    // outside every channel, and a snapshot's save listed without a slot is not a slot's for a
+    // negotiation to reason about.
+    if has_channels(client, connection).await? {
+        let (of_channel, keyless) = with_channel_keys(client, connection, store, threads).await;
+        let mut report = Report { folder: install.saves.clone(), ..channels::sync(client, connection, store, of_channel).await? };
+        for name in &unmatched {
+            report.left(None, name, false, NO_GAME.into());
+        }
+        report.unmatched = unmatched;
+        report.notes.extend(notes);
+        report.notes.extend(keyless);
+        if others > 0 {
+            report.notes.push(format!("{others} older copies kept under another core's folder were left as they are"));
+        }
+        report.absorb(states);
+        report.held(&held);
+        return Ok(report);
+    }
+
     match session::sync(client, connection, store, threads, &scope, Vec::new(), &late).await? {
         Outcome::Done(report) => {
             let mut report = *report;
@@ -925,22 +946,86 @@ pub async fn sync_rom(
 /// would be one per game — so it still goes through the slot engine; it joins this one by taking
 /// the channel from [`channels::Agreed`] where a game has synced before, and asking only for the
 /// games that have not.
-async fn save_route(client: &RommClient, conn: &Connection, rom_id: i64) -> Result<Option<crate::romm::models::ChannelKey>, String> {
-    if client
-        .save_sync(conn)
-        .await
-        .map_err(|e| format!("Could not ask RomM what its save sync can do: {}", describe(&e)))?
-        .is_none()
-    {
+async fn save_route(client: &RommClient, conn: &Connection, rom_id: i64) -> Result<Option<ChannelKey>, String> {
+    if !has_channels(client, conn).await? {
         return Ok(None);
     }
+    channel_key_of(client, conn, rom_id)
+        .await?
+        .map(Some)
+        .ok_or_else(|| "RomM holds no file of this game for its save channel to hang off".to_string())
+}
+
+/// Whether this RomM has save channels, from the one block that says so.
+async fn has_channels(client: &RommClient, conn: &Connection) -> Result<bool, String> {
     client
+        .save_sync(conn)
+        .await
+        .map(|sync| sync.is_some())
+        .map_err(|e| format!("Could not ask RomM what its save sync can do: {}", describe(&e)))
+}
+
+/// The channel key for one game, asked of RomM. None for a game RomM holds no file of and does not
+/// call physical, which has nowhere to hang a channel.
+async fn channel_key_of(client: &RommClient, conn: &Connection, rom_id: i64) -> Result<Option<ChannelKey>, String> {
+    Ok(client
         .fetch_rom_detail(conn, rom_id)
         .await
         .map_err(|e| format!("Could not read the game on RomM: {}", describe(&e)))?
-        .channel_key()
-        .map(Some)
-        .ok_or_else(|| "RomM holds no file of this game for its save channel to hang off".to_string())
+        .channel_key())
+}
+
+/// Each of `threads` with the channel key for its game, and a note for any game that has none.
+///
+/// A channel hangs off one of a game's files, and only `GET /api/roms/{id}` says which files a game
+/// has — so a sweep that asked after every game would be one request per game, every time. It does
+/// not have to: the key is kept with the agreement a sync records
+/// ([`channels::Agreed::key`]), so once a game has synced through its channel the answer is on
+/// disk. Only a game that has not is asked about, a few at a time.
+async fn with_channel_keys(
+    client: &RommClient,
+    conn: &Connection,
+    store: &Path,
+    threads: Vec<Thread>,
+) -> (Vec<(Thread, ChannelKey)>, Vec<String>) {
+    use futures::StreamExt;
+
+    let memory = channels::Memory::load(store.join(channels::MEMORY_FILE));
+    let mut known: HashMap<i64, ChannelKey> = HashMap::new();
+    for thread in &threads {
+        if let Some(key) = memory.get(&thread.key()).and_then(|a| a.key_for(thread.rom_id, thread.stamp.as_ref())) {
+            known.insert(thread.rom_id, key);
+        }
+    }
+    let mut ask: Vec<i64> = threads.iter().map(|t| t.rom_id).filter(|id| !known.contains_key(id)).collect();
+    ask.sort_unstable();
+    ask.dedup();
+    let found: Vec<(i64, Result<Option<ChannelKey>, String>)> = futures::stream::iter(ask)
+        .map(|rom_id| async move { (rom_id, channel_key_of(client, conn, rom_id).await) })
+        .buffer_unordered(crate::romm::FETCH_PARALLELISM)
+        .collect()
+        .await;
+
+    let mut notes = Vec::new();
+    for (rom_id, key) in found {
+        match key {
+            Ok(Some(key)) => {
+                known.insert(rom_id, key);
+            }
+            Ok(None) => notes.push(format!("rom {rom_id}: RomM holds no file of it for its save channel to hang off")),
+            Err(why) => notes.push(format!("rom {rom_id}: {why}")),
+        }
+    }
+    let mut of_channel = Vec::with_capacity(threads.len());
+    for thread in threads {
+        match known.get(&thread.rom_id) {
+            Some(key) => of_channel.push((thread, *key)),
+            // Its game has a note above already; the save stays as it is rather than going up
+            // outside every channel.
+            None => continue,
+        }
+    }
+    (of_channel, notes)
 }
 
 /// The save a launch syncs: the file the core about to run reads, when it is on disk; else the one
@@ -2198,5 +2283,90 @@ mod tests {
             report.notes.iter().any(|n| n.contains("starts from the save RomM already had")),
             "and says so: {report:?}"
         );
+    }
+
+    /// A channel holding `snapshot` as its current, as `GET /api/channels` lists one.
+    fn server_channel(snapshot: Option<String>) -> String {
+        serde_json::json!([{
+            "id": "01a265ed-0000-7000-8000-000000000001",
+            "label": "default",
+            "is_own": true,
+            "current_snapshot_id": snapshot.as_ref().map(|_| 9),
+            "rom_file_id": 7,
+            "snapshot_count": i64::from(snapshot.is_some()),
+            "current": snapshot.map(|s| serde_json::from_str::<serde_json::Value>(&s).unwrap()),
+        }])
+        .to_string()
+    }
+
+    #[tokio::test]
+    async fn a_sweep_on_a_channel_server_uses_the_key_it_remembers_rather_than_asking_for_it_again() {
+        let device = Device::new("channel-sweep");
+        let save = device.save(&format!("{CHRONO}.srm"), "newer progress");
+        // What an earlier sync left behind: the channel, the key, and the content both sides held.
+        let mut memory = channels::Memory::load(device.store().join(channels::MEMORY_FILE));
+        memory
+            .set(
+                &save,
+                channels::Agreed {
+                    rom_id: 1,
+                    channel_id: "01a265ed-0000-7000-8000-000000000001".into(),
+                    snapshot_id: 9,
+                    digest: "sha256:9".into(),
+                    hash: hash::file(b"older progress"),
+                    key: Some(ChannelKey::RomFile(7)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let (host, requests) = stub_server::start_recording(vec![
+            ("GET /api/heartbeat", 200, CHANNEL_HEARTBEAT.into()),
+            ("GET /api/channels", 200, server_channel(Some(server_snapshot(9, "older progress")))),
+            ("POST /api/snapshots", 201, server_snapshot(10, "newer progress")),
+        ])
+        .await;
+        let report = device.sync(host, &chrono()).await;
+
+        assert_eq!(report.pushed, vec![format!("{CHRONO}.srm")], "{report:?}");
+        let asked = requests.lock().unwrap().clone();
+        assert!(
+            !asked.iter().any(|r| r.starts_with("GET /api/roms")),
+            "a sweep does not ask after a game whose channel key it already has: {asked:?}"
+        );
+        assert!(asked.iter().any(|r| r.contains("rom_file_id=7")), "and it keys the listing by it: {asked:?}");
+        assert!(
+            !asked.iter().any(|r| r.starts_with("POST /api/sync/negotiate")),
+            "nor does a sweep fall back to the slot engine on a server with channels: {asked:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_sweep_asks_once_for_the_key_of_a_game_it_has_never_synced_through_a_channel() {
+        let device = Device::new("channel-sweep-cold");
+        device.save(&format!("{CHRONO}.srm"), "progress");
+
+        let (host, requests) = stub_server::start_recording(vec![
+            ("GET /api/heartbeat", 200, CHANNEL_HEARTBEAT.into()),
+            ("GET /api/roms/", 200, rom_with_one_file()),
+            ("GET /api/channels", 200, server_channel(None)),
+            // The empty channel is offered the save RomM already holds first; it holds none.
+            ("GET /api/saves", 200, "[]".into()),
+            ("POST /api/snapshots", 201, server_snapshot(1, "progress")),
+        ])
+        .await;
+        let report = device.sync(host, &chrono()).await;
+
+        assert_eq!(report.pushed, vec![format!("{CHRONO}.srm")], "{report:?}");
+        let asked = requests.lock().unwrap().clone();
+        assert_eq!(
+            asked.iter().filter(|r| r.starts_with("GET /api/roms")).count(),
+            1,
+            "once for the game, not once per save: {asked:?}"
+        );
+        // And the answer is on disk, so the next sweep asks nothing.
+        let kept = channels::Memory::load(device.store().join(channels::MEMORY_FILE));
+        let save = device.root.join("ra/saves").join(format!("{CHRONO}.srm"));
+        assert_eq!(kept.get(&save).and_then(|a| a.key), Some(ChannelKey::RomFile(7)));
     }
 }
