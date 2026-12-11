@@ -99,7 +99,7 @@ pub struct ApiError {
 }
 
 impl ApiError {
-    fn new(status: i32, message: impl Into<String>) -> Self {
+    pub(crate) fn new(status: i32, message: impl Into<String>) -> Self {
         Self { status, message: message.into(), detail: None }
     }
 

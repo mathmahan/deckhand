@@ -22,13 +22,17 @@
 //! will copy — so [`resolve`] returns None rather than a digest that would be wrong.
 
 use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use sha2::{Digest as _, Sha256};
 
 use serde::{Deserialize, Serialize};
 
 use crate::library::Stamp;
+use crate::romm::client::{Part, PushedSnapshot};
 use crate::romm::models::{Channel, Manifest, SaveFormat, SaveShape, Snapshot};
+use crate::romm::ApiError;
 
 /// The save of a resolved snapshot, by the hash of its bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -321,6 +325,134 @@ impl Standing<'_> {
     }
 }
 
+/// The channel agreements this device has made, kept beside the save index.
+///
+/// Keyed by the local save the agreement is about, the way [`super::index::Index`] is and for the
+/// same reason: two copies of one game's save in two folders are two agreements, not one entry they
+/// take turns overwriting.
+pub struct Memory {
+    file: PathBuf,
+    entries: BTreeMap<String, Agreed>,
+}
+
+impl Memory {
+    /// Read the memory at `file`. Missing or unreadable is an empty one, which costs each save one
+    /// run of looking new — and looking new loses nothing, since the digest recognises content both
+    /// sides already hold. An unreadable file is moved aside rather than written over.
+    pub fn load(file: PathBuf) -> Self {
+        let entries = match fs::read_to_string(&file).map(|text| serde_json::from_str(&text)) {
+            Ok(Ok(entries)) => entries,
+            Ok(Err(_)) => {
+                let _ = fs::rename(&file, file.with_extension("json.unreadable"));
+                BTreeMap::new()
+            }
+            Err(_) => BTreeMap::new(),
+        };
+        Self { file, entries }
+    }
+
+    /// The agreement recorded for `save`, whichever channel and server it was with.
+    pub fn get(&self, save: &Path) -> Option<&Agreed> {
+        self.entries.get(&memory_key(save))
+    }
+
+    /// Record `agreed` for `save` and write the memory through — after every change, so a run cut
+    /// short still remembers what it did.
+    pub fn set(&mut self, save: &Path, agreed: Agreed) -> std::io::Result<()> {
+        if self.entries.get(&memory_key(save)) == Some(&agreed) {
+            return Ok(());
+        }
+        self.entries.insert(memory_key(save), agreed);
+        self.write()
+    }
+
+    /// Forget `save` — it is gone from this device.
+    pub fn remove(&mut self, save: &Path) -> std::io::Result<()> {
+        if self.entries.remove(&memory_key(save)).is_none() {
+            return Ok(());
+        }
+        self.write()
+    }
+
+    fn write(&self) -> std::io::Result<()> {
+        let json = serde_json::to_vec_pretty(&self.entries).map_err(std::io::Error::other)?;
+        super::write_atomic(&self.file, &json)
+    }
+}
+
+/// The path rebuilt from its components, so one file has one key however it was spelled — see
+/// [`super::index`]'s own key.
+fn memory_key(save: &Path) -> String {
+    save.components().collect::<PathBuf>().to_string_lossy().into_owned()
+}
+
+impl Agreed {
+    /// Whether this agreement can be read as being about the rom `rom_id` stamped `stamp`, made
+    /// with the server this device knows as `device`, about the channel `channel_id`.
+    ///
+    /// All four have to line up, and a snapshot id is the reason. It is one database's: another
+    /// server, or a RomM rebuilt from empty, numbers its snapshots from 1 as well, so an agreement
+    /// read against the wrong one would call whichever snapshot now has that number the one both
+    /// sides last held. Where either side does not know a thing — an agreement written before the
+    /// device id was kept, a run with no library to stamp against — it is not held against it.
+    pub fn is_about(&self, rom_id: i64, stamp: Option<&Stamp>, device: Option<&str>, channel_id: &str) -> bool {
+        self.channel_id == channel_id
+            && self.rom_id == rom_id
+            && match (&self.stamp, stamp) {
+                (Some(then), Some(now)) => then.same_row(now),
+                _ => true,
+            }
+            && match (&self.device, device) {
+                (Some(then), Some(now)) => then == now,
+                _ => true,
+            }
+    }
+
+    /// The channel this save was last synced with, if the agreement is one to go by — what
+    /// [`pick`] is given, so a game with several channels keeps syncing the one it has been.
+    pub fn channel_for(&self, rom_id: i64, stamp: Option<&Stamp>, device: Option<&str>) -> Option<&str> {
+        self.is_about(rom_id, stamp, device, &self.channel_id).then_some(self.channel_id.as_str())
+    }
+}
+
+/// Make the push, carrying only the content RomM says it does not already have.
+///
+/// The manifest goes up alone first. RomM answers [`PushedSnapshot::Missing`] naming the parts it
+/// needs, and only those are sent. So a save another device already pushed costs one request and
+/// moves no bytes, and a new save costs two requests and moves itself once.
+///
+/// `send` is the push itself, given the parts to carry — [`RommClient::push_snapshot`] in use, and
+/// a stand-in under test.
+pub async fn offer<F, Fut>(parts: &[Part], mut send: F) -> Result<PushedSnapshot, ApiError>
+where
+    F: FnMut(Vec<Part>) -> Fut,
+    Fut: std::future::Future<Output = Result<PushedSnapshot, ApiError>>,
+{
+    let wanted = match send(Vec::new()).await? {
+        PushedSnapshot::Missing(wanted) => wanted,
+        settled => return Ok(settled),
+    };
+    let carried: Vec<Part> = parts.iter().filter(|p| wanted.contains(&p.key())).cloned().collect();
+    if carried.len() != wanted.len() {
+        // The server asked for content this device cannot produce. Sending the push again would
+        // only have it ask once more, so it stops here and says which part was wanted.
+        let held: Vec<String> = parts.iter().map(Part::key).collect();
+        let short: Vec<&str> = wanted.iter().filter(|k| !held.contains(k)).map(String::as_str).collect();
+        return Err(ApiError::new(
+            400,
+            format!("RomM asked for content this device does not hold ({}).", short.join(", ")),
+        ));
+    }
+    match send(carried).await? {
+        // Asked for the same content twice, having been given it. Nothing is gained by a third.
+        PushedSnapshot::Missing(again) => Err(ApiError::new(
+            400,
+            format!("RomM did not accept the content it asked for ({}).", again.join(", ")),
+        )),
+        settled => Ok(settled),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -610,5 +742,145 @@ mod tests {
         assert_ne!(mine.digest(), current.digest);
         let standing = Standing { mine: Some(&mine), hash: Some(&hash), agreed: Some(&agreed(&hash, 5)), current: Some(&current) };
         assert_eq!(standing.plan(), Plan::InSync);
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("deckhand-channels-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        dir
+    }
+
+    #[test]
+    fn an_agreement_survives_a_reload_and_two_folders_keep_their_own() {
+        let dir = scratch("memory");
+        let file = dir.join("channel-index.json");
+        let (here, there) = (dir.join("a").join("game.srm"), dir.join("b").join("game.srm"));
+
+        let mut memory = Memory::load(file.clone());
+        memory.set(&here, agreed(&"1".repeat(32), 5)).expect("written");
+        memory.set(&there, agreed(&"2".repeat(32), 6)).expect("written");
+
+        let reloaded = Memory::load(file.clone());
+        assert_eq!(reloaded.get(&here).map(|a| a.snapshot_id), Some(5));
+        assert_eq!(reloaded.get(&there).map(|a| a.snapshot_id), Some(6), "one save's agreement is not the other's");
+
+        let mut memory = Memory::load(file.clone());
+        memory.remove(&here).expect("removed");
+        assert!(Memory::load(file).get(&here).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_unreadable_memory_is_kept_aside_rather_than_written_over() {
+        let dir = scratch("unreadable");
+        fs::create_dir_all(&dir).expect("made");
+        let file = dir.join("channel-index.json");
+        fs::write(&file, b"{ not json").expect("written");
+
+        let mut memory = Memory::load(file.clone());
+        assert!(memory.get(Path::new("x")).is_none(), "unreadable reads as empty");
+        memory.set(&dir.join("game.srm"), agreed(&"1".repeat(32), 5)).expect("written");
+        assert_eq!(
+            fs::read(file.with_extension("json.unreadable")).expect("kept").as_slice(),
+            b"{ not json",
+            "what it held was every save's last agreement, so it stays on disk"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_agreement_counts_only_for_the_channel_rom_row_and_server_it_was_made_with() {
+        let mut made = agreed(&"1".repeat(32), 5);
+        made.device = Some("this-deck".into());
+        assert!(made.is_about(1, None, Some("this-deck"), "c-1"));
+        assert!(!made.is_about(1, None, Some("this-deck"), "c-2"), "another channel of the same game is not this one");
+        assert!(!made.is_about(2, None, Some("this-deck"), "c-1"), "another rom is not this one");
+        assert!(
+            !made.is_about(1, None, Some("another-deck"), "c-1"),
+            "a snapshot id is one server's, so an agreement with another server says nothing here"
+        );
+        assert!(made.is_about(1, None, None, "c-1"), "a run that cannot say which server it is does not lose the agreement");
+        assert_eq!(made.channel_for(1, None, Some("this-deck")), Some("c-1"));
+        assert_eq!(made.channel_for(2, None, Some("this-deck")), None);
+    }
+
+    /// A stand-in for `POST /api/snapshots`: it holds the content it has been given, answers
+    /// `Missing` for whatever a push names that it does not hold, and records every call.
+    struct Server {
+        holds: std::cell::RefCell<Vec<String>>,
+        wants: Vec<String>,
+        calls: std::cell::RefCell<Vec<Vec<String>>>,
+    }
+
+    impl Server {
+        fn wanting(wants: &[&str]) -> Self {
+            Self {
+                holds: std::cell::RefCell::new(Vec::new()),
+                wants: wants.iter().map(|w| w.to_string()).collect(),
+                calls: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+
+        async fn push(&self, carried: Vec<Part>) -> Result<PushedSnapshot, ApiError> {
+            let keys: Vec<String> = carried.iter().map(Part::key).collect();
+            self.calls.borrow_mut().push(keys.clone());
+            self.holds.borrow_mut().extend(keys);
+            let short: Vec<String> =
+                self.wants.iter().filter(|w| !self.holds.borrow().contains(w)).cloned().collect();
+            if short.is_empty() {
+                Ok(PushedSnapshot::Created(Box::new(Snapshot { id: 1, ..Default::default() })))
+            } else {
+                Ok(PushedSnapshot::Missing(short))
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn content_the_server_already_holds_costs_one_request_and_moves_nothing() {
+        let server = Server::wanting(&[]);
+        let parts = [Part::save("game.srm", vec![1, 2, 3])];
+        let pushed = offer(&parts, |carried| server.push(carried)).await.expect("pushed");
+        assert!(matches!(pushed, PushedSnapshot::Created(_)));
+        assert_eq!(*server.calls.borrow(), [Vec::<String>::new()], "the manifest went up alone and settled it");
+    }
+
+    #[tokio::test]
+    async fn only_the_parts_the_server_asks_for_are_sent() {
+        let server = Server::wanting(&["state:snes9x:auto"]);
+        let parts = [
+            Part::save("game.srm", vec![1]),
+            Part::state("snes9x", "auto", "game.state", vec![2]),
+            Part::state("snes9x", "state2", "game.state2", vec![3]),
+        ];
+        offer(&parts, |carried| server.push(carried)).await.expect("pushed");
+        assert_eq!(
+            *server.calls.borrow(),
+            [vec![], vec!["state:snes9x:auto".to_string()]],
+            "the save and the other slot were already there, so neither travelled"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_request_for_content_this_device_does_not_hold_stops_rather_than_loops() {
+        let server = Server::wanting(&["state:snes9x:auto"]);
+        let parts = [Part::save("game.srm", vec![1])];
+        let error = offer(&parts, |carried| server.push(carried)).await.expect_err("refused");
+        assert!(error.message.contains("state:snes9x:auto"), "{}", error.message);
+        assert_eq!(server.calls.borrow().len(), 1, "it is not pushed again to be asked the same thing");
+    }
+
+    #[tokio::test]
+    async fn a_server_that_asks_twice_for_what_it_was_given_is_not_pushed_a_third_time() {
+        // `holds` never records anything, so every push comes back Missing.
+        let calls = std::cell::RefCell::new(0);
+        let parts = [Part::save("game.srm", vec![1])];
+        let error = offer(&parts, |_| {
+            *calls.borrow_mut() += 1;
+            async { Ok(PushedSnapshot::Missing(vec!["save".to_string()])) }
+        })
+        .await
+        .expect_err("refused");
+        assert_eq!(*calls.borrow(), 2);
+        assert!(error.message.contains("did not accept"), "{}", error.message);
     }
 }
