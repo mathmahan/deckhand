@@ -340,6 +340,63 @@ impl App {
         crate::ui::picker::scroll_to(0)
     }
 
+    /// A sync finished: what this device sent to RomM before playthroughs is explained, once ever.
+    ///
+    /// Counted first, so the note names real numbers — and shows nothing at all when RomM holds
+    /// none of them, which is every device that has only ever synced through playthroughs. The
+    /// count is two listings, so it is only made when there is a note to show: once per device,
+    /// never again after it is read.
+    pub(super) fn explain_old_records(&mut self) -> Task<Message> {
+        if self.settings.old_records_explained || self.old_records_counted || self.settings.connection.is_none() {
+            return Task::none();
+        }
+        self.old_records_counted = true;
+        let (client, conn) = (self.client.clone(), self.settings.connection.clone());
+        Task::perform(
+            async move {
+                let Some(conn) = conn else { return Ok(crate::sync::leftovers::Leftovers::default()) };
+                crate::sync::leftovers::count_on_romm(&client, &conn, &Settings::config_dir()).await
+            },
+            Message::OldRecordsCounted,
+        )
+    }
+
+    /// The count, put to the player as a note with nothing to decide.
+    ///
+    /// Nothing at all when there are none: the flag is set all the same, since no sync makes more of
+    /// those rows and there is nothing left to explain. A count that failed is not said either — the
+    /// next session asks again rather than naming numbers RomM did not give.
+    pub(super) fn old_records_counted(&mut self, found: Result<crate::sync::leftovers::Leftovers, String>) -> Task<Message> {
+        use crate::ui::picker::Row;
+        let found = match found {
+            Ok(found) => found,
+            Err(_) => {
+                self.old_records_counted = false;
+                return Task::none();
+            }
+        };
+        if !found.any() {
+            self.settings.old_records_explained = true;
+            self.write_settings();
+            return Task::none();
+        }
+        // Another choice is already up: this one waits for the next sync's.
+        if self.pick.is_some() {
+            self.old_records_counted = false;
+            return Task::none();
+        }
+        self.pick = Some(PendingPick {
+            picker: crate::ui::picker::Picker {
+                title: "Your saves from before playthroughs are still on RomM".into(),
+                note: found.note(),
+                rows: vec![Row::new("Got it", "Said once; Deckhand will not bring this up again")],
+                cursor: 0,
+            },
+            then: Then::OldRecords,
+        });
+        crate::ui::picker::scroll_to(0)
+    }
+
     /// No to state pictures, which is not asked again.
     pub(super) fn decline_state_pictures(&mut self) {
         self.settings.state_pictures_declined = true;

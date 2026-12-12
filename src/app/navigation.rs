@@ -195,7 +195,9 @@ impl App {
             Route::Saves { rom_id, .. } => {
                 let rows = self.saves_rows(rom_id);
                 if self.saves_focus.step(direction, rows) {
-                    self.scroll_cursor_into_view()
+                    // Walking to the end of a history asks for the page behind it, so a long
+                    // playthrough reads on without a button for it.
+                    Task::batch([self.scroll_cursor_into_view(), self.more_history(rom_id)])
                 } else {
                     self.up_stopped = up;
                     Task::none()
@@ -500,6 +502,8 @@ impl App {
                 Message::SyncNow
             }
             Pad::Erase if matches!(self.screen, Screen::Browsing(Route::Sync { .. })) => Message::SyncNow,
+            // On a game's Saves page, pin the moment under the cursor: the X its rows show.
+            Pad::Erase if let Screen::Browsing(Route::Saves { rom_id, .. }) = self.screen => Message::PinSnapshot(rom_id),
             Pad::Erase => return Task::none(),
             Pad::PrevTab => Message::CycleTab(-1),
             Pad::NextTab => Message::CycleTab(1),
@@ -559,13 +563,10 @@ impl App {
         if matches!(route, Route::Sync { .. }) {
             return self.cycle_sync_filter(delta);
         }
-        // Nor has a game's Saves page: they walk its two tabs, as Left and Right do.
+        // Nor has a game's Saves page: they walk its two levels, as Left and Right do.
         if matches!(route, Route::Saves { .. }) {
-            let tab = if delta < 0 { crate::game_saves::Tab::States } else { crate::game_saves::Tab::Saves };
-            if self.saves_focus.tab == tab {
-                return Task::none();
-            }
-            return self.update(Message::SavesTab(tab));
+            let direction = if delta < 0 { Direction::Left } else { Direction::Right };
+            return self.update(Message::Nav(direction));
         }
         // Nor has Collections: they walk its kinds, the cursor staying in the band it is in.
         if *route == Route::Collections {

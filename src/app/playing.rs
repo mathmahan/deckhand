@@ -1,6 +1,7 @@
 //! Playing a game — see [`crate::launch`].
 
 use super::*;
+use crate::ui::picker::Row;
 
 impl App {
     /// Play a game that is on this device — see [`crate::launch::play`].
@@ -43,6 +44,20 @@ impl App {
                         answer.await.unwrap_or(newer)
                     })
                 });
+                // The once-a-game question about slots this device has and the channel's bank has
+                // not. Nobody there means sharing them, which is what the engine assumes.
+                let shares = output.clone();
+                let sharer: crate::sync::channels::Sharer = std::sync::Arc::new(move |new: crate::sync::channels::NewSlots| {
+                    let mut shares = shares.clone();
+                    Box::pin(async move {
+                        let (reply, answer) = futures::channel::oneshot::channel();
+                        let event = crate::launch::Event::NewSlots(rom_id, new, crate::launch::SharerReply::new(reply));
+                        if shares.send(event).await.is_err() {
+                            return true;
+                        }
+                        answer.await.unwrap_or(true)
+                    })
+                });
                 let play = crate::launch::play(ctx, settings, installed, stop, move |stage| {
                     let _ = stages.try_send(match stage {
                         crate::launch::Stage::Running => crate::launch::Event::Running(rom_id),
@@ -52,7 +67,8 @@ impl App {
                 // Ended is what gives the pad back and lets another game start, so it is sent even
                 // when the launch panics part way — otherwise the app would wait on a game that is
                 // not running, ignoring the pad, for the rest of the session.
-                let result = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(crate::sync::with_resolver(resolver, play)))
+                let asked = crate::sync::channels::with_sharer(sharer, crate::sync::with_resolver(resolver, play));
+                let result = futures::FutureExt::catch_unwind(std::panic::AssertUnwindSafe(asked))
                     .await
                     .unwrap_or_else(|_| Err("Deckhand hit a fault while starting it".into()));
                 let _ = output.send(crate::launch::Event::Ended(rom_id, result)).await;
@@ -83,6 +99,33 @@ impl App {
             Event::Conflict(rom_id, conflict, reply) => {
                 let keep = conflict.newer;
                 self.conflict = Some(PendingConflict { rom_id, conflict, reply, keep });
+                Task::none()
+            }
+            Event::NewSlots(rom_id, new, reply) => {
+                let slots: Vec<String> = new
+                    .slots
+                    .iter()
+                    .map(|slot| crate::sync::states::slot_named(slot).map_or_else(|| format!("slot {slot}"), crate::sync::states::Slot::in_words))
+                    .collect();
+                self.pick = Some(PendingPick {
+                    picker: crate::ui::picker::Picker {
+                        title: "Add this device's save states to the playthrough?".into(),
+                        note: format!(
+                            "\"{}\" has {} on this device that its playthrough on RomM doesn't: {}. Added, they go up with \
+                             the save and your other devices take them too. Left out, they stay here and nowhere else — and \
+                             this is asked once a game, not once a sync.",
+                            self.title_of(rom_id),
+                            if slots.len() == 1 { "a save state" } else { "save states" },
+                            slots.join(", "),
+                        ),
+                        rows: vec![
+                            Row::new("Add them", "They become part of the playthrough"),
+                            Row::new("Leave them here", "They stay on this device only"),
+                        ],
+                        cursor: 0,
+                    },
+                    then: Then::ShareNewSlots { reply },
+                });
                 Task::none()
             }
             Event::Running(rom_id) => {
@@ -176,8 +219,9 @@ impl App {
                     Task::none()
                 };
                 let pictures = if pictureless { self.offer_state_pictures() } else { Task::none() };
+                let old = self.explain_old_records();
                 // Back to the front for the result. A compositor may refuse; then it is one click away.
-                Task::batch([iced::window::latest().and_then(iced::window::gain_focus), refresh, retrodeck, pictures])
+                Task::batch([iced::window::latest().and_then(iced::window::gain_focus), refresh, retrodeck, pictures, old])
             }
         }
     }

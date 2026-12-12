@@ -493,6 +493,10 @@ pub struct RomFile {
     pub md5_hash: Option<String>,
     #[serde(default)]
     pub sha1_hash: Option<String>,
+    /// Whether RomM's last scan found this file gone from disk. One that is keys no channel — see
+    /// [`RomDetail::channel_file`].
+    #[serde(default)]
+    pub missing_from_fs: bool,
 }
 
 /// What a file of a game is to it, by RomM's category.
@@ -526,6 +530,24 @@ impl RomFile {
     /// Whether downloading the game brings this file: the game's own files, its update and its DLC.
     pub fn comes_with_game(&self) -> bool {
         self.part() != Part::Extra
+    }
+
+    /// Whether a save channel may key to this file — RomM's `channel_files`: one of the game's own
+    /// files, still on disk.
+    pub fn keys_a_channel(&self) -> bool {
+        self.is_game() && !self.missing_from_fs
+    }
+
+    /// Whether this is the descriptor an emulator loads for a multi-file disc set, which RomM's
+    /// `sync_file` takes ahead of the tracks it points at. `m3u` is deliberately not one of them:
+    /// RomM's `LOADER_EXTENSIONS` leaves it out, so a playlist does not win a game's channel.
+    fn is_loader(&self) -> bool {
+        // RomM reads the extension as `file_name.rsplit(".", 1)[-1]`, which for a name with no dot
+        // is the whole name, so a file called `cue` would count. Mirrored rather than corrected:
+        // the two have to agree on the same file or Deckhand keys to a channel RomM does not.
+        let name = &self.file_name;
+        let ext = name.rsplit_once('.').map_or(name.as_str(), |(_, ext)| ext).to_ascii_lowercase();
+        matches!(ext.as_str(), "cue" | "gdi" | "ccd" | "mds" | "toc")
     }
 
     /// How the file's category reads on a page: "Update", "DLC", "Manual".
@@ -580,6 +602,10 @@ pub struct RomDetail {
     pub platform_slug: Option<String>,
     #[serde(default)]
     pub files: Vec<RomFile>,
+    /// A game the user logged without files of their own — a cartridge or disc on a shelf. Its save
+    /// channels key by its rom id, there being no file to key to.
+    #[serde(default)]
+    pub is_physical: bool,
     /// See [`Rom::fs_size_bytes`] and [`Rom::md5_hash`]: what a download records as the version it
     /// took.
     #[serde(default)]
@@ -709,6 +735,11 @@ pub struct SaveAsset {
     pub core: Option<String>,
     #[serde(default)]
     pub file_size_bytes: Option<i64>,
+    /// The save channel RomM filed this save under, where it has one. RomM's 5.5 migration tagged
+    /// every legacy save with a channel but put none of them in a snapshot, so a tagged save with
+    /// no snapshot is the progress a channel starts from — see [`crate::sync::channels`].
+    #[serde(default)]
+    pub channel_id: Option<String>,
     /// A save's slot on RomM — `autosave` for the history this app and the Kotlin app write, unless
     /// another client went on in a slot of its own. States carry none; their slot is in their name.
     #[serde(default)]
@@ -738,52 +769,8 @@ pub struct DeviceSync {
     pub is_current: bool,
 }
 
-/// One save as a device holds it, as it is put to RomM's sync negotiation (`ClientSaveState`).
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct ClientSave {
-    pub rom_id: i64,
-    pub file_name: String,
-    /// What pairs it with RomM's copy: the same slot on every device that syncs the game.
-    pub slot: Option<String>,
-    pub emulator: Option<String>,
-    pub content_hash: Option<String>,
-    pub updated_at: String,
-    pub file_size_bytes: u64,
-}
-
-/// What RomM's negotiation answers: a session, and one operation per save either side has.
-#[derive(Debug, Clone, Deserialize)]
-pub struct Negotiation {
-    pub session_id: i64,
-    #[serde(default)]
-    pub operations: Vec<SyncOperation>,
-}
-
-/// One thing RomM's negotiation says to do about one save (`SyncOperationSchema`).
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-pub struct SyncOperation {
-    /// `upload`, `download`, `conflict` or `no_op` — and `delete` on servers newer than 5.3.
-    pub action: String,
-    pub rom_id: i64,
-    /// RomM's current save in the slot, when it has one.
-    #[serde(default)]
-    pub save_id: Option<i64>,
-    #[serde(default)]
-    pub file_name: String,
-    #[serde(default)]
-    pub slot: Option<String>,
-    #[serde(default)]
-    pub emulator: Option<String>,
-    #[serde(default)]
-    pub reason: String,
-    #[serde(default)]
-    pub server_updated_at: Option<String>,
-    #[serde(default)]
-    pub server_content_hash: Option<String>,
-}
-
-/// One play session, as RomM ingests it — on its own (`/api/play-sessions`) or with the sync
-/// session that follows it.
+/// One play session, as RomM ingests it (`/api/play-sessions`). It goes on its own: a save goes up
+/// as a moment of the game's playthrough, which opens no session for a play session to close with.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct PlaySession {
     pub rom_id: Option<i64>,
@@ -812,6 +799,509 @@ pub struct RomPage {
 pub struct InstallRequest {
     pub id: String,
     pub rom_id: i64,
+}
+
+// ---- Save channels and snapshots (RomM 5.5) -----------------------------------------------------
+//
+// RomM 5.5 replaced save slots with channels and snapshots. A *channel* is one playthrough of one
+// rom **file**; a *snapshot* is that channel at one moment — an optional save plus a bank of states
+// by core and slot — and is never changed once written. See
+// <https://github.com/rommapp/romm/issues/5175> for the design.
+//
+// The receive side keeps RomM's enum-valued fields as plain strings with an accessor, the way
+// [`RomFile::category`] does: a value added by a later server then reads as unknown rather than
+// failing the whole decode. Only what Deckhand *sends* is a Rust enum, since those values are ours.
+
+/// How a save unit travels, as sigil packs it — RomM's `SaveShape`. Sent with a save a push names
+/// by hash; `shape` and `format` are both required there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub enum SaveShape {
+    #[serde(rename = "SINGLE")]
+    Single,
+    #[serde(rename = "MULTI")]
+    Multi,
+    #[serde(rename = "FOLDER")]
+    Folder,
+}
+
+impl SaveShape {
+    /// What RomM sends it as, which is also what a manifest names it by.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Single => "SINGLE",
+            Self::Multi => "MULTI",
+            Self::Folder => "FOLDER",
+        }
+    }
+
+    /// The shape RomM named, or None for one a later server added — see [`SnapshotSave::shape`].
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "SINGLE" => Some(Self::Single),
+            "MULTI" => Some(Self::Multi),
+            "FOLDER" => Some(Self::Folder),
+            _ => None,
+        }
+    }
+}
+
+/// Whether a save is sigil's neutral form or the emulator's own — RomM's `SaveFormat`.
+///
+/// `Neutral` is refused for a platform with no neutral form (RomM's `NO_NEUTRAL_FORM`: the FDS and
+/// arcade), and for a unit whose members are not that platform's neutral names. Those go up
+/// `Native`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SaveFormat {
+    Neutral,
+    Native,
+}
+
+impl SaveFormat {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Neutral => "neutral",
+            Self::Native => "native",
+        }
+    }
+
+    /// The format RomM named, or None for one a later server added.
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "neutral" => Some(Self::Neutral),
+            "native" => Some(Self::Native),
+            _ => None,
+        }
+    }
+}
+
+/// What a snapshot is to its channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotKind {
+    /// On the channel's line of history.
+    Channel,
+    /// Kept outside the line, as a backup.
+    Archival,
+    /// A push the channel had moved on from, kept aside — see [`SnapshotConflict`].
+    Branch,
+    /// A kind this build does not know, from a later server.
+    Other,
+}
+
+/// Why a push was kept as a branch instead of becoming the channel's current.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConflictReason {
+    /// The push built on the current it expected, which another write replaced.
+    Moved,
+    /// The push built on a snapshot older than the current it expected, which moved too.
+    MovedFromOlder,
+    /// A reason this build does not know, from a later server.
+    Other,
+}
+
+/// The device holding a snapshot, as RomM reports it.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct HeldBy {
+    /// Whose device it is. Another user's arrives with every field null but `is_own`, so a holder
+    /// that is not this user's reads as a holder without an id rather than as nobody.
+    #[serde(default)]
+    pub device: Option<DeviceRef>,
+    #[serde(default)]
+    pub synced_at: Option<String>,
+}
+
+/// The device that authored a snapshot.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct DeviceRef {
+    /// None for another user's device: RomM never identifies one outside its owner.
+    #[serde(default)]
+    pub id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    /// The client that registered it — `deckhand` for this one.
+    #[serde(default)]
+    pub client: Option<String>,
+    #[serde(default)]
+    pub is_own: bool,
+}
+
+/// The save a snapshot carries. `hash` is what a later push names to reuse these bytes without
+/// sending them again.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SnapshotSave {
+    #[serde(default)]
+    pub id: Option<i64>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub file_size_bytes: Option<i64>,
+    /// The hash of the bytes: what a [`Manifest`] names content by, and the test for whether this
+    /// device already holds what the snapshot holds.
+    #[serde(default)]
+    pub content_hash: Option<String>,
+    /// The hash of which save this is rather than of what it holds, by which RomM recognises the
+    /// same save packed two ways.
+    #[serde(default)]
+    pub identity_hash: Option<String>,
+    /// RomM's `SaveShape` — `SINGLE`, `MULTI` or `FOLDER`.
+    #[serde(default)]
+    pub shape: Option<String>,
+    /// RomM's `SaveFormat` — `neutral` or `native`.
+    #[serde(default)]
+    pub format: Option<String>,
+    #[serde(default)]
+    pub emulator: Option<String>,
+    #[serde(default)]
+    pub emulator_version: Option<String>,
+    #[serde(default)]
+    pub core: Option<String>,
+    #[serde(default)]
+    pub core_version: Option<String>,
+    /// Where to fetch the bytes. A snapshot has no download route of its own: its save and states
+    /// are fetched as the assets they are.
+    #[serde(default)]
+    pub download_path: Option<String>,
+    #[serde(default)]
+    pub screenshot: Option<ScreenshotRef>,
+}
+
+/// One state in a snapshot's bank, under its core and slot.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SnapshotState {
+    #[serde(default)]
+    pub id: Option<i64>,
+    #[serde(default)]
+    pub file_name: Option<String>,
+    #[serde(default)]
+    pub file_size_bytes: Option<i64>,
+    #[serde(default)]
+    pub content_hash: Option<String>,
+    #[serde(default)]
+    pub emulator_version: Option<String>,
+    #[serde(default)]
+    pub core_version: Option<String>,
+    /// Where to fetch the bytes — see [`SnapshotSave::download_path`].
+    #[serde(default)]
+    pub download_path: Option<String>,
+    #[serde(default)]
+    pub screenshot: Option<ScreenshotRef>,
+}
+
+/// A thumbnail RomM found for a snapshot: the save's screenshot, else the `auto` state's.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct ScreenshotRef {
+    #[serde(default)]
+    pub id: Option<i64>,
+    #[serde(default)]
+    pub download_path: Option<String>,
+}
+
+/// One snapshot — `GET /api/snapshots/{id}`, and what a push answers with.
+///
+/// `digest` is what a sync compares: two snapshots with the same digest hold the same save and the
+/// same bank, whoever wrote them. `held_by` says which devices play from it.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Snapshot {
+    #[serde(default)]
+    pub id: i64,
+    /// The hash of everything the snapshot holds — the sync's equality test.
+    #[serde(default)]
+    pub digest: String,
+    /// RomM's `SnapshotKind`; read it through [`Snapshot::kind`].
+    #[serde(default, rename = "kind")]
+    pub kind_raw: Option<String>,
+    #[serde(default)]
+    pub parent_snapshot_id: Option<i64>,
+    /// None for a snapshot outside any channel — a legacy save RomM bridged, or an archival one.
+    #[serde(default)]
+    pub channel_id: Option<String>,
+    #[serde(default)]
+    pub author_user_id: Option<i64>,
+    #[serde(default)]
+    pub device: Option<DeviceRef>,
+    #[serde(default)]
+    pub emulator: Option<String>,
+    #[serde(default)]
+    pub rom_id: Option<i64>,
+    #[serde(default)]
+    pub rom_sha1: Option<String>,
+    #[serde(default)]
+    pub save_target: Option<String>,
+    #[serde(default)]
+    pub is_hardcore: bool,
+    /// Whether *this* user pinned it; `pin_count` counts every user's.
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default)]
+    pub pin_count: i64,
+    #[serde(default)]
+    pub is_public: bool,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub held_by: Vec<HeldBy>,
+    #[serde(default)]
+    pub save: Option<SnapshotSave>,
+    /// The state bank: core → slot → state.
+    #[serde(default)]
+    pub states: std::collections::BTreeMap<String, std::collections::BTreeMap<String, SnapshotState>>,
+    #[serde(default)]
+    pub thumbnail: Option<ScreenshotRef>,
+}
+
+impl Snapshot {
+    /// What this snapshot is to its channel. An unrecognised kind, from a later server, reads as
+    /// [`SnapshotKind::Other`] rather than failing the decode.
+    pub fn kind(&self) -> SnapshotKind {
+        match self.kind_raw.as_deref() {
+            Some("channel") => SnapshotKind::Channel,
+            Some("archival") => SnapshotKind::Archival,
+            Some("branch") => SnapshotKind::Branch,
+            _ => SnapshotKind::Other,
+        }
+    }
+
+    /// Whether `device_id` is recorded as holding this snapshot — the sync's "what is on this
+    /// device" test.
+    pub fn held_by_device(&self, device_id: &str) -> bool {
+        self.held_by.iter().any(|h| h.device.as_ref().and_then(|d| d.id.as_deref()) == Some(device_id))
+    }
+
+    /// Every core and slot the bank names, as a push has to list them again to carry them forward:
+    /// a core a manifest names replaces all of that core's slots from the parent, and a slot left
+    /// out is dropped from the new snapshot.
+    pub fn state_hashes(&self) -> Vec<(String, String, String)> {
+        self.states
+            .iter()
+            .flat_map(|(core, slots)| {
+                slots.iter().filter_map(move |(slot, state)| {
+                    Some((core.clone(), slot.clone(), state.content_hash.clone()?))
+                })
+            })
+            .collect()
+    }
+}
+
+/// One channel — a row of `GET /api/channels`.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Channel {
+    /// RomM's UUID for the channel, kept as the string it arrives as.
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub label: String,
+    #[serde(default)]
+    pub is_public: bool,
+    #[serde(default)]
+    pub is_hardcore: bool,
+    /// Whether this user owns it. A channel of someone else's is read-only here.
+    #[serde(default)]
+    pub is_own: bool,
+    #[serde(default)]
+    pub owner_username: String,
+    #[serde(default)]
+    pub current_snapshot_id: Option<i64>,
+    #[serde(default)]
+    pub rom_id: Option<i64>,
+    /// The rom file the channel is keyed to, while the library still holds it.
+    #[serde(default)]
+    pub rom_file_id: Option<i64>,
+    #[serde(default)]
+    pub created_at: Option<String>,
+    #[serde(default)]
+    pub updated_at: Option<String>,
+    /// None while the channel is empty.
+    #[serde(default)]
+    pub current: Option<Snapshot>,
+    #[serde(default)]
+    pub snapshot_count: i64,
+}
+
+/// What a push was refused with when the channel had moved on (409): the channel's current now,
+/// and the push itself, which RomM kept as a branch.
+///
+/// Keeping yours is a second push expecting `current`; no bytes travel again, since the server
+/// already holds the branch's content.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct SnapshotConflict {
+    #[serde(default)]
+    pub current: Option<Snapshot>,
+    /// The pushed snapshot, stored as a branch.
+    #[serde(default)]
+    pub branch: Option<Snapshot>,
+    #[serde(default, rename = "reason")]
+    pub reason_raw: Option<String>,
+}
+
+impl SnapshotConflict {
+    pub fn reason(&self) -> ConflictReason {
+        match self.reason_raw.as_deref() {
+            Some("moved") => ConflictReason::Moved,
+            Some("moved_from_older") => ConflictReason::MovedFromOlder,
+            _ => ConflictReason::Other,
+        }
+    }
+}
+
+/// The save a manifest names: either `hash`, with the shape and format it is in, or `copy_of` — the
+/// id of a save of this user's that the server copies in. Exactly one of the two.
+#[derive(Debug, Clone, Serialize)]
+pub struct SaveEntry {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub copy_of: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<SaveShape>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub format: Option<SaveFormat>,
+}
+
+impl SaveEntry {
+    /// A save by its content hash, which a push must also declare the shape and format of.
+    pub fn by_hash(hash: impl Into<String>, shape: SaveShape, format: SaveFormat) -> Self {
+        Self { hash: Some(hash.into()), copy_of: None, shape: Some(shape), format: Some(format) }
+    }
+
+    /// A save of this user's that RomM copies into the snapshot, by its id.
+    pub fn copied_from(save_id: i64) -> Self {
+        Self { hash: None, copy_of: Some(save_id), shape: None, format: None }
+    }
+}
+
+/// The manifest of a push — `POST /api/snapshots`'s `manifest` part.
+///
+/// Two fields carry meaning by their absence, so both are skipped when unset rather than sent null:
+///
+/// * Leaving `save` out carries the parent's save forward; sending it as null clears it. That is why
+///   it is a double option — `None` means "say nothing", `Some(None)` means "no save".
+/// * Leaving `expected_current_id` out has the server use the newest current this device has seen,
+///   through a feed, a push or a download, which is what Deckhand wants on a first sync.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Manifest {
+    /// The channel key: exactly one of these two. `rom_id` is for a physical game, which has no
+    /// files; every other game is named by one of its files.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rom_file_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rom_id: Option<i64>,
+    /// The channel to push into. Left out, RomM takes the key's channel, creating `default` where
+    /// there is none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub channel_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    /// Another double option, for the same reason as `save`: RomM reads a *null*
+    /// `expected_current_id` as "this push expects the channel to be empty", and the field being
+    /// *absent* as "use the newest current this device has seen". `None` says nothing, `Some(None)`
+    /// says the channel should be empty, `Some(Some(id))` names the snapshot expected.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_current_id: Option<Option<i64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub parent_snapshot_id: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub save: Option<Option<SaveEntry>>,
+    /// The state bank as core → slot → content hash.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub states: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub is_hardcore: bool,
+    /// Deckhand never sets this: replacing a hardcore save is the user's call, not a sync's.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub approve_hardcore_downgrade: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emulator: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub emulator_version: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub core: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub core_version: Option<String>,
+}
+
+impl Manifest {
+    /// A manifest keyed to the rom file a launch hands the emulator.
+    pub fn for_rom_file(rom_file_id: i64) -> Self {
+        Self { rom_file_id: Some(rom_file_id), ..Default::default() }
+    }
+
+    /// A manifest keyed to a physical game, which has no files.
+    pub fn for_physical_game(rom_id: i64) -> Self {
+        Self { rom_id: Some(rom_id), ..Default::default() }
+    }
+
+    /// Carry no save: the snapshot has none, whatever the parent held.
+    pub fn without_save(mut self) -> Self {
+        self.save = Some(None);
+        self
+    }
+
+    pub fn with_save(mut self, save: SaveEntry) -> Self {
+        self.save = Some(Some(save));
+        self
+    }
+
+    /// Every content hash the manifest names — what a 400 answers about, and what the second leg of
+    /// a push has to carry.
+    pub fn content_hashes(&self) -> Vec<String> {
+        let save = self.save.as_ref().and_then(|s| s.as_ref()).and_then(|s| s.hash.clone());
+        save.into_iter().chain(self.states.values().flat_map(|slots| slots.values().cloned())).collect()
+    }
+}
+
+/// Which game a channel belongs to. RomM takes exactly one of the two: a physical game has no files
+/// and is named by its rom id, and every other game by one of its files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChannelKey {
+    RomFile(i64),
+    PhysicalGame(i64),
+}
+
+impl RomDetail {
+    /// The one file this game's save channels key to — RomM's `sync_file`.
+    ///
+    /// Of the files a channel may key to, the descriptor an emulator loads, else the first by
+    /// lower-cased name. Every disc of a multi-disc set therefore keys to the same channel: the save
+    /// is one playthrough across them, and sigil already builds one unit spanning them, so keying to
+    /// whichever disc a launch happened to open would split one playthrough across channels.
+    ///
+    /// None for a game with no file a channel can key to, which is a physical game or one whose
+    /// files RomM's last scan found missing.
+    pub fn channel_file(&self) -> Option<&RomFile> {
+        let mut eligible: Vec<&RomFile> = self.files.iter().filter(|f| f.keys_a_channel()).collect();
+        // Sorted first, so "first by name" and "the first loader" are both read off one order, as
+        // RomM's own does it.
+        eligible.sort_by_key(|f| f.file_name.to_lowercase());
+        eligible.iter().copied().find(|f| f.is_loader()).or_else(|| eligible.first().copied())
+    }
+
+    /// How a channel of this game is keyed: its [`RomDetail::channel_file`], else the game itself
+    /// when it is a physical one. None when neither — a game whose files are all missing, which
+    /// RomM would refuse a channel for either way.
+    pub fn channel_key(&self) -> Option<ChannelKey> {
+        match self.channel_file() {
+            Some(file) => Some(ChannelKey::RomFile(file.id)),
+            None if self.is_physical => Some(ChannelKey::PhysicalGame(self.id)),
+            None => None,
+        }
+    }
+}
+
+/// What RomM's save sync can do, from the heartbeat's `SAVE_SYNC`.
+///
+/// The block itself is the signal: RomM 5.5 reports it and nothing before does, and the design's
+/// planned `SNAPSHOTS: true` flag was not what shipped. Both numbers are the server's own limits,
+/// worth showing rather than assuming.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub struct SaveSync {
+    /// How many snapshots a channel keeps beyond its current and pinned ones.
+    #[serde(default)]
+    pub snapshot_retention: Option<i64>,
+    /// How long a branch lives before RomM prunes it.
+    #[serde(default)]
+    pub snapshot_branch_lifetime_days: Option<i64>,
 }
 
 #[cfg(test)]
@@ -846,5 +1336,231 @@ mod tests {
         assert_eq!(hashed(Some("ABC"), Some("def")).sum().as_deref(), Some("abc"));
         assert_eq!(hashed(Some(""), Some("def")).sum().as_deref(), Some("def"), "a blank one is none");
         assert_eq!(hashed(Some(""), None).sum(), None);
+    }
+
+    fn rom_file(id: i64, name: &str) -> RomFile {
+        RomFile { id, file_name: name.into(), category: Some("game".into()), ..Default::default() }
+    }
+
+    fn detail(files: Vec<RomFile>) -> RomDetail {
+        RomDetail { id: 1, files, ..Default::default() }
+    }
+
+    #[test]
+    fn a_multi_disc_games_channel_keys_to_its_first_disc_as_romms_sync_file_does() {
+        // A four-disc set with no descriptor among its files, the shape a RomM 5.5 migration keys to
+        // disc 1: one channel for the whole playthrough, not one per disc.
+        let discs = |ids: [i64; 4]| {
+            detail(ids.iter().enumerate().map(|(i, id)| rom_file(*id, &format!("A Game (Disc {}).chd", i + 1))).collect())
+        };
+        let set = discs([11, 12, 13, 14]);
+        assert_eq!(set.channel_file().map(|f| f.id), Some(11));
+        assert_eq!(set.channel_key(), Some(ChannelKey::RomFile(11)));
+
+        // Whatever order the files arrive in: the key is the game's, not the response's.
+        let shuffled = detail(vec![
+            rom_file(13, "A Game (Disc 3).chd"),
+            rom_file(11, "A Game (Disc 1).chd"),
+            rom_file(14, "A Game (Disc 4).chd"),
+        ]);
+        assert_eq!(shuffled.channel_file().map(|f| f.id), Some(11));
+    }
+
+    #[test]
+    fn a_disc_sets_descriptor_wins_its_channel_ahead_of_the_tracks_it_points_at() {
+        let game = detail(vec![
+            rom_file(1, "A Game (Track 01).bin"),
+            rom_file(2, "A Game.cue"),
+            rom_file(3, "A Game (Track 02).bin"),
+        ]);
+        assert_eq!(game.channel_file().map(|f| f.id), Some(2), "the cue sheet, not the first track by name");
+
+        for (ext, id) in [("gdi", 11), ("ccd", 12), ("mds", 13), ("toc", 14)] {
+            let set = detail(vec![rom_file(10, "aaa (Track 01).bin"), rom_file(id, &format!("zzz.{ext}"))]);
+            assert_eq!(set.channel_file().map(|f| f.id), Some(id), "{ext} loads the set");
+        }
+
+        // A playlist is deliberately not a loader: RomM's LOADER_EXTENSIONS leaves m3u out, so it
+        // must not take the channel from disc 1.
+        let playlist = detail(vec![rom_file(20, "Game (Disc 1).chd"), rom_file(21, "Game.m3u")]);
+        assert_eq!(playlist.channel_file().map(|f| f.id), Some(20), "an m3u does not win the channel");
+    }
+
+    #[test]
+    fn only_the_games_own_files_still_on_disk_can_key_a_channel() {
+        let gone = RomFile { missing_from_fs: true, ..rom_file(1, "Game (Disc 1).chd") };
+        let here = rom_file(2, "Game (Disc 2).chd");
+        assert_eq!(detail(vec![gone, here]).channel_file().map(|f| f.id), Some(2), "a file RomM lost keys nothing");
+
+        let update = RomFile { category: Some("update".into()), ..rom_file(3, "aaa patch.nsp") };
+        let dlc = RomFile { category: Some("dlc".into()), ..rom_file(4, "aab extra.nsp") };
+        let base = rom_file(5, "zzz base.nsp");
+        assert_eq!(
+            detail(vec![update, dlc, base]).channel_file().map(|f| f.id),
+            Some(5),
+            "an update or DLC sorts first by name but is not the game"
+        );
+
+        let uncategorised = RomFile { category: None, ..rom_file(6, "Game.sfc") };
+        assert_eq!(detail(vec![uncategorised]).channel_file().map(|f| f.id), Some(6), "a server too old to say");
+    }
+
+    #[test]
+    fn a_physical_game_keys_by_its_rom_and_a_game_with_nothing_on_disk_keys_by_nothing() {
+        let physical = RomDetail { id: 55, files: Vec::new(), is_physical: true, ..Default::default() };
+        assert!(physical.channel_file().is_none(), "there are no files to key to");
+        assert_eq!(physical.channel_key(), Some(ChannelKey::PhysicalGame(55)));
+
+        let lost = RomDetail {
+            id: 56,
+            files: vec![RomFile { missing_from_fs: true, ..rom_file(1, "Game.chd") }],
+            ..Default::default()
+        };
+        assert_eq!(lost.channel_key(), None, "not physical and nothing on disk: RomM would refuse either key");
+    }
+
+    #[test]
+    fn the_first_file_by_name_is_chosen_without_regard_to_case() {
+        let mixed = detail(vec![rom_file(1, "beta.chd"), rom_file(2, "Alpha.chd")]);
+        assert_eq!(mixed.channel_file().map(|f| f.id), Some(2), "Alpha before beta, as lower-cased names sort");
+    }
+
+    #[test]
+    fn a_manifest_says_nothing_about_a_save_it_carries_forward_and_null_for_one_it_clears() {
+        let base = Manifest::for_rom_file(7);
+        let carried = serde_json::to_value(&base).unwrap();
+        assert_eq!(carried["rom_file_id"], 7);
+        assert!(carried.get("save").is_none(), "left out, the parent's save carries forward");
+        assert!(carried.get("rom_id").is_none(), "a key names exactly one of the two");
+        assert!(carried.get("states").is_none(), "an empty bank is not sent");
+        assert!(carried.get("is_hardcore").is_none(), "nor a false flag");
+
+        let cleared = serde_json::to_value(base.clone().without_save()).unwrap();
+        assert_eq!(cleared["save"], serde_json::Value::Null, "null clears it");
+
+        let set = serde_json::to_value(
+            base.with_save(SaveEntry::by_hash("abc", SaveShape::Multi, SaveFormat::Neutral)),
+        )
+        .unwrap();
+        assert_eq!(set["save"]["hash"], "abc");
+        assert_eq!(set["save"]["shape"], "MULTI", "RomM spells the shape in capitals");
+        assert_eq!(set["save"]["format"], "neutral", "and the format in lowercase");
+        assert!(set["save"].get("copy_of").is_none(), "a save names one source, not both");
+    }
+
+    #[test]
+    fn a_physical_games_manifest_is_keyed_by_its_rom_and_a_copied_save_names_no_shape() {
+        let physical = serde_json::to_value(Manifest::for_physical_game(3)).unwrap();
+        assert_eq!(physical["rom_id"], 3);
+        assert!(physical.get("rom_file_id").is_none());
+
+        let copied = serde_json::to_value(SaveEntry::copied_from(42)).unwrap();
+        assert_eq!(copied["copy_of"], 42);
+        assert!(copied.get("hash").is_none());
+        assert!(copied.get("shape").is_none(), "only a save by hash declares its shape");
+    }
+
+    #[test]
+    fn a_manifests_content_hashes_are_its_save_and_every_slot_in_its_bank() {
+        let mut manifest = Manifest::for_rom_file(1)
+            .with_save(SaveEntry::by_hash("save-hash", SaveShape::Single, SaveFormat::Native));
+        manifest.states.entry("snes9x".into()).or_default().insert("auto".into(), "auto-hash".into());
+        manifest.states.entry("snes9x".into()).or_default().insert("3".into(), "slot3-hash".into());
+        manifest.states.entry("bsnes".into()).or_default().insert("1".into(), "bsnes-hash".into());
+
+        let mut hashes = manifest.content_hashes();
+        hashes.sort();
+        assert_eq!(hashes, ["auto-hash", "bsnes-hash", "save-hash", "slot3-hash"]);
+
+        let sent = serde_json::to_value(&manifest).unwrap();
+        assert_eq!(sent["states"]["snes9x"]["auto"], "auto-hash", "the bank is core then slot");
+        assert_eq!(manifest.clone().without_save().content_hashes().len(), 3, "no save, no save hash");
+    }
+
+    #[test]
+    fn a_snapshot_reads_its_kind_its_holders_and_its_bank_and_survives_a_kind_from_later() {
+        let snapshot: Snapshot = serde_json::from_str(
+            r#"{
+                "id": 12,
+                "digest": "d1",
+                "kind": "channel",
+                "channel_id": "a-uuid",
+                "is_pinned": true,
+                "pin_count": 2,
+                "held_by": [
+                    {"device": {"id": "deck", "name": "A Deck", "client": "deckhand", "is_own": true}, "synced_at": "2026-12-01T10:00:00+00:00"},
+                    {"device": {"id": null, "name": null, "client": null, "is_own": false}, "synced_at": "2026-12-02T10:00:00+00:00"}
+                ],
+                "save": {"id": 5, "file_name": "s.srm", "file_size_bytes": 8, "content_hash": "h", "identity_hash": "i", "shape": "MULTI", "format": "neutral", "download_path": "/api/saves/5/content/s.srm"},
+                "states": {"snes9x": {"auto": {"id": 9, "file_name": "s.state", "file_size_bytes": 4, "content_hash": "sh", "download_path": "/api/states/9/content/s.state"}}}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(snapshot.id, 12);
+        assert_eq!(snapshot.digest, "d1");
+        assert_eq!(snapshot.kind(), SnapshotKind::Channel);
+        assert!(snapshot.held_by_device("deck"));
+        assert!(!snapshot.held_by_device("someone-else"), "another user's holder names no device, so it holds nothing here");
+        assert_eq!(snapshot.state_hashes(), [("snes9x".to_string(), "auto".to_string(), "sh".to_string())]);
+        let save = snapshot.save.as_ref().expect("a save");
+        assert_eq!(save.content_hash.as_deref(), Some("h"));
+        assert_eq!(save.download_path.as_deref(), Some("/api/saves/5/content/s.srm"), "the bytes come from the asset route");
+
+        let later: Snapshot = serde_json::from_str(r#"{"id": 1, "kind": "a-kind-from-later"}"#).unwrap();
+        assert_eq!(later.kind(), SnapshotKind::Other, "an unknown kind loses the kind, not the snapshot");
+        assert!(later.held_by.is_empty());
+    }
+
+    #[test]
+    fn a_conflict_names_why_the_push_branched_and_an_unknown_reason_still_decodes() {
+        let conflict: SnapshotConflict = serde_json::from_str(
+            r#"{"current": {"id": 9, "digest": "d9"}, "branch": {"id": 10, "digest": "d10"}, "reason": "moved"}"#,
+        )
+        .unwrap();
+        assert_eq!(conflict.reason(), ConflictReason::Moved);
+        assert_eq!(conflict.current.as_ref().map(|s| s.id), Some(9));
+        assert_eq!(conflict.branch.as_ref().map(|s| s.id), Some(10));
+
+        let older: SnapshotConflict = serde_json::from_str(r#"{"reason": "moved_from_older"}"#).unwrap();
+        assert_eq!(older.reason(), ConflictReason::MovedFromOlder);
+        let unknown: SnapshotConflict = serde_json::from_str(r#"{"reason": "something-new"}"#).unwrap();
+        assert_eq!(unknown.reason(), ConflictReason::Other);
+    }
+
+    #[test]
+    fn the_heartbeats_save_sync_block_decodes_from_romms_shouting_keys() {
+        let sync: SaveSync =
+            serde_json::from_str(r#"{"SNAPSHOT_RETENTION": 10, "SNAPSHOT_BRANCH_LIFETIME_DAYS": 30}"#).unwrap();
+        assert_eq!(sync.snapshot_retention, Some(10));
+        assert_eq!(sync.snapshot_branch_lifetime_days, Some(30));
+
+        let empty: SaveSync = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.snapshot_retention, None, "a block without the numbers is still a yes");
+    }
+
+    #[test]
+    fn a_channel_carries_its_current_snapshot_and_an_empty_one_carries_none() {
+        let channel: Channel = serde_json::from_str(
+            r#"{
+                "id": "c-uuid",
+                "label": "default",
+                "is_own": true,
+                "owner_username": "mats",
+                "current_snapshot_id": 4,
+                "rom_file_id": 88,
+                "snapshot_count": 3,
+                "current": {"id": 4, "digest": "d4", "kind": "channel"}
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(channel.id, "c-uuid");
+        assert_eq!(channel.label, "default");
+        assert_eq!(channel.rom_file_id, Some(88));
+        assert_eq!(channel.current.as_ref().map(|s| s.id), Some(4));
+        assert_eq!(channel.snapshot_count, 3);
+
+        let empty: Channel = serde_json::from_str(r#"{"id": "e", "label": "new", "snapshot_count": 0}"#).unwrap();
+        assert!(empty.current.is_none(), "null while the channel is empty");
+        assert_eq!(empty.current_snapshot_id, None);
     }
 }

@@ -10,9 +10,11 @@
 //! and the same server format, so the two apps sync with each other: **a game's saves are a set of
 //! files, and the set travels as one zip**. RomM gets `<asset>.zip` in the game's save history; what
 //! changed is decided by a hash over the set's names and bytes, so a re-zip or a touched mtime is
-//! never mistaken for progress. Otherwise it is the battery-save rule — see [`super::plan`] — in an
-//! index of its own, `standalone-index.json`, with the newer side winning a conflict and the losing
-//! local set copied into `save-backups/` as a zip first.
+//! never mistaken for progress. The set is one save of the game's playthrough, the same as a
+//! battery save — see [`super::channels`] — with the newer side winning a conflict and the losing
+//! local set copied into `save-backups/` as a zip first. Its save states keep an index of their
+//! own, `standalone-index.json`: they are files of the emulator's own naming rather than slots, so
+//! each goes up beside the save rather than into the snapshot's bank.
 //!
 //! What a game's set is, per emulator:
 //!
@@ -49,13 +51,12 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
-use super::index::Entry;
-use super::session::{self, Outcome, Place, Thread};
-use super::{Plan, Report, Run, describe, md5_hex, names, plan};
+use super::threads::{self, Place, Thread};
+use super::{Report, Run, describe, md5_hex, names};
 use crate::config::Connection;
 use crate::library::Stamp;
 use crate::romm::RommClient;
-use crate::romm::models::{PlaySession, SaveAsset, SyncOperation};
+use crate::romm::models::SaveAsset;
 
 /// A standalone emulator this build syncs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -133,12 +134,12 @@ pub(crate) struct Bundle {
 }
 
 /// Sync the saves `emulator` keeps for the game launched from `rom`, titled `title` — through a sync
-/// session where RomM holds them ([`super::session`]), closing it with `plays`; the way before that
+/// session where RomM holds them ([`super::channels`]), closing it with `plays`; the way before that
 /// where it does not.
 ///
 /// In a session each set is a thread of the game's `autosave` slot, where every client of this library
 /// keeps it. A PS2, PSP or PS3 game's save folders are several sets in one slot, which RomM's pairing
-/// cannot tell apart — [`super::session`] settles those by name.
+/// cannot tell apart — [`super::channels`] settles those by name.
 #[allow(clippy::too_many_arguments)]
 pub async fn sync(
     client: &RommClient,
@@ -149,14 +150,12 @@ pub async fn sync(
     title: &str,
     rom_id: i64,
     stamp: Option<&Stamp>,
-    plays: Vec<PlaySession>,
 ) -> Result<Report, String> {
     // Neither way, states included, until the player settles it: no engine's run of it is safe.
     if let Some(held) = held_back(emulator, rom) {
         return Err(held.why);
     }
-    let _one_at_a_time = session::exclusive(store).await?;
-    let keys = title_keys(title, rom);
+    let _one_at_a_time = threads::exclusive(store).await?;
     // Through sigil — see [`super::units`] — and the engine before for a game sigil cannot take.
     let game = super::units::Game { rom_id, rom, system: "", title, stamp };
     let mut notes = Vec::new();
@@ -172,15 +171,13 @@ pub async fn sync(
         Place::Sigil(unit) => Some(unit.request.root.clone()),
         Place::File(_) => None,
     });
-    let late = |op: &SyncOperation| late(emulator, rom, title, rom_id, stamp, op);
-    let mut report = match session::sync(client, connection, store, threads, &[rom_id], plays, &late).await? {
-        Outcome::Done(report) => Report { folder: folder.unwrap_or_default(), ..*report },
-        Outcome::Unsupported(why) => {
-            let mut report = legacy(client, connection, store, emulator, rom, title, rom_id, stamp, &keys).await?;
-            report.notes.push(format!("synced without a RomM sync session: {why}"));
-            report
-        }
-    };
+    // Each set goes through the game's channel, the same engine a RetroArch game's save uses — see
+    // [`super::channels`]. A standalone emulator's states are not a snapshot's bank: they are files
+    // of the emulator's own naming rather than slots, so they go up beside it, below.
+    let key = super::save_route(client, connection, rom_id).await?;
+    let of_channel = threads.into_iter().map(|thread| super::channels::Job { thread, key, states: None }).collect();
+    let mut report =
+        Report { folder: folder.unwrap_or_default(), ..super::channels::sync(client, connection, store, of_channel).await? };
     report.notes.extend(notes);
 
     // Save states: one file per slot, each a save of its own, uploaded under its own name — the
@@ -189,7 +186,7 @@ pub async fn sync(
         match states {
             Ok((dir, local, id)) => {
                 let remote: Vec<SaveAsset> = client
-                    .fetch_states(connection, rom_id)
+                    .fetch_states(connection, Some(rom_id))
                     .await
                     .map_err(|e| format!("Could not read the states on RomM: {}", describe(&e)))?
                     .into_iter()
@@ -216,37 +213,11 @@ pub async fn sync(
     Ok(report)
 }
 
-/// The game's save sets on this device, as threads of a sync session — and where RomM's goes when
+/// The game's save sets on this device, each as a thread of its own — and where RomM's goes when
 /// this device has none yet.
 pub(super) fn threads(emulator: Emulator, rom: &Path, title: &str, rom_id: i64, stamp: Option<&Stamp>) -> Result<Vec<Thread>, String> {
     let keys = title_keys(title, rom);
     Ok(discover(emulator, rom, title, &keys, &[])?.into_iter().map(|b| thread(emulator, rom_id, stamp, b)).collect())
-}
-
-/// The engine before sigil's threads for the game, as they were, and — named in `server`, RomM's
-/// files for it — the sets RomM has that no card here holds: what is settled in the old shape before
-/// the game's first sync through sigil. See [`super::units`].
-pub(super) fn legacy_threads(
-    emulator: Emulator,
-    rom: &Path,
-    title: &str,
-    rom_id: i64,
-    stamp: Option<&Stamp>,
-    server: &[String],
-) -> Vec<Thread> {
-    let keys = title_keys(title, rom);
-    discover(emulator, rom, title, &keys, server).unwrap_or_default().into_iter().map(|b| thread(emulator, rom_id, stamp, b)).collect()
-}
-
-/// A place for a set RomM offers that no thread names: a save folder for the game that no card here
-/// holds yet.
-pub(super) fn late(emulator: Emulator, rom: &Path, title: &str, rom_id: i64, stamp: Option<&Stamp>, op: &SyncOperation) -> Option<Thread> {
-    let name = names::canonical(&op.file_name);
-    if op.rom_id != rom_id || !name.to_lowercase().ends_with(".zip") {
-        return None;
-    }
-    let found = discover(emulator, rom, title, &title_keys(title, rom), std::slice::from_ref(&name)).ok()?;
-    found.into_iter().find(|b| b.asset.eq_ignore_ascii_case(&name)).map(|b| thread(emulator, rom_id, stamp, b))
 }
 
 /// The game's save sets on this device, and — named in `server` — the ones RomM has that a card here
@@ -268,46 +239,13 @@ fn discover(emulator: Emulator, rom: &Path, title: &str, keys: &[String], server
 /// A set as a thread of the game's `autosave` slot, where every client of this library keeps it — one
 /// of several there for an emulator that keeps a folder per save.
 pub(super) fn thread(emulator: Emulator, rom_id: i64, stamp: Option<&Stamp>, bundle: Bundle) -> Thread {
-    let shared = matches!(emulator, Emulator::Pcsx2 | Emulator::Ppsspp | Emulator::Rpcs3);
     Thread {
         rom_id,
         stamp: stamp.cloned(),
-        slot: session::AUTOSAVE.to_string(),
         name: bundle.asset.clone(),
         emulator: emulator.tag().to_string(),
         place: Place::Set(bundle),
-        shared,
     }
-}
-
-/// [`sync`]'s sets for a RomM without sync sessions: each against the newest of its name.
-#[allow(clippy::too_many_arguments)]
-async fn legacy(
-    client: &RommClient,
-    connection: &Connection,
-    store: &Path,
-    emulator: Emulator,
-    rom: &Path,
-    title: &str,
-    rom_id: i64,
-    stamp: Option<&Stamp>,
-    keys: &[String],
-) -> Result<Report, String> {
-    let server: Vec<SaveAsset> = client
-        .fetch_saves(connection, Some(rom_id))
-        .await
-        .map_err(|e| format!("Could not read the saves on RomM: {}", describe(&e)))?
-        .into_iter()
-        .filter(|s| s.rom_id.is_none_or(|id| id == rom_id))
-        .collect();
-    let server_names: Vec<String> = server.iter().map(|s| names::canonical(&s.file_name)).collect();
-    let bundles = discover(emulator, rom, title, keys, &server_names)?;
-    let folder = bundles.first().map(|b| b.target.clone()).unwrap_or_default();
-    let mut run = Run::with_index(client, connection, store, folder, "standalone-index.json").stamped(stamp.cloned());
-    for bundle in &bundles {
-        run.bundle(bundle, rom_id, emulator.tag(), &server).await;
-    }
-    Ok(run.finish().await)
 }
 
 /// Whether `name` is a state file of `emulator`'s, by its exact shape — a Syncthing copy or a
@@ -480,134 +418,6 @@ fn duckstation_states(ini: &Path) -> PathBuf {
 }
 
 impl Run<'_> {
-    async fn bundle(&mut self, bundle: &Bundle, rom_id: i64, tag: &str, server: &[SaveAsset]) {
-        let name = bundle.asset.clone();
-        let remote = server
-            .iter()
-            .filter(|s| names::canonical(&s.file_name).eq_ignore_ascii_case(&bundle.asset))
-            .max_by_key(|s| (s.updated_at.as_deref().and_then(names::parse_timestamp), s.id));
-        let local = match read_set(&bundle.files) {
-            Ok(set) => set,
-            Err(e) => return self.report.fail(Some(rom_id), &name, false, e),
-        };
-        if local.is_empty() {
-            // Nothing here: a fresh device takes RomM's. Nothing on either side is not news.
-            if let Some(remote) = remote {
-                self.pull_bundle(bundle, rom_id, remote, &name).await;
-            }
-            return;
-        }
-        let hash = set_hash(&local);
-        match (plan(&hash, self.index.agreed(&bundle.key, rom_id, self.stamp.as_ref()), remote.map(|r| r.id)), remote) {
-            (Plan::InSync, _) => {
-                self.reaffirm(&bundle.key, rom_id);
-                self.report.agreed(Some(rom_id), &name, false);
-            }
-            (Plan::Push, _) => {
-                self.push_bundle(bundle, rom_id, tag, &local, hash, &name).await;
-            }
-            (Plan::Pull, Some(remote)) => {
-                self.pull_bundle(bundle, rom_id, remote, &name).await;
-            }
-            (Plan::Conflict, Some(remote)) => {
-                let local_time = bundle.files.iter().filter_map(|(_, p)| fs::metadata(p).and_then(|m| m.modified()).ok()).max();
-                let remote_time = remote.updated_at.as_deref().and_then(names::parse_timestamp);
-                let bytes = local.iter().map(|(_, b)| b.len() as u64).sum();
-                if super::choose(&name, local_time, remote_time, bytes).await == super::Choice::Remote {
-                    let Ok(zipped) = pack(&local) else { return self.report.fail(Some(rom_id), &name, false, "could not zip a copy") };
-                    let Some(kept) = self.back_up(&bundle.target, &zipped, &name) else { return };
-                    if self.pull_bundle(bundle, rom_id, remote, &name).await {
-                        let said = format!("{name}: kept RomM's saves; this device's are at {}", kept.display());
-                        self.report.settled(Some(rom_id), &name, false, false, Some(kept), said);
-                    }
-                } else if self.push_bundle(bundle, rom_id, tag, &local, hash, &name).await {
-                    self.report.settled(Some(rom_id), &name, false, true, None, format!("{name}: kept this device's saves; RomM keeps the other"));
-                }
-            }
-            (Plan::Pull | Plan::Conflict, None) => unreachable!("a server change with no server save"),
-        }
-    }
-
-    async fn push_bundle(&mut self, bundle: &Bundle, rom_id: i64, tag: &str, set: &[(String, Vec<u8>)], hash: String, name: &str) -> bool {
-        let zipped = match pack(set) {
-            Ok(zipped) => zipped,
-            Err(e) => {
-                self.report.fail(Some(rom_id), name, false, format!("could not zip it ({e})"));
-                return false;
-            }
-        };
-        match self.client.upload_save(self.connection, rom_id, tag, &bundle.asset, zipped).await {
-            Ok(Some(created)) => {
-                let ok = self.remember_bundle(bundle, rom_id, hash, created.id, name, None);
-                if ok {
-                    self.report.up(Some(rom_id), name, false);
-                }
-                ok
-            }
-            Ok(None) => {
-                self.report.put_off(Some(rom_id), name, false);
-                false
-            }
-            Err(e) => {
-                self.report.fail(Some(rom_id), name, false, describe(&e));
-                false
-            }
-        }
-    }
-
-    async fn pull_bundle(&mut self, bundle: &Bundle, rom_id: i64, remote: &SaveAsset, name: &str) -> bool {
-        let bytes = match self.client.download_save(self.connection, remote).await {
-            Ok(bytes) => bytes,
-            Err(e) => {
-                self.report.fail(Some(rom_id), name, false, describe(&e));
-                return false;
-            }
-        };
-        let set = match unpack(&bytes, &bundle.target, bundle.folder, &bundle.files) {
-            Ok(set) => set,
-            Err(e) => {
-                self.report.fail(Some(rom_id), name, false, e);
-                return false;
-            }
-        };
-        // What the pull wrote, not what was here before it: on a device taking the set for the first
-        // time there was nothing, and a flat set's own files are what say whether it is still here.
-        let written: Vec<PathBuf> = set.iter().map(|(relative, _)| bundle.target.join(relative)).collect();
-        let ok = self.remember_bundle(bundle, rom_id, set_hash(&set), remote.id, name, Some(&written));
-        if ok {
-            self.report.down(Some(rom_id), name, false);
-            self.report.written.extend(bundle.files.iter().map(|(_, path)| path.clone()));
-            self.report.written.extend(written);
-            self.acks.push(remote.id);
-        }
-        ok
-    }
-
-    /// `written` is what a pull just put on disk, in place of the files the bundle was built from.
-    fn remember_bundle(
-        &mut self,
-        bundle: &Bundle,
-        rom_id: i64,
-        hash: String,
-        save_id: i64,
-        name: &str,
-        written: Option<&[PathBuf]>,
-    ) -> bool {
-        // A flat set records its own files: see [`Entry::files`].
-        let path_name = |path: &PathBuf| path.to_string_lossy().into_owned();
-        let files = (!bundle.folder).then(|| match written {
-            Some(written) => written.iter().map(path_name).collect(),
-            None => bundle.files.iter().map(|(_, path)| path_name(path)).collect(),
-        });
-        let device = self.connection.device_id.clone();
-        match self.index.set(&bundle.key, Entry { rom_id, hash, save_id, files, stamp: self.stamp.clone(), device, ..Default::default() }) {
-            Ok(()) => true,
-            Err(e) => {
-                self.report.fail(Some(rom_id), name, false, format!("synced, but could not record it ({e})"));
-                false
-            }
-        }
-    }
 }
 
 // ---- The set as bytes: read, hash, zip, unzip -------------------------------------------------
@@ -713,7 +523,7 @@ pub(super) fn unpack(
         // and pushed straight back, so the deletion would never take anywhere. Only files already
         // known to be this save's, and only in the folder being written: a flat set shares its card
         // with every other game's saves, and a copy of this one on another card is not this run's to
-        // touch. The whole set is in `save-backups/` first — see [`super::session::Run::pull`].
+        // touch. The whole set is in `save-backups/` first — see [`super::threads::pull`].
         for (name, path) in mine {
             let gone = !set.iter().any(|(relative, _)| relative.eq_ignore_ascii_case(name));
             if gone && path.parent() == Some(target) {
@@ -1803,39 +1613,6 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    #[tokio::test]
-    async fn a_flat_set_taken_by_a_device_without_it_is_then_on_that_device() {
-        let dir = temp("flat-first-pull");
-        let card = dir.join("USA/Card A");
-        fs::create_dir_all(&card).unwrap();
-        // Nothing of this game on the card yet, so the set is built from no files at all.
-        let bundle = Bundle {
-            asset: "GALE01.gci.zip".into(),
-            key: dir.join("GALE01.gci.zip"),
-            files: Vec::new(),
-            target: card.clone(),
-            folder: false,
-        };
-        let zipped = pack(&[("01-GALE-save.gci".to_string(), b"progress".to_vec())]).unwrap();
-        let host = crate::stub_server::start_bytes(vec![("GET /api/raw/assets/saves/40.zip", 200, zipped)]).await;
-        let conn = Connection { host, token: "t".into(), insecure: false, token_id: None, token_name: None, device_id: Some("deck".into()) };
-        let remote: SaveAsset = serde_json::from_value(serde_json::json!({
-            "id": 40, "rom_id": 1, "file_name": "GALE01.gci [2026-07-01_10-00-00].zip",
-            "updated_at": "2026-07-01T10:00:00Z", "download_path": "/api/raw/assets/saves/40.zip",
-        }))
-        .unwrap();
-        let store = dir.join("store");
-        let client = RommClient::new().unwrap();
-        let mut run = Run::with_index(&client, &conn, &store, card.clone(), "standalone-index.json");
-        assert!(run.pull_bundle(&bundle, 1, &remote, "GALE01.gci.zip").await, "{:?}", run.report);
-
-        assert_eq!(fs::read(card.join("01-GALE-save.gci")).unwrap(), b"progress");
-        // Against the file it landed in, not the none it was built from — otherwise the Saves page
-        // would say the set it has just taken is not on this device.
-        assert_eq!(super::super::on_device(&store, &[(1, None)], Some("deck")), [40].into_iter().collect());
-        let _ = fs::remove_dir_all(&dir);
-    }
-
     #[test]
     fn a_flat_sets_file_romm_no_longer_has_goes_with_the_pull_and_another_games_stays() {
         let dir = temp("flat-stale");
@@ -1871,52 +1648,6 @@ mod tests {
         fs::write(target.join("DATA.sync-conflict-20260101.BIN"), "someone else's").unwrap();
         let found: Vec<String> = walk(&target).into_iter().map(|(name, _)| name).collect();
         assert_eq!(found, ["DATA.BIN"], "only the save itself, so the set hashes the same everywhere");
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    #[tokio::test]
-    async fn a_set_goes_up_as_one_zip_and_comes_down_on_a_device_without_it() {
-        let dir = temp("e2e");
-        let card = dir.join("USA/Card A");
-        fs::create_dir_all(&card).unwrap();
-        let mut gci = vec![0u8; 0x40];
-        gci[..6].copy_from_slice(b"GALE01");
-        fs::write(card.join("01-GALE-SuperSmashBros0110290334.gci"), &gci).unwrap();
-        let bundle = Bundle {
-            asset: "GALE01.gci.zip".into(),
-            key: dir.join("GALE01.gci.zip"),
-            files: vec![("01-GALE-SuperSmashBros0110290334.gci".into(), card.join("01-GALE-SuperSmashBros0110290334.gci"))],
-            target: card.clone(),
-            folder: false,
-        };
-        let created = serde_json::json!({
-            "id": 40, "rom_id": 1, "file_name": "GALE01.gci [2026-07-01_10-00-00].zip",
-            "updated_at": "2026-07-01T10:00:00Z", "download_path": "/api/raw/assets/saves/40.zip",
-        });
-        let (host, requests) = crate::stub_server::start_recording(vec![("POST /api/saves", 201, created.to_string())]).await;
-        let conn = Connection { host, token: "t".into(), insecure: false, token_id: None, token_name: None, device_id: None };
-        let client = RommClient::new().unwrap();
-        let store = dir.join("store");
-
-        let mut run = Run::with_index(&client, &conn, &store, card.clone(), "standalone-index.json");
-        run.bundle(&bundle, 1, "dolphin", &[]).await;
-        assert_eq!(run.report.pushed, ["GALE01.gci.zip"], "{:?}", run.report);
-        let upload = requests.lock().unwrap().iter().find(|l| l.starts_with("POST")).cloned().unwrap();
-        assert!(upload.contains("emulator=dolphin"), "{upload}");
-
-        // The same set, unchanged, against RomM's record of it: in sync.
-        let server: SaveAsset = serde_json::from_value(created.clone()).unwrap();
-        let mut run = Run::with_index(&client, &conn, &store, card.clone(), "standalone-index.json");
-        run.bundle(&bundle, 1, "dolphin", std::slice::from_ref(&server)).await;
-        assert_eq!(run.report.in_sync, 1, "{:?}", run.report);
-
-        // A second device, no card yet: what went up lands on its card, flat. (Unpacked directly — the
-        // stub server answers text, and a zip is not.)
-        let zipped = pack(&read_set(&bundle.files).unwrap()).unwrap();
-        let other = dir.join("other/USA/Card A");
-        let set = unpack(&zipped, &other, false, &[]).unwrap();
-        assert_eq!(set.len(), 1);
-        assert_eq!(fs::read(other.join("01-GALE-SuperSmashBros0110290334.gci")).unwrap(), gci, "lands on the card, flat");
         let _ = fs::remove_dir_all(&dir);
     }
 

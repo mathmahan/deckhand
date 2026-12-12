@@ -567,7 +567,8 @@ impl App {
                 };
                 crate::ui::saves::saves_view(&crate::ui::saves::SavesContext {
                     game,
-                    saves: self.game_saves.get(rom_id),
+                    channels: self.game_saves.get(rom_id),
+                    history: self.open_channel(*rom_id).and_then(|id| self.channel_history.get(id)),
                     focus: &self.saves_focus,
                     covers: &self.covers,
                     host: self.host(),

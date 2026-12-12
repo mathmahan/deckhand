@@ -48,15 +48,16 @@ For Switch, pick Eden or Ryubing in Settings ▸ Playing ▸ *Emulator for each 
 firmware uploaded to RomM's Switch platform are put in place for it.
 
 For PlayStation 2, keep PCSX2 to one memory card, in slot 1, with slot 2 ejected. A folder card is
-the recommended setup.A game with saves on both inserted cards isn't synced since there's no telling which copy is
-current. To move from a file card, convert it in PCSX2 (Settings ▸ Memory Cards) and put the new
-card in slot 1.
+the recommended setup. A game with saves on both inserted cards isn't synced since there's no
+telling which copy is current. To move from a file card, convert it in PCSX2 (Settings ▸ Memory
+Cards) and put the new card in slot 1.
 
 ## Getting started
 
 Download the AppImage from [Releases](https://github.com/mathmahan/deckhand/releases) and run it. You
-need a [RomM](https://docs.romm.app) server, 5.3 or later for QR pairing. Deckhand offers to install
-RetroDECK when it isn't there.
+need a [RomM](https://docs.romm.app) server: 5.3 or later for QR pairing, 5.5 or later for save
+sync, where a game's saves are a playthrough's. Deckhand offers to install RetroDECK when it isn't
+there.
 
 ## Building
 
