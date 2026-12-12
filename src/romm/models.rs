@@ -769,31 +769,8 @@ pub struct DeviceSync {
     pub is_current: bool,
 }
 
-/// One thing RomM's negotiation says to do about one save (`SyncOperationSchema`).
-#[derive(Debug, Clone, Deserialize, PartialEq)]
-pub struct SyncOperation {
-    /// `upload`, `download`, `conflict` or `no_op` — and `delete` on servers newer than 5.3.
-    pub action: String,
-    pub rom_id: i64,
-    /// RomM's current save in the slot, when it has one.
-    #[serde(default)]
-    pub save_id: Option<i64>,
-    #[serde(default)]
-    pub file_name: String,
-    #[serde(default)]
-    pub slot: Option<String>,
-    #[serde(default)]
-    pub emulator: Option<String>,
-    #[serde(default)]
-    pub reason: String,
-    #[serde(default)]
-    pub server_updated_at: Option<String>,
-    #[serde(default)]
-    pub server_content_hash: Option<String>,
-}
-
-/// One play session, as RomM ingests it — on its own (`/api/play-sessions`) or with the sync
-/// session that follows it.
+/// One play session, as RomM ingests it (`/api/play-sessions`). It goes on its own: a save goes up
+/// as a moment of the game's playthrough, which opens no session for a play session to close with.
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct PlaySession {
     pub rom_id: Option<i64>,

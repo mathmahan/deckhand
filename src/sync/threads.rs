@@ -299,8 +299,8 @@ fn copy_of(name: &str) -> Option<(u128, String)> {
 }
 
 /// The one sync running at a time on this device, across processes: the window, a launch's
-/// `deckhand pre`/`post`, ES-DE's hooks. RomM 5.3 closes a device's open session when the device
-/// negotiates another, and two runs writing one index would each record half of what happened.
+/// `deckhand pre`/`post`, ES-DE's hooks. Two runs writing one index would each record half of what
+/// happened, and two pushing one playthrough would branch it against itself.
 pub struct Exclusive(#[allow(dead_code)] fs::File);
 
 /// Wait for the sync lock in `store`, for up to two minutes. A filesystem that cannot lock is let
