@@ -43,15 +43,14 @@ pub enum Filter {
     Up,
     Down,
     Settled,
-    SetAside,
     LeftAlone,
     Failed,
     InSync,
 }
 
 impl Filter {
-    pub const ALL: [Filter; 8] =
-        [Filter::All, Filter::Up, Filter::Down, Filter::Settled, Filter::SetAside, Filter::LeftAlone, Filter::Failed, Filter::InSync];
+    pub const ALL: [Filter; 7] =
+        [Filter::All, Filter::Up, Filter::Down, Filter::Settled, Filter::LeftAlone, Filter::Failed, Filter::InSync];
 
     fn label(self) -> &'static str {
         match self {
@@ -59,7 +58,6 @@ impl Filter {
             Filter::Up => "Went up",
             Filter::Down => "Came down",
             Filter::Settled => "Settled",
-            Filter::SetAside => "Set aside",
             Filter::LeftAlone => "Left alone",
             Filter::Failed => "Failed",
             Filter::InSync => "In sync",
@@ -74,7 +72,6 @@ impl Filter {
             (Filter::Up, Happened::Up)
             | (Filter::Down, Happened::Down)
             | (Filter::Settled, Happened::Settled { .. })
-            | (Filter::SetAside, Happened::SetAside(_))
             | (Filter::LeftAlone, Happened::LeftAlone(_))
             | (Filter::Failed, Happened::Failed(_))
             | (Filter::InSync, Happened::InSync) => true,
@@ -429,7 +426,6 @@ fn line<'a>(event: &Event) -> Element<'a, Message> {
             "Changed here and on RomM".to_string(),
             "Kept RomM's; this device's copy went to the backups".to_string(),
         ),
-        Happened::SetAside(_) => (lucide::archive(), theme::TEXT_SECONDARY, "Removed on RomM".to_string(), "This device's copy went to the backups".to_string()),
         Happened::LeftAlone(why) => (lucide::circle_minus(), theme::TEXT_SECONDARY, format!("{thing} left as it is"), sentence(why)),
         Happened::Failed(why) => (lucide::triangle_alert(), theme::WARNING, format!("{thing} didn't sync"), sentence(why)),
     };

@@ -817,7 +817,10 @@ impl App {
         // here — see [`crate::sync::device`]. Without this the window would go on failing the
         // same way until it was restarted, since it only registers as it opens.
         let offer = if pictureless { self.offer_state_pictures() } else { Task::none() };
-        Task::batch([if failed { self.ensure_device() } else { Task::none() }, offer])
+        // And what the engine before playthroughs left on RomM, said once — see
+        // [`crate::sync::leftovers`].
+        let old = if failed { Task::none() } else { self.explain_old_records() };
+        Task::batch([if failed { self.ensure_device() } else { Task::none() }, offer, old])
     }
 
     /// The save watcher's tick: look over the save folders for changes, unless a look, a game or a

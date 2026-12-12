@@ -19,7 +19,7 @@ use crate::library::Stamp;
 pub struct Entry {
     pub rom_id: i64,
     /// MD5 of the content last known to be on both sides — RomM's own hash of it ([`super::hash`])
-    /// in an entry [`super::session`] wrote.
+    /// in an entry [`super::channels`] wrote.
     pub hash: String,
     /// The RomM save that content is — what an upload created, or what a pull came from.
     pub save_id: i64,
@@ -96,7 +96,7 @@ pub struct Index {
 impl Index {
     /// Read the index at `file`. Missing or unreadable is an empty index rather than an error: the
     /// cost is that every save looks new once, which the sync settles without losing anything —
-    /// see [`super::Plan`].
+    /// see [`super::channels::Standing`].
     pub fn load(file: PathBuf) -> Self {
         let entries = match fs::read_to_string(&file).map(|text| serde_json::from_str(&text)) {
             Ok(Ok(entries)) => entries,
@@ -113,9 +113,10 @@ impl Index {
         Self { file, entries }
     }
 
-    /// Every entry, by the path it is keyed on.
+    /// Every entry, by the key it is filed under — what reads the whole index out, as counting
+    /// this device's old rows on RomM does ([`super::leftovers`]).
     pub fn iter(&self) -> impl Iterator<Item = (&str, &Entry)> {
-        self.entries.iter().map(|(path, entry)| (path.as_str(), entry))
+        self.entries.iter().map(|(key, entry)| (key.as_str(), entry))
     }
 
     pub fn get(&self, save: &Path) -> Option<&Entry> {
@@ -126,15 +127,6 @@ impl Index {
     /// recorded is with another ([`Entry::follows`]).
     pub fn agreed(&self, save: &Path, rom_id: i64, stamp: Option<&Stamp>) -> Option<&Entry> {
         self.get(save).filter(|e| e.follows(rom_id, stamp))
-    }
-
-    /// Forget `save` — it is gone from this device — and write the index through.
-    pub fn remove(&mut self, save: &Path) -> std::io::Result<()> {
-        if self.entries.remove(&key(save)).is_none() {
-            return Ok(());
-        }
-        let json = serde_json::to_vec_pretty(&self.entries).map_err(std::io::Error::other)?;
-        super::write_atomic(&self.file, &json)
     }
 
     /// Record `entry` for `save` and write the index through.

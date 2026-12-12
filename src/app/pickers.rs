@@ -129,6 +129,11 @@ impl App {
                 0 => self.restore_save(tile, *snapshot),
                 _ => Task::none(),
             },
+            Then::OldRecords => {
+                self.settings.old_records_explained = true;
+                self.write_settings();
+                Task::none()
+            }
             Then::StatePictures => match chosen {
                 0 => self.turn_on_state_pictures(),
                 _ => {

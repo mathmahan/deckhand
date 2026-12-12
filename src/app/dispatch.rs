@@ -542,6 +542,7 @@ impl App {
             }
             Message::StatePicturesFound(pictures) => self.state_pictures_found(pictures),
             Message::StatePicturesChanged(turned, now) => self.state_pictures_changed(turned, now),
+            Message::OldRecordsCounted(found) => self.old_records_counted(found),
             Message::HooksRead(status) => {
                 self.hooks = Some(status);
                 Task::none()

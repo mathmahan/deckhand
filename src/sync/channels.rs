@@ -21,7 +21,7 @@
 //! A manifest that names its save by `copy_of` has no local answer — only the server knows what it
 //! will copy — so [`resolve`] returns None rather than a digest that would be wrong.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -30,7 +30,7 @@ use sha2::{Digest as _, Sha256};
 use serde::{Deserialize, Serialize};
 
 use crate::library::Stamp;
-use super::session::Thread;
+use super::threads::Thread;
 use super::states;
 use super::{Choice, Report, describe, names};
 use crate::config::Connection;
@@ -500,6 +500,17 @@ pub struct Here {
     pub core: String,
 }
 
+impl Here {
+    /// Whether any of `changed` is one of this game's states — what makes a narrowed sweep take
+    /// the game up although its save is untouched.
+    pub fn holds_any(&self, changed: &[PathBuf]) -> bool {
+        changed.iter().any(|path| {
+            path.parent() == Some(self.dir.as_path())
+                && path.file_name().and_then(|n| n.to_str()).is_some_and(|name| states::is_slot_of(name, &self.stem))
+        })
+    }
+}
+
 /// One game to bring into step: its save, the channel that save belongs to, and where its states
 /// are. `states` is None for a game whose states are not synced — no core named, no state folder.
 pub struct Job {
@@ -633,17 +644,17 @@ pub async fn with_sharer<F: std::future::Future>(ask: Sharer, work: F) -> F::Out
     SHARER.scope(ask, work).await
 }
 
-/// Bring each of `threads` into step with its save channel, saves only.
+/// Bring each of `jobs` into step with its save channel.
 ///
-/// Each thread is one game's save and where it lives here; its [`ChannelKey`] is what RomM files
-/// the channel under, which [`crate::romm::models::RomDetail::channel_key`] resolves from the
-/// game's files. `store` is where the agreements and the copies of overwritten saves are kept.
+/// Each job is one game's save, where it lives here, and the states to bank with it; its
+/// [`ChannelKey`] is what RomM files the channel under, which
+/// [`crate::romm::models::RomDetail::channel_key`] resolves from the game's files. `store` is where
+/// the agreements and the copies of overwritten saves are kept.
 ///
-/// Save states still go through [`super::states`]: moving them into the snapshot bank is its own
-/// step, and a half-moved bank would drop slots. Play sessions are not closed here either — this
-/// engine opens no RomM sync session — so the caller posts them, as it already does for a sync that
-/// recorded none.
+/// Play sessions are not closed here — this engine opens no RomM sync session — so the caller posts
+/// them, as it already does for a sync that recorded none.
 pub async fn sync(client: &RommClient, conn: &Connection, store: &Path, jobs: Vec<Job>) -> Result<Report, String> {
+    let (jobs, contending) = one_save_each(jobs);
     let mut engine = Engine {
         client,
         conn,
@@ -654,15 +665,49 @@ pub async fn sync(client: &RommClient, conn: &Connection, store: &Path, jobs: Ve
         sharing: None,
         bank: None,
     };
+    for (rom_id, name, said) in contending {
+        engine.report.left(Some(rom_id), &name, false, said);
+    }
     super::progress::begin(jobs.len());
     for job in jobs {
         super::progress::at(job.thread.rom_id);
         engine.one(&job.thread, job.key, job.states.as_ref()).await;
         super::progress::step();
     }
-    super::session::prune_backups(&engine.backups);
+    super::threads::prune_backups(&engine.backups);
     Ok(engine.report)
 }
+
+/// `jobs` with the ones that would contend for a channel taken out, and a line for each.
+///
+/// A snapshot holds one save, so a channel is one save's history. A game sigil cannot take and that
+/// keeps several save folders — a PS2 or PSP game with a folder per slot — gives one thread per
+/// folder, and they all key to the same channel: each push would move the channel out from under
+/// the next, so one sync would write as many branches as the game has folders and the playthrough
+/// would read as a conflict with itself.
+///
+/// Rather than do that, such a game is left alone both ways and said so, the same way a game whose
+/// saves no engine can be trusted with is. The player keeps its saves by hand until sigil can read
+/// them as one unit, which is where the fix belongs: one game, one save.
+fn one_save_each(jobs: Vec<Job>) -> (Vec<Job>, Vec<(i64, String, String)>) {
+    let mut count: HashMap<(i64, ChannelKey), usize> = HashMap::new();
+    for job in &jobs {
+        *count.entry((job.thread.rom_id, job.key)).or_default() += 1;
+    }
+    let (mut kept, mut left) = (Vec::new(), Vec::new());
+    for job in jobs {
+        if count.get(&(job.thread.rom_id, job.key)).is_some_and(|&n| n > 1) {
+            left.push((job.thread.rom_id, job.thread.name.clone(), SEVERAL_SAVES.to_string()));
+            continue;
+        }
+        kept.push(job);
+    }
+    (kept, left)
+}
+
+/// What a game whose saves would contend for one channel is left with.
+pub const SEVERAL_SAVES: &str = "This game keeps several separate saves here and a playthrough holds one, so none of them \
+                                 were sent or changed — they stay as they are on this device";
 
 /// Put one snapshot of a channel's history back on this device — the Saves page's "restore".
 ///
@@ -681,7 +726,7 @@ pub async fn restore(
     channel_id: &str,
     snapshot: &Snapshot,
 ) -> Result<Report, String> {
-    let _one_at_a_time = super::session::exclusive(store).await?;
+    let _one_at_a_time = super::threads::exclusive(store).await?;
     let mut engine = Engine {
         client,
         conn,
@@ -693,7 +738,7 @@ pub async fn restore(
         bank: None,
     };
     engine.restore(&job.thread, job.key, channel_id, snapshot, job.states.as_ref()).await;
-    super::session::prune_backups(&engine.backups);
+    super::threads::prune_backups(&engine.backups);
     Ok(engine.report)
 }
 
@@ -831,7 +876,8 @@ impl Engine<'_> {
             .memory
             .get(&thread.key())
             .filter(|a| a.is_about(rom_id, thread.stamp.as_ref(), self.device.as_deref(), &channel.id))
-            .cloned();
+            .cloned()
+            .or_else(|| self.carried_over(thread, rom_id, &channel.id));
         let current = channel.current.clone();
         let parent = current.as_ref().map(Content::of);
         self.bank = match states {
@@ -1329,6 +1375,16 @@ impl Engine<'_> {
     ) {
         let name = thread.name.clone();
         let Some(packed) = local else { return };
+
+        // Behind rather than diverged: what is here is a moment this playthrough already holds, so
+        // nothing of this device's is at stake and there is nothing to ask. Only a conflict pays
+        // for the history that answers it — a device that has simply not caught up is the common
+        // way to reach here, and a question it cannot answer is worse than a request.
+        if self.is_behind(&channel.id, &packed.hash).await {
+            self.report.notes.push(format!("{name}: this device was behind the playthrough, not away from it"));
+            return self.pull(thread, key, &channel.id, current, None).await;
+        }
+
         let remote_time = current.and_then(|c| c.created_at.as_deref()).and_then(names::parse_timestamp);
         if super::choose(&name, packed.modified, remote_time, packed.bytes.len() as u64).await == Choice::Remote {
             // The local copy holds progress the channel has never seen, so it is set aside first.
@@ -1336,6 +1392,23 @@ impl Engine<'_> {
             self.pull(thread, key, &channel.id, current, Some(kept)).await;
         } else {
             self.push(thread, key, Aim::at(channel), packed, true).await;
+        }
+    }
+
+    /// Whether `hash` is the save of a moment this channel already holds — this device is behind
+    /// the playthrough rather than off on a line of its own.
+    ///
+    /// One page of history, the newest [`crate::game_saves::HISTORY_PAGE`] moments. A copy older
+    /// than that is treated as a conflict, which errs towards asking rather than overwriting.
+    /// Failing to read the history is read the same way, for the same reason.
+    async fn is_behind(&mut self, channel_id: &str, hash: &str) -> bool {
+        let page = crate::game_saves::HISTORY_PAGE;
+        match self.client.fetch_snapshots(self.conn, channel_id, page, None, None).await {
+            Ok(history) => history.iter().any(|snap| snap.save.as_ref().and_then(|s| s.content_hash.as_deref()) == Some(hash)),
+            Err(e) => {
+                self.report.notes.push(format!("the playthrough's history could not be read ({})", describe(&e)));
+                false
+            }
         }
     }
 
@@ -1387,7 +1460,7 @@ impl Engine<'_> {
                 return None;
             }
         };
-        match super::session::back_up(&self.backups, name, &bytes) {
+        match super::threads::back_up(&self.backups, name, &bytes) {
             Ok(kept) => Some(kept),
             // Without the copy the overwrite would lose the only one, so it does not happen.
             Err(e) => {
@@ -1416,6 +1489,42 @@ impl Engine<'_> {
     }
 
     /// Record the agreement a pull or an unchanged sweep reached.
+    /// The agreement a game's saves had before sigil read them as one unit, read as the unit's.
+    ///
+    /// A game whose saves sigil can take goes up as one zip of its own shape. The same files went up
+    /// in another shape before — a folder zipped by itself, a core's `.srm` — under a name and a key
+    /// of their own, and that is where the agreement for them is. Without it the unit looks new on a
+    /// device that has synced this game for years, so a first sync after the move would put a
+    /// conflict to the player over saves nobody has touched.
+    ///
+    /// Carried only while every one of those old copies is still, here, what this device last
+    /// agreed with the playthrough on: then the unit is the same saves in a new shape, and the move
+    /// is a push. Where any of them has changed since, there is real progress to weigh and the
+    /// engine weighs it as it would any save's.
+    fn carried_over(&mut self, thread: &Thread, rom_id: i64, channel_id: &str) -> Option<Agreed> {
+        let super::Place::Sigil(unit) = &thread.place else { return None };
+        let mut found = None;
+        for old in &unit.legacy {
+            let agreed = self
+                .memory
+                .get(&old.key())
+                .filter(|a| a.is_about(rom_id, thread.stamp.as_ref(), self.device.as_deref(), channel_id))
+                .cloned();
+            match (old.held(), &agreed) {
+                // Not here at all: nothing of this one to have changed.
+                (Ok(None), _) => continue,
+                (Ok(Some(held)), Some(a)) if held.is_agreed(&a.hash) => found = found.or(agreed),
+                // Here and not what was agreed — or unreadable, which is not something to assume
+                // about: the unit is weighed on its own.
+                _ => return None,
+            }
+        }
+        if found.is_some() {
+            self.report.notes.push(format!("{}: its saves from before sigil carried over, so nothing was asked", thread.name));
+        }
+        found
+    }
+
     fn remember(&mut self, thread: &Thread, key: ChannelKey, channel_id: &str, snapshot: &Snapshot, hash: &str) {
         let agreed = Agreed {
             rom_id: thread.rom_id,

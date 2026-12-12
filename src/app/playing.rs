@@ -219,8 +219,9 @@ impl App {
                     Task::none()
                 };
                 let pictures = if pictureless { self.offer_state_pictures() } else { Task::none() };
+                let old = self.explain_old_records();
                 // Back to the front for the result. A compositor may refuse; then it is one click away.
-                Task::batch([iced::window::latest().and_then(iced::window::gain_focus), refresh, retrodeck, pictures])
+                Task::batch([iced::window::latest().and_then(iced::window::gain_focus), refresh, retrodeck, pictures, old])
             }
         }
     }

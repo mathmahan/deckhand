@@ -769,27 +769,6 @@ pub struct DeviceSync {
     pub is_current: bool,
 }
 
-/// One save as a device holds it, as it is put to RomM's sync negotiation (`ClientSaveState`).
-#[derive(Debug, Clone, Serialize, PartialEq)]
-pub struct ClientSave {
-    pub rom_id: i64,
-    pub file_name: String,
-    /// What pairs it with RomM's copy: the same slot on every device that syncs the game.
-    pub slot: Option<String>,
-    pub emulator: Option<String>,
-    pub content_hash: Option<String>,
-    pub updated_at: String,
-    pub file_size_bytes: u64,
-}
-
-/// What RomM's negotiation answers: a session, and one operation per save either side has.
-#[derive(Debug, Clone, Deserialize)]
-pub struct Negotiation {
-    pub session_id: i64,
-    #[serde(default)]
-    pub operations: Vec<SyncOperation>,
-}
-
 /// One thing RomM's negotiation says to do about one save (`SyncOperationSchema`).
 #[derive(Debug, Clone, Deserialize, PartialEq)]
 pub struct SyncOperation {
@@ -1295,7 +1274,7 @@ impl Manifest {
 
 /// Which game a channel belongs to. RomM takes exactly one of the two: a physical game has no files
 /// and is named by its rom id, and every other game by one of its files.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChannelKey {
     RomFile(i64),

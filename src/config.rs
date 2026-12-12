@@ -81,6 +81,11 @@ pub struct Settings {
     /// and declined: not offered again. Settings ▸ Saves ▸ State pictures still turns them on.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub state_pictures_declined: bool,
+    /// What this device sent to RomM before playthroughs has been explained once — see
+    /// [`crate::sync::leftovers`]. Nothing makes more of those rows, so it is said once and never
+    /// again, and is also set where there were none to explain.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub old_records_explained: bool,
 }
 
 /// Written by hand so the token never reaches a log line or a panic message through `{:?}` — a
@@ -123,6 +128,7 @@ impl Default for Settings {
             storage_budget_gb: None,
             resume_state: false,
             state_pictures_declined: false,
+            old_records_explained: false,
             watch_saves: true,
         }
     }

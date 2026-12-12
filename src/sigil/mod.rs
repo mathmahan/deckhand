@@ -394,7 +394,7 @@ impl Prepared {
             state: state.map_or(std::ptr::null(), <[u8]>::as_ptr),
             state_len: state.map_or(0, <[u8]>::len),
             // What to keep is this app's decision, made against RomM before anything is restored —
-            // see `sync::session` — so sigil's own check is not a second veto.
+            // see `sync::channels` — so sigil's own check is not a second veto.
             overwrite_local: 1,
             write,
             write_ctx: ctx,

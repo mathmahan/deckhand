@@ -40,12 +40,6 @@ pub async fn ensure(client: &RommClient, conn: &mut Connection) -> Option<String
     Some(id)
 }
 
-/// Check the stored id against RomM's list again on the next [`ensure`] — RomM said it does not know
-/// it, and the next sync should register rather than fail the same way.
-pub fn forget() {
-    CHECKED.store(false, Ordering::Relaxed);
-}
-
 pub fn hostname() -> String {
     std::fs::read_to_string("/proc/sys/kernel/hostname")
         .ok()

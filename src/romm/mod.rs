@@ -8,4 +8,4 @@ pub mod client;
 #[allow(dead_code)]
 pub mod models;
 
-pub use client::{host_candidates, normalize_code, ApiError, Outcome, Push, Pushed, RommClient, RomQuery, FETCH_PARALLELISM, HEARTBEAT_LASTS};
+pub use client::{host_candidates, normalize_code, ApiError, Outcome, RommClient, RomQuery, FETCH_PARALLELISM, HEARTBEAT_LASTS};

@@ -3880,6 +3880,41 @@ fn state_pictures_are_offered_once_and_a_no_is_remembered() {
     assert!(app.pick.is_none());
 }
 
+// ---- What the engine before playthroughs left on RomM ------------------------------------------
+
+#[test]
+fn the_saves_from_before_playthroughs_are_explained_once_and_only_when_there_are_any() {
+    use crate::sync::leftovers::Leftovers;
+    let mut app = paired_fixtures(12);
+
+    // A sync finished and RomM still holds what this device sent the old way: said, with numbers.
+    assert!(app.explain_old_records().units() > 0, "counted first");
+    assert!(app.old_records_counted);
+    let _ = app.update(Message::OldRecordsCounted(Ok(Leftovers { saves: 2, states: 1 })));
+    let pick = app.pick.as_ref().expect("the note");
+    assert!(pick.picker.note.contains("2 saves and 1 save state"), "{}", pick.picker.note);
+    assert!(pick.picker.note.contains("Deckhand leaves them alone"), "{}", pick.picker.note);
+
+    // Read: remembered, and never brought up again.
+    let _ = app.update(Message::Picked(0));
+    assert!(app.settings.old_records_explained);
+    app.old_records_counted = false;
+    assert_eq!(app.explain_old_records().units(), 0, "said once");
+
+    // A device that only ever synced through playthroughs is told nothing, and is not counted again.
+    let mut app = paired_fixtures(12);
+    let _ = app.update(Message::OldRecordsCounted(Ok(Leftovers::default())));
+    assert!(app.pick.is_none(), "nothing to say");
+    assert!(app.settings.old_records_explained, "and nothing left to look for");
+
+    // RomM could not be asked: nothing is claimed either way, and the next sync tries again.
+    let mut app = paired_fixtures(12);
+    app.old_records_counted = true;
+    let _ = app.update(Message::OldRecordsCounted(Err("RomM is out of reach".into())));
+    assert!(app.pick.is_none() && !app.settings.old_records_explained);
+    assert!(app.explain_old_records().units() > 0, "asked again");
+}
+
 #[test]
 fn the_state_pictures_row_turns_them_on_or_names_the_override_that_turns_them_off() {
     use crate::sync::retroarch::StatePictures;

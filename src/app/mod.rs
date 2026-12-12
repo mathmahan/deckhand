@@ -215,6 +215,9 @@ pub enum Message {
     StatePicturesFound(Result<StatePictures, String>),
     /// Turning RetroArch's state pictures on: whether it went, and where they stand now.
     StatePicturesChanged(Result<(), String>, Result<StatePictures, String>),
+    /// How much of what this device sent before playthroughs RomM still holds, counted for the
+    /// note that explains it — see [`crate::sync::leftovers`].
+    OldRecordsCounted(Result<crate::sync::leftovers::Leftovers, String>),
     /// Where ES-DE's hooks stand, read off the UI thread.
     HooksRead(crate::hooks::Status),
     /// A side of the waiting conflict was clicked.
@@ -665,6 +668,9 @@ pub struct App {
     state_pictures: Option<Result<StatePictures, String>>,
     /// Turning state pictures on has been offered this session: once is enough.
     state_pictures_offered: bool,
+    /// The old records have been counted this session: once is enough, even if the note did not go
+    /// up because another choice was already there.
+    old_records_counted: bool,
     save_sync: SaveSync,
     /// When the last sync of every save finished, or the one after a game did — what the sync
     /// card's "2 min ago" is counted from.
@@ -795,6 +801,7 @@ impl App {
             retroarch_found: None,
             state_pictures: None,
             state_pictures_offered: false,
+            old_records_counted: false,
             save_sync: SaveSync::Idle,
             save_synced_at: None,
             sync_before: SaveSync::Idle,
@@ -1480,6 +1487,8 @@ enum Then {
     EsDeHooks,
     /// Turn RetroArch's state pictures on: the first row says yes, the second no for good.
     StatePictures,
+    /// What this device sent before playthroughs, explained: every row only says it was read.
+    OldRecords,
 }
 
 /// Where RetroDECK's install has got — see [`crate::retrodeck`].

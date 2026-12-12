@@ -769,15 +769,15 @@ pub async fn ready(ctx: &Context, plan: &Plan) -> Vec<String> {
         }
     }
 
-    notes.extend(sync_any(ctx, conn, plan.rom_id, &plan.game(), true, Vec::new()).await.notes);
+    notes.extend(sync_any(ctx, conn, plan.rom_id, &plan.game(), true).await.notes);
     said(notes)
 }
 
 /// Step 4: the save the session wrote, up to RomM, with the play session it ends.
-pub async fn settle(ctx: &Context, plan: &Plan, play: Option<PlaySession>) -> Synced {
+pub async fn settle(ctx: &Context, plan: &Plan) -> Synced {
     match &ctx.connection {
-        Some(conn) => sync_any(ctx, conn, plan.rom_id, &plan.game(), false, play.into_iter().collect()).await,
-        None => Synced { notes: Vec::new(), recorded: 0, whole: true, report: None },
+        Some(conn) => sync_any(ctx, conn, plan.rom_id, &plan.game(), false).await,
+        None => Synced { notes: Vec::new(), whole: true, report: None },
     }
 }
 
@@ -785,8 +785,6 @@ pub async fn settle(ctx: &Context, plan: &Plan, play: Option<PlaySession>) -> Sy
 pub struct Synced {
     /// What is worth saying.
     pub notes: Vec<String>,
-    /// How many of the play sessions handed to it RomM took with the sync.
-    pub recorded: usize,
     /// Whether every save that could move did — nothing failed, and RomM was there to ask. A game
     /// whose saves this build does not sync has nothing to fail.
     pub whole: bool,
@@ -796,25 +794,25 @@ pub struct Synced {
 
 /// The game's saves, whichever emulator keeps them: RetroArch's battery saves and states, or a
 /// standalone emulator's own. `before` says so once, before play, for one this build cannot sync.
-async fn sync_any(ctx: &Context, conn: &Connection, rom_id: i64, game: &crate::playing::Game, before: bool, plays: Vec<PlaySession>) -> Synced {
+async fn sync_any(ctx: &Context, conn: &Connection, rom_id: i64, game: &crate::playing::Game, before: bool) -> Synced {
     if let Some(core) = game.emulator.syncs() {
-        return sync_save(ctx, conn, rom_id, game, core, plays).await;
+        return sync_save(ctx, conn, rom_id, game, core).await;
     }
-    let Emulator::Other(name) = &game.emulator else { return Synced { notes: Vec::new(), recorded: 0, whole: true, report: None } };
+    let Emulator::Other(name) = &game.emulator else { return Synced { notes: Vec::new(), whole: true, report: None } };
     let Some(emulator) = sync::standalone::Emulator::for_launch(&game.system, name) else {
         let notes = if before { vec![format!("it runs on {name}, whose saves this build doesn't sync")] } else { Vec::new() };
-        return Synced { notes, recorded: 0, whole: true, report: None };
+        return Synced { notes, whole: true, report: None };
     };
-    let result = sync::standalone::sync(&ctx.client, conn, &ctx.store, emulator, &game.rom, &game.title, rom_id, game.stamp.as_ref(), plays).await;
+    let result = sync::standalone::sync(&ctx.client, conn, &ctx.store, emulator, &game.rom, &game.title, rom_id, game.stamp.as_ref()).await;
     reported(result, &format!("{name} saves not synced"))
 }
 
-async fn sync_save(ctx: &Context, conn: &Connection, rom_id: i64, game: &crate::playing::Game, core: Option<&str>, plays: Vec<PlaySession>) -> Synced {
+async fn sync_save(ctx: &Context, conn: &Connection, rom_id: i64, game: &crate::playing::Game, core: Option<&str>) -> Synced {
     let install = match sync::retroarch::locate(ctx.retroarch_config.as_deref()) {
         Ok(install) => install,
-        Err(why) => return Synced { notes: vec![format!("saves not synced: {why}")], recorded: 0, whole: false, report: None },
+        Err(why) => return Synced { notes: vec![format!("saves not synced: {why}")], whole: false, report: None },
     };
-    let result = sync::sync_rom(&ctx.client, conn, &install, &ctx.store, &game.rom, &game.system, core, rom_id, game.stamp.as_ref(), plays).await;
+    let result = sync::sync_rom(&ctx.client, conn, &install, &ctx.store, &game.rom, &game.system, core, rom_id, game.stamp.as_ref()).await;
     reported(result, "saves not synced")
 }
 
@@ -823,11 +821,10 @@ fn reported(result: Result<Report, String>, failed: &str) -> Synced {
     match result {
         Ok(report) => Synced {
             notes: save_notes(&report),
-            recorded: report.plays_recorded,
             whole: report.failed.is_empty(),
             report: Some(Box::new(report)),
         },
-        Err(why) => Synced { notes: vec![format!("{failed}: {why}")], recorded: 0, whole: false, report: None },
+        Err(why) => Synced { notes: vec![format!("{failed}: {why}")], whole: false, report: None },
     }
 }
 
@@ -852,10 +849,10 @@ pub async fn finish_left(ctx: &Context) -> usize {
         };
         let play = left.session();
         let synced = match left.game() {
-            Some(game) => sync_any(ctx, conn, rom_id, game, false, play.clone().into_iter().collect()).await,
-            None => Synced { notes: Vec::new(), recorded: 0, whole: true, report: None },
+            Some(game) => sync_any(ctx, conn, rom_id, game, false).await,
+            None => Synced { notes: Vec::new(), whole: true, report: None },
         };
-        let taken = synced.recorded > 0 || match &play {
+        let taken = match &play {
             Some(play) => ctx.client.post_play_session(conn, play).await.is_ok(),
             None => true,
         };
@@ -1115,9 +1112,9 @@ pub async fn play(ctx: Context, settings: Settings, installed: Installed, stop: 
     if ctx.connection.is_some() {
         tell(Stage::Saving);
     }
-    let synced = settle(&ctx, &plan, play.clone()).await;
+    let synced = settle(&ctx, &plan).await;
     notes.extend(synced.notes);
-    let (played_at, owed) = record_session(&ctx, play, synced.recorded > 0, &mut notes).await;
+    let (played_at, owed) = record_session(&ctx, play, &mut notes).await;
     // Saves that did not all go, or a session RomM could not take, keep the marker, unheld, for the
     // next Deckhand to finish — saying so when it is only the saves, so the session never goes twice.
     match held {
@@ -1374,7 +1371,7 @@ pub fn play_session(rom_id: i64, start: SystemTime, end: SystemTime) -> Option<P
     let duration = end.duration_since(start).unwrap_or_default();
     (duration >= MIN_SESSION).then(|| PlaySession {
         rom_id: Some(rom_id),
-        save_slot: Some(sync::session::AUTOSAVE.into()),
+        save_slot: Some(sync::threads::AUTOSAVE.into()),
         start_time: sync::format_timestamp(start),
         end_time: sync::format_timestamp(end),
         duration_ms: duration.as_millis() as u64,
@@ -1384,15 +1381,14 @@ pub fn play_session(rom_id: i64, start: SystemTime, end: SystemTime) -> Option<P
 /// Make sure RomM has the session, answering when it ended if it counted as play, and whether it is
 /// still owed to RomM — which could not be reached, so the session waits in its marker for next time.
 ///
-/// It goes with the sync session that follows the game where RomM holds those (`recorded`), on its
-/// own otherwise. RomM is what keeps `last_played`, which orders *Continue playing* on every device,
-/// and the playtime. Whether or not RomM took it, the answer is still the end time: the game was
+/// It goes on its own: a save goes up as a moment of the game's playthrough now, which opens no
+/// RomM sync session for a play session to close with. RomM is what keeps `last_played`, which
+/// orders *Continue playing* on every device, and the playtime. Whether or not RomM took it, the answer is still the end time: the game was
 /// played here, and Home should say so now rather than after the next library sync.
-async fn record_session(ctx: &Context, play: Option<PlaySession>, recorded: bool, notes: &mut Vec<String>) -> (Option<String>, bool) {
+async fn record_session(ctx: &Context, play: Option<PlaySession>, notes: &mut Vec<String>) -> (Option<String>, bool) {
     let Some(play) = play else { return (None, false) };
     let mut owed = false;
-    if !recorded
-        && let Some(conn) = &ctx.connection
+    if let Some(conn) = &ctx.connection
         && let Err(e) = ctx.client.post_play_session(conn, &play).await
     {
         notes.push(format!("playtime not recorded on RomM yet: {e}"));
@@ -1896,24 +1892,11 @@ mod tests {
         )
         .unwrap();
         let save = root.join(format!("saves/snes/{CHRONO}.srm"));
-        let other_device = serde_json::json!({
-            "id": 11, "rom_id": 1, "file_name": format!("{CHRONO} [2026-07-01_10-00-00].srm"),
-            "emulator": "snes9x", "updated_at": "2026-07-01T10:00:00Z",
-            "download_path": "/api/raw/assets/saves/11.srm",
-        });
-        let pushed = serde_json::json!({
-            "id": 12, "rom_id": 1, "file_name": format!("{CHRONO} [2026-07-02_10-00-00].srm"),
-            "emulator": "snes9x", "updated_at": "2026-07-02T10:00:00Z",
-        });
-        let (host, requests) = crate::stub_server::start_recording(vec![
-            ("GET /api/raw/assets/saves/11.srm", 200, "from the other device".into()),
-            ("GET /api/saves", 200, format!("[{other_device}]")),
-            ("POST /api/saves", 201, pushed.to_string()),
-            ("GET /api/states", 200, "[]".into()),
-            ("GET /api/firmware?platform_id=7", 200, r#"[{"id":3,"file_name":"bios.bin","file_size_bytes":4}]"#.into()),
-            ("GET /api/firmware/3/content/bios.bin", 200, "BIOS".into()),
-        ])
-        .await;
+        // A RomM with the game's BIOS, and a playthrough another device has already played through.
+        let server = crate::fake_romm::FakeRomm::start().await;
+        server.name_rom(1, CHRONO);
+        server.firmware(7, "bios.bin", b"BIOS");
+        server.played_elsewhere(1, b"from the other device");
 
         let settings = Settings {
             retroarch_config: Some(root.join("ra/retroarch.cfg")),
@@ -1934,7 +1917,14 @@ mod tests {
         };
         let ctx = Context {
             client: RommClient::new().unwrap(),
-            connection: Some(Connection { host, token: "t".into(), insecure: false, token_id: None, token_name: None, device_id: None }),
+            connection: Some(Connection {
+                host: server.host.clone(),
+                token: "t".into(),
+                insecure: false,
+                token_id: None,
+                token_name: None,
+                device_id: Some("launch-deck".into()),
+            }),
             retroarch_config: settings.retroarch_config.clone(),
             store: root.join("store"),
         };
@@ -1968,7 +1958,7 @@ mod tests {
         fs::write(states.join(format!("{CHRONO}.state")), "state").unwrap();
         let session = play(ctx, resuming, game, Stop::default(), |_| {}).await.unwrap();
         assert!(session.notes.iter().any(|n| n.contains("resumed from the newest save state")), "{:?}", session.notes);
-        assert!(requests.lock().unwrap().iter().any(|r| r.starts_with("POST /api/saves?rom_id=1")));
+        assert_eq!(server.current_save(1).as_deref(), Some(b"played here".as_slice()), "what it played is the playthrough's now");
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -2057,16 +2047,12 @@ mod tests {
         let mut notes = Vec::new();
         let short = play_session(1, start, start + Duration::from_secs(5));
         assert_eq!(short, None, "a crash on boot is not play");
-        assert_eq!(record_session(&ctx, short, false, &mut notes).await, (None, false));
+        assert_eq!(record_session(&ctx, short, &mut notes).await, (None, false));
         assert!(requests.lock().unwrap().is_empty());
 
         let long = play_session(1, start, start + Duration::from_secs(600));
         assert_eq!(long.as_ref().map(|p| (p.duration_ms, p.save_slot.as_deref())), Some((600_000, Some("autosave"))));
-        // Taken with the sync session already: not posted again.
-        assert_eq!(record_session(&ctx, long.clone(), true, &mut notes).await.0.as_deref(), Some("2026-07-01T10:10:00Z"));
-        assert!(requests.lock().unwrap().is_empty());
-
-        let (ended, owed) = record_session(&ctx, long.clone(), false, &mut notes).await;
+        let (ended, owed) = record_session(&ctx, long.clone(), &mut notes).await;
         assert_eq!(ended.as_deref(), Some("2026-07-01T10:10:00Z"));
         assert!(!owed);
         assert!(notes.is_empty(), "{notes:?}");
@@ -2075,7 +2061,7 @@ mod tests {
         // RomM out of reach as the game closes: still owed, so its marker stays for the next time.
         let refusing = crate::stub_server::start(vec![("POST /api/play-sessions", 503, "{}".into())]).await;
         let ctx = Context { connection: ctx.connection.map(|c| Connection { host: refusing, ..c }), ..ctx };
-        let (ended, owed) = record_session(&ctx, long, false, &mut notes).await;
+        let (ended, owed) = record_session(&ctx, long, &mut notes).await;
         assert!(ended.is_some() && owed);
         assert!(notes.iter().any(|n| n.starts_with("playtime not recorded on RomM yet")), "{notes:?}");
     }
@@ -2244,10 +2230,6 @@ mod tests {
         fs::write(root.join(format!("games/snes/{GAME}.sfc")), "rom").unwrap();
         fs::write(root.join("ra/retroarch.cfg"), format!("savefile_directory = \"{}/saves\"\n", root.display())).unwrap();
         fs::write(root.join(format!("saves/{GAME}.srm")), "played here").unwrap();
-        let pushed = serde_json::json!({
-            "id": 12, "rom_id": 1, "file_name": format!("{GAME} [2026-07-02_10-00-00].srm"),
-            "emulator": "snes9x", "updated_at": "2026-07-02T10:00:00Z",
-        });
         let game = crate::playing::Game {
             title: GAME.into(),
             rom: root.join(format!("games/snes/{GAME}.sfc")),
@@ -2272,18 +2254,15 @@ mod tests {
         assert_eq!(finish_left(&context(offline)).await, 0);
         assert!(marker.is_file(), "kept while RomM cannot take it");
 
-        let (host, requests) = crate::stub_server::start_recording(vec![
-            ("GET /api/saves", 200, "[]".into()),
-            ("POST /api/saves", 201, pushed.to_string()),
-            ("GET /api/states", 200, "[]".into()),
-            ("POST /api/play-sessions", 200, "{}".into()),
-        ])
-        .await;
-        assert_eq!(finish_left(&context(host)).await, 1);
+        let server = crate::fake_romm::FakeRomm::start().await;
+        assert_eq!(finish_left(&context(server.host.clone())).await, 1);
         assert!(!marker.exists());
-        let asked = requests.lock().unwrap().clone();
-        assert!(asked.iter().any(|r| r.starts_with("POST /api/saves?rom_id=1")), "the save it wrote went up: {asked:?}");
-        assert!(asked.iter().any(|r| r.starts_with("POST /api/play-sessions")), "and the ten minutes: {asked:?}");
+        assert_eq!(server.current_save(1).as_deref(), Some(b"played here".as_slice()), "the save it wrote went up");
+        // Ten minutes, to the millisecond the marker was touched at: the test set that from the
+        // real clock, so it is ten minutes and a little.
+        let plays = server.plays();
+        assert_eq!(plays.len(), 1, "and the ten minutes: {plays:?}");
+        assert!((600_000..601_000).contains(&plays[0].duration_ms), "{plays:?}");
         let _ = fs::remove_dir_all(&root);
     }
 }

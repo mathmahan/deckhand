@@ -55,37 +55,6 @@ fn tag_len(s: &str) -> Option<usize> {
     is(end, b"]").then_some(end + 1)
 }
 
-/// The name a server save must have on disk, given the stem of the local file it may be.
-///
-/// Normally the server's own name. The exception is the same name spelled differently, which is
-/// what an uploader that sanitises file names produces: RomM's web player drops characters it
-/// cannot put in a URL, so Pokemon Yellow's `… (CGB+SGB Enhanced)` comes back as
-/// `… (CGBSGB Enhanced).srm`. A libretro core reads `<content stem>.srm` and nothing else, so such a
-/// save is taken to be the local one. Deliberately narrow — punctuation only: `Driver 2 (USA)_1`
-/// against `Driver 2 (USA) (Disc 1)` differs by whole words and keeps its own name.
-pub fn local_name(server: &str, local_stem: &str) -> String {
-    let (stem, ext) = split_ext(server);
-    if stem.eq_ignore_ascii_case(local_stem) || !same_modulo_punctuation(stem, local_stem) {
-        return server.to_string();
-    }
-    match ext {
-        Some(ext) => format!("{local_stem}.{ext}"),
-        None => local_stem.to_string(),
-    }
-}
-
-fn split_ext(name: &str) -> (&str, Option<&str>) {
-    match name.rsplit_once('.') {
-        Some((stem, ext)) if !stem.is_empty() => (stem, Some(ext)),
-        _ => (name, None),
-    }
-}
-
-fn same_modulo_punctuation(a: &str, b: &str) -> bool {
-    let key = punctuation_free(a);
-    !key.is_empty() && key == punctuation_free(b)
-}
-
 /// Letters and digits only, lowercased — the loosest form two names may be compared in.
 pub fn punctuation_free(s: &str) -> String {
     s.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
@@ -171,8 +140,10 @@ pub fn format_timestamp(t: SystemTime) -> String {
     format!("{}Z", format_timestamp_no_zone(t))
 }
 
-/// [`format_timestamp`] to the microsecond, as RomM keeps its own times: `2026-07-01T10:00:00.250000Z`.
-/// What a sync reports a save's time as, since RomM weighs it against times of that precision.
+/// [`format_timestamp`] to the microsecond, as RomM keeps its own times:
+/// `2026-07-01T10:00:00.250000Z`. Only the stand-in server writes a time in this form — a real
+/// RomM's are read, never made here.
+#[cfg(test)]
 pub fn format_timestamp_precise(t: SystemTime) -> String {
     let micros = t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.subsec_micros());
     format!("{}.{micros:06}Z", format_timestamp_no_zone(t))
@@ -236,20 +207,6 @@ mod tests {
         assert_eq!(canonical("Zelda [!] (USA).srm"), "Zelda [!] (USA).srm");
         assert_eq!(canonical("Game [2026-06-29].srm"), "Game [2026-06-29].srm");
         assert_eq!(canonical("Game [2026-06-29_13-48-43-1234].srm"), "Game [2026-06-29_13-48-43-1234].srm");
-    }
-
-    #[test]
-    fn a_save_spelled_without_punctuation_takes_the_local_name() {
-        assert_eq!(
-            local_name("Pokemon Yellow (USA) (CGBSGB Enhanced).srm", "Pokemon Yellow (USA) (CGB+SGB Enhanced)"),
-            "Pokemon Yellow (USA) (CGB+SGB Enhanced).srm"
-        );
-    }
-
-    #[test]
-    fn a_save_that_differs_by_words_keeps_its_own_name() {
-        assert_eq!(local_name("Driver 2 (USA)_1.srm", "Driver 2 (USA) (Disc 1)"), "Driver 2 (USA)_1.srm");
-        assert_eq!(local_name("Other Game.srm", "Chrono Trigger (USA)"), "Other Game.srm");
     }
 
     #[test]

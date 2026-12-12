@@ -29,7 +29,8 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::sync::{format_timestamp_precise, hash, parse_timestamp};
+use crate::sync::names::format_timestamp_precise;
+use crate::sync::{hash, parse_timestamp};
 
 /// Where the clock starts: a September 2026 afternoon.
 const START: Duration = Duration::from_secs(1_790_000_000);
@@ -90,6 +91,7 @@ struct Session {
 pub struct Play {
     pub rom_id: Option<i64>,
     pub start: String,
+    pub duration_ms: i64,
     pub session: Option<i64>,
 }
 
@@ -103,6 +105,9 @@ struct Server {
     /// Every device the server knows, and whether its sync is on.
     devices: HashMap<String, bool>,
     sessions: BTreeMap<i64, Session>,
+    /// Save channels and their snapshots — RomM 5.5's engine.
+    channels: Vec<Chan>,
+    snapshots: Vec<Snap>,
     plays: Vec<Play>,
     last_id: i64,
     /// Every request line, in order.
@@ -111,9 +116,15 @@ struct Server {
     answered: Vec<String>,
     /// What a test has arranged: a server from before sync sessions, another device's push landing
     /// just ahead of the next one, a server that stops answering negotiations.
-    legacy: bool,
     racer: Option<(i64, String, Vec<u8>)>,
-    negotiations_left: Option<usize>,
+    /// A server from before save channels, which has no `SAVE_SYNC` block and no channel routes.
+    no_channels: bool,
+    /// Another client's snapshot to land on a channel just before the next push is judged.
+    snapshot_racer: Option<Vec<u8>>,
+    /// The BIOS and firmware the server holds, by platform: id, file name, bytes.
+    firmware: Vec<(i64, i64, String, Vec<u8>)>,
+    /// What each game is called, where a test said. A game nobody named is `game-<id>`.
+    names: HashMap<i64, String>,
 }
 
 impl Default for Server {
@@ -125,13 +136,17 @@ impl Default for Server {
             holdings: HashMap::new(),
             devices: HashMap::new(),
             sessions: BTreeMap::new(),
+            channels: Vec::new(),
+            snapshots: Vec::new(),
             plays: Vec::new(),
             last_id: 0,
             log: Vec::new(),
             answered: Vec::new(),
-            legacy: false,
             racer: None,
-            negotiations_left: None,
+            no_channels: false,
+            snapshot_racer: None,
+            firmware: Vec::new(),
+            names: HashMap::new(),
         }
     }
 }
@@ -165,51 +180,12 @@ impl FakeRomm {
         self.lock().devices.insert(id.to_string(), true);
     }
 
-    /// Turn `id`'s sync off, as its settings in RomM would.
-    pub fn sync_off(&self, id: &str) {
-        self.lock().devices.insert(id.to_string(), false);
-    }
-
-    /// Forget every device, as a rebuilt server would.
-    pub fn forget_devices(&self) {
-        self.lock().devices.clear();
-    }
-
     pub fn now(&self) -> SystemTime {
         self.lock().clock
     }
 
     pub fn advance(&self, by: Duration) {
         self.lock().clock += by;
-    }
-
-    /// A version sent straight into `slot` by some other client — another device, or the web player
-    /// — which then holds it. Answers its id.
-    pub fn push_from(&self, device: Option<&str>, rom_id: i64, slot: &str, name: &str, bytes: &[u8]) -> i64 {
-        let mut server = self.lock();
-        let at = server.tick();
-        let id = server.next_id();
-        server.versions.push(Version {
-            id,
-            rom_id,
-            file_name: stamped(name, at),
-            slot: Some(slot.into()),
-            emulator: Some("snes9x".into()),
-            content_hash: hash::of_upload(bytes),
-            updated_at: at,
-            bytes: bytes.to_vec(),
-            origin: device.map(str::to_string),
-        });
-        if let Some(device) = device {
-            server.had(device, id);
-        }
-        id
-    }
-
-    /// A version replaced where it is — same id, new bytes, new time — as the web player saves.
-    pub fn rewrite(&self, save_id: i64, bytes: &[u8]) {
-        let mut server = self.lock();
-        server.replace(save_id, bytes.to_vec()).expect("a version to replace");
     }
 
     /// The bytes stored for `save_id` changed under the hash recorded for them — a damaged disk.
@@ -219,28 +195,135 @@ impl FakeRomm {
         version.bytes = bytes.to_vec();
     }
 
-    /// Every version of a game's saves deleted on the server.
-    pub fn delete_all(&self, rom_id: i64) {
-        self.lock().versions.retain(|v| v.rom_id != rom_id);
+    /// A RomM from before save channels, which Deckhand refuses to sync saves with.
+    pub fn without_save_channels(&self) {
+        self.lock().no_channels = true;
     }
 
-    pub fn untrack(&self, device: &str, save_id: i64) {
-        self.lock().holdings.entry((device.into(), save_id)).or_default().untracked = true;
+    /// Every playthrough of a game, gone — as deleting it on RomM leaves things.
+    pub fn delete_channels(&self, rom_id: i64) {
+        let mut server = self.lock();
+        let gone: Vec<String> = server.channels.iter().filter(|c| c.rom_id == rom_id).map(|c| c.id.clone()).collect();
+        server.channels.retain(|c| c.rom_id != rom_id);
+        // Seen of 5.5.2: the rows a deleted channel's snapshots named are orphaned, not removed.
+        for snap in server.snapshots.iter_mut() {
+            if snap.channel.as_ref().is_some_and(|id| gone.contains(id)) {
+                snap.channel = None;
+            }
+        }
     }
 
-    /// The next push from anyone is preceded by another device's, of `bytes` into `slot`.
-    pub fn race(&self, rom_id: i64, slot: &str, bytes: &[u8]) {
-        self.lock().racer = Some((rom_id, slot.into(), bytes.to_vec()));
+    /// The next push into `channel` is preceded by another client's snapshot of `bytes`.
+    /// A save row of the engine before playthroughs, as this device's old sync left it: filed in a
+    /// game's slot, in no snapshot. Answers its id.
+    pub fn old_save(&self, rom_id: i64, file_name: &str, bytes: &[u8]) -> i64 {
+        let mut server = self.lock();
+        let at = server.tick();
+        let id = server.next_id();
+        server.versions.push(Version {
+            id,
+            rom_id,
+            file_name: file_name.to_string(),
+            slot: Some(crate::sync::threads::AUTOSAVE.to_string()),
+            emulator: None,
+            content_hash: hash::of_upload(bytes),
+            updated_at: at,
+            bytes: bytes.to_vec(),
+            origin: None,
+        });
+        id
     }
 
-    /// A RomM from before sync sessions: `/api/sync/` is not there.
-    pub fn without_sync_sessions(&self) {
-        self.lock().legacy = true;
+    /// A save state row of the same engine, under the name that engine gave it. Answers its id.
+    pub fn old_state(&self, rom_id: i64, file_name: &str, bytes: &[u8]) -> i64 {
+        let mut server = self.lock();
+        let at = server.tick();
+        let id = server.next_id();
+        server.states.push(State { id, rom_id, file_name: file_name.to_string(), emulator: None, updated_at: at, bytes: bytes.to_vec(), picture: None });
+        id
     }
 
-    /// Answer `n` more negotiations, then fail every one after.
-    pub fn fail_negotiations_after(&self, n: usize) {
-        self.lock().negotiations_left = Some(n);
+    /// What RomM calls the game under `rom_id` — what a launch checks the id still stands for.
+    pub fn name_rom(&self, rom_id: i64, stem: &str) {
+        self.lock().names.insert(rom_id, stem.to_string());
+    }
+
+    /// A BIOS file the server holds for `platform_id`, as a launch or a download looks for.
+    pub fn firmware(&self, platform_id: i64, file_name: &str, bytes: &[u8]) -> i64 {
+        let mut server = self.lock();
+        let id = server.next_id();
+        server.firmware.push((id, platform_id, file_name.to_string(), bytes.to_vec()));
+        id
+    }
+
+    pub fn race_snapshot(&self, bytes: &[u8]) {
+        self.lock().snapshot_racer = Some(bytes.to_vec());
+    }
+
+    /// The save a game's channel currently holds.
+    pub fn current_save(&self, rom_file_id: i64) -> Option<Vec<u8>> {
+        let server = self.lock();
+        let chan = server.channels.iter().find(|c| c.rom_file_id == Some(rom_file_id))?;
+        let snap = server.snapshots.iter().find(|s| Some(s.id) == chan.current)?;
+        let (id, ..) = snap.save.as_ref()?;
+        server.versions.iter().find(|v| v.id == *id).map(|v| v.bytes.clone())
+    }
+
+    /// The bank a game's channel currently holds: core → slot → bytes.
+    pub fn current_bank(&self, rom_file_id: i64) -> BTreeMap<String, BTreeMap<String, Vec<u8>>> {
+        let server = self.lock();
+        let found = server
+            .channels
+            .iter()
+            .find(|c| c.rom_file_id == Some(rom_file_id))
+            .and_then(|c| server.snapshots.iter().find(|s| Some(s.id) == c.current));
+        let Some(snap) = found else { return BTreeMap::new() };
+        snap.states
+            .iter()
+            .map(|(core, slots)| {
+                let taken = slots
+                    .iter()
+                    .filter_map(|(slot, id)| Some((slot.clone(), server.states.iter().find(|s| s.id == *id)?.bytes.clone())))
+                    .collect();
+                (core.clone(), taken)
+            })
+            .collect()
+    }
+
+    /// Which snapshot `device` is recorded as playing from, in a game's channel.
+    pub fn played_from(&self, rom_file_id: i64, device: &str) -> Option<i64> {
+        let server = self.lock();
+        server.channels.iter().find(|c| c.rom_file_id == Some(rom_file_id)).and_then(|c| c.held.get(device).copied())
+    }
+
+    /// A key's channels, as the server holds them.
+    pub fn channels(&self, rom_file_id: i64) -> Vec<Chan> {
+        self.lock().channels.iter().filter(|c| c.rom_file_id == Some(rom_file_id)).cloned().collect()
+    }
+
+    /// One channel's snapshots, oldest first.
+    pub fn snapshots(&self, channel_id: &str) -> Vec<Snap> {
+        self.lock().snapshots.iter().filter(|s| s.channel.as_deref() == Some(channel_id)).cloned().collect()
+    }
+
+    /// Another client advancing a game's only channel by one snapshot.
+    /// A playthrough of `rom_file_id` some other device has already played through, made from
+    /// nothing — what a device syncing a game for the first time finds waiting for it.
+    pub fn played_elsewhere(&self, rom_file_id: i64, bytes: &[u8]) -> i64 {
+        {
+            let mut server = self.lock();
+            if !server.channels.iter().any(|c| c.rom_file_id == Some(rom_file_id)) {
+                server.make_channel(&json!({ "rom_file_id": rom_file_id, "label": "default" }));
+            }
+        }
+        self.moved_on(rom_file_id, bytes)
+    }
+
+    pub fn moved_on(&self, rom_file_id: i64, bytes: &[u8]) -> i64 {
+        let mut server = self.lock();
+        let channel = server.channels.iter().find(|c| c.rom_file_id == Some(rom_file_id)).map(|c| c.id.clone()).expect("a channel to advance");
+        let rom_id = server.channels.iter().find(|c| c.id == channel).map(|c| c.rom_id).unwrap_or_default();
+        server.land(&channel, rom_id, bytes)
     }
 
     /// A game's versions, oldest first.
@@ -250,61 +333,15 @@ impl FakeRomm {
         versions
     }
 
-    /// The version a slot is at now.
-    pub fn newest(&self, rom_id: i64, slot: &str) -> Option<Version> {
-        self.rows(rom_id).into_iter().rfind(|v| v.slot.as_deref() == Some(slot))
-    }
-
-    /// Whether the server has `device` holding `save_id` as it is now.
-    pub fn holds(&self, device: &str, save_id: i64) -> bool {
-        let server = self.lock();
-        let Some(version) = server.versions.iter().find(|v| v.id == save_id) else { return false };
-        server.holding(device, save_id).had.is_some_and(|had| had >= version.updated_at)
-    }
-
-    /// A state sent up by some other client — another device, the web player — under `name`, which
-    /// replaces the game's state of that name as an upload from this app's would. Answers its id.
-    pub fn state_from(&self, rom_id: i64, name: &str, emulator: &str, bytes: &[u8], picture: Option<&[u8]>) -> i64 {
-        let query = HashMap::from([("rom_id".to_string(), rom_id.to_string()), ("emulator".to_string(), emulator.to_string())]);
-        let (_, answer) = self.lock().store_state(&query, name, bytes.to_vec(), picture.map(<[u8]>::to_vec));
-        answer["id"].as_i64().expect("a stored state")
-    }
-
-    /// A game's states, oldest first.
-    pub fn states(&self, rom_id: i64) -> Vec<State> {
-        let mut states: Vec<State> = self.lock().states.iter().filter(|s| s.rom_id == rom_id).cloned().collect();
-        states.sort_by_key(|s| (s.updated_at, s.id));
-        states
-    }
-
-    /// A state deleted on the server, as from RomM's web page.
-    pub fn delete_state(&self, id: i64) {
-        self.lock().states.retain(|s| s.id != id);
-    }
-
-    /// The actions negotiations answered, in order.
-    pub fn answered(&self) -> Vec<String> {
-        self.lock().answered.clone()
-    }
-
     /// How many requests began with `prefix` — `POST /api/saves?`, say.
     pub fn requests(&self, prefix: &str) -> usize {
         self.lock().log.iter().filter(|line| line.starts_with(prefix)).count()
-    }
-
-    /// Every request line, in order.
-    pub fn log(&self) -> Vec<String> {
-        self.lock().log.clone()
     }
 
     pub fn plays(&self) -> Vec<Play> {
         self.lock().plays.clone()
     }
 
-    /// How many sync sessions are still open.
-    pub fn open_sessions(&self) -> usize {
-        self.lock().sessions.values().filter(|s| s.open).count()
-    }
 }
 
 /// `name` with the server's time in it, as a slotted save is stored: `Game [2026-07-01_10-00-00].srm`.
@@ -387,12 +424,6 @@ impl Server {
     /// `POST /api/sync/negotiate`: what the device should do about each of its saves, and about each
     /// slot it did not mention.
     fn negotiate(&mut self, body: &Value) -> (u16, Value) {
-        if let Some(left) = self.negotiations_left.as_mut() {
-            if *left == 0 {
-                return (500, json!({ "detail": "the server failed" }));
-            }
-            *left -= 1;
-        }
         let device = body["device_id"].as_str().unwrap_or_default().to_string();
         match self.devices.get(&device) {
             None => return not_found(&format!("Device {device}")),
@@ -604,7 +635,12 @@ impl Server {
 
     /// One play session in, unless the same game's session from the same start is in already.
     fn ingest(&mut self, entry: &Value, session: Option<i64>) -> &'static str {
-        let play = Play { rom_id: entry["rom_id"].as_i64(), start: entry["start_time"].as_str().unwrap_or_default().to_string(), session };
+        let play = Play {
+            rom_id: entry["rom_id"].as_i64(),
+            start: entry["start_time"].as_str().unwrap_or_default().to_string(),
+            duration_ms: entry["duration_ms"].as_i64().unwrap_or_default(),
+            session,
+        };
         if self.plays.iter().any(|p| p.rom_id == play.rom_id && p.start == play.start) {
             return "duplicate";
         }
@@ -627,21 +663,129 @@ impl Server {
     fn route(&mut self, method: &str, path: &str, query: &HashMap<String, String>, headers: &str, body: Vec<u8>) -> (u16, Value, Option<Vec<u8>>) {
         let json_body = || serde_json::from_slice::<Value>(&body).unwrap_or(Value::Null);
         let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
-        if self.legacy && path.starts_with("/api/sync/") {
+        if self.no_channels && (path.starts_with("/api/channels") || path.starts_with("/api/snapshots")) {
             return (404, json!({ "detail": "Not Found" }), None);
         }
         let id = |text: &str| text.parse::<i64>().unwrap_or_default();
         let (status, value) = match (method, parts.as_slice()) {
-            // What the client reads a server's abilities from. This stand-in is a RomM before save
-            // channels, so it states no `SAVE_SYNC` block — which is how the client tells a server
-            // that has them from one that has not, and so which save engine runs.
-            ("GET", ["api", "heartbeat"]) => (
-                200,
-                json!({
-                    "SYSTEM": { "VERSION": "5.4.0" },
+            // What the client reads a server's abilities from. The `SAVE_SYNC` block's presence is
+            // how the client tells a server with save channels from one without, and so whether it
+            // can sync saves at all.
+            ("GET", ["api", "heartbeat"]) => {
+                let mut body = json!({
+                    "SYSTEM": { "VERSION": if self.no_channels { "5.4.0" } else { "5.5.2" } },
                     "FILESYSTEM": { "FS_PLATFORMS": [] },
-                }),
-            ),
+                });
+                if !self.no_channels {
+                    body["SAVE_SYNC"] = json!({ "ENABLED": true, "RETENTION_SNAPSHOTS": 50 });
+                }
+                (200, body)
+            }
+            // A game, for the one thing a sync asks of it: which of its files its save channels key
+            // to. The fake gives every game one file, whose id is the game's, so a channel's key and
+            // its save rows carry the same number and a test can read either.
+            ("GET", ["api", "roms", rom] | ["api", "roms", rom, "simple"]) => {
+                let stem = self.names.get(&id(rom)).cloned().unwrap_or_else(|| format!("game-{}", id(rom)));
+                (
+                    200,
+                    json!({
+                        "id": id(rom),
+                        "fs_name_no_ext": stem,
+                        "files": [{ "id": id(rom), "file_name": format!("game-{}.rom", id(rom)), "category": "game" }],
+                    }),
+                )
+            }
+            ("GET", ["api", "channels"]) => {
+                let listed: Vec<Value> = self.channels_of(query).into_iter().cloned().collect::<Vec<_>>().iter().map(|c| self.channel_json(c)).collect();
+                (200, Value::Array(listed))
+            }
+            ("POST", ["api", "channels"]) => self.make_channel(&json_body()),
+            ("PATCH", ["api", "channels", channel]) => {
+                let body = json_body();
+                let at = self.tick();
+                let found = self.channels.iter_mut().find(|c| c.id == *channel);
+                match found {
+                    Some(chan) => {
+                        if let Some(label) = body["label"].as_str() {
+                            chan.label = label.to_string();
+                        }
+                        chan.updated = at;
+                        let chan = chan.clone();
+                        (200, self.channel_json(&chan))
+                    }
+                    None => not_found(&format!("Channel {channel}")),
+                }
+            }
+            ("DELETE", ["api", "channels", channel, "held"]) => {
+                let Some(device) = query.get("device_id") else { return (400, json!({ "detail": "A device is required" }), None) };
+                match self.channels.iter_mut().find(|c| c.id == *channel) {
+                    Some(chan) => {
+                        chan.held.remove(device);
+                        (200, json!({ "ok": true }))
+                    }
+                    None => not_found(&format!("Channel {channel}")),
+                }
+            }
+            ("POST", ["api", "snapshots"]) => {
+                let parts = all_parts(headers, &body);
+                let manifest = parts.get("manifest").and_then(|(_, bytes)| serde_json::from_slice::<Value>(bytes).ok());
+                match manifest {
+                    Some(manifest) => {
+                        let device = query.get("device_id").cloned();
+                        self.snapshot_push(&manifest, parts, device.as_deref())
+                    }
+                    None => (422, json!({ "detail": "a manifest part is needed" })),
+                }
+            }
+            ("GET", ["api", "snapshots"]) => {
+                let Some(channel) = query.get("channel_id").cloned() else { return (422, json!({ "detail": "channel_id is required" }), None) };
+                let limit: usize = query.get("limit").and_then(|v| v.parse().ok()).unwrap_or(50).clamp(1, 100);
+                let cursor: Option<i64> = query.get("cursor").and_then(|v| v.parse().ok());
+                let mut history: Vec<Snap> = self.snapshots.iter().filter(|s| s.channel.as_ref() == Some(&channel)).cloned().collect();
+                history.sort_by_key(|s| std::cmp::Reverse(s.id));
+                let page: Vec<Snap> = history.into_iter().filter(|s| cursor.is_none_or(|before| s.id < before)).take(limit).collect();
+                // Seen of 5.5.2: a first page showing the current records it as what the device has
+                // seen. Deckhand states `expected_current_id` on every push, so it moves nothing.
+                if let (Some(device), None) = (query.get("device_id"), cursor) {
+                    let device = device.clone();
+                    let current = self.channels.iter().find(|c| c.id == channel).and_then(|c| c.current);
+                    if let Some(current) = current.filter(|id| page.iter().any(|s| s.id == *id))
+                        && let Some(chan) = self.channels.iter_mut().find(|c| c.id == channel)
+                    {
+                        chan.held.entry(device).or_insert(current);
+                    }
+                }
+                (200, Value::Array(page.iter().map(|s| self.snapshot_json(s)).collect()))
+            }
+            ("GET", ["api", "snapshots", snapshot]) => {
+                let Some(snap) = self.snapshots.iter().find(|s| s.id == id(snapshot)).cloned() else {
+                    let (status, body) = not_found(&format!("Snapshot {snapshot}"));
+                    return (status, body, None);
+                };
+                if query.get("hold").is_some_and(|v| v == "true") {
+                    let Some(device) = query.get("device_id").cloned() else { return (400, json!({ "detail": "A device is required" }), None) };
+                    if let Some(channel) = snap.channel.clone()
+                        && let Some(chan) = self.channels.iter_mut().find(|c| c.id == channel)
+                    {
+                        chan.held.insert(device, snap.id);
+                    }
+                }
+                let snap = self.snapshots.iter().find(|s| s.id == id(snapshot)).cloned().expect("still there");
+                (200, self.snapshot_json(&snap))
+            }
+            ("PATCH", ["api", "snapshots", snapshot]) => {
+                let body = json_body();
+                match self.snapshots.iter_mut().find(|s| s.id == id(snapshot)) {
+                    Some(snap) => {
+                        if let Some(pinned) = body["is_pinned"].as_bool() {
+                            snap.pinned = pinned;
+                        }
+                        let snap = snap.clone();
+                        (200, self.snapshot_json(&snap))
+                    }
+                    None => not_found(&format!("Snapshot {snapshot}")),
+                }
+            }
             ("POST", ["api", "sync", "negotiate"]) => self.negotiate(&json_body()),
             ("POST", ["api", "sync", "sessions", session, "complete"]) => self.complete(id(session), &json_body()),
             ("GET", ["api", "sync", "sessions", session]) => match self.sessions.contains_key(&id(session)) {
@@ -746,6 +890,20 @@ impl Server {
             ("DELETE", ["api", "devices", device]) => match self.devices.remove(*device) {
                 Some(_) => return (204, Value::Null, Some(Vec::new())),
                 None => not_found(&format!("Device {device}")),
+            },
+            ("GET", ["api", "firmware"]) => {
+                let platform = query.get("platform_id").and_then(|p| p.parse::<i64>().ok());
+                let listed: Vec<Value> = self
+                    .firmware
+                    .iter()
+                    .filter(|(_, p, _, _)| platform.is_none_or(|want| want == *p))
+                    .map(|(id, p, name, bytes)| json!({ "id": id, "platform_id": p, "file_name": name, "file_size_bytes": bytes.len() }))
+                    .collect();
+                (200, Value::Array(listed))
+            }
+            ("GET", ["api", "firmware", file, "content", _name]) => match self.firmware.iter().find(|(held, _, _, _)| *held == id(file)) {
+                Some((_, _, _, bytes)) => return (200, Value::Null, Some(bytes.clone())),
+                None => not_found("that firmware"),
             },
             ("POST", ["api", "play-sessions"]) => {
                 let entries = json_body()["sessions"].as_array().cloned().unwrap_or_default();
@@ -854,6 +1012,489 @@ async fn request(socket: &mut TcpStream) -> Option<(String, String, Vec<u8>)> {
 /// The file sent as a multipart body's `saveFile` part: its name and bytes.
 fn save_file(headers: &str, body: &[u8]) -> Option<(String, Vec<u8>)> {
     file_part(headers, body, "saveFile")
+}
+
+// ---- Save channels (RomM 5.5) -----------------------------------------------------------------
+
+/// One save channel: a playthrough of one rom file, or of a physical game.
+#[derive(Debug, Clone)]
+pub struct Chan {
+    pub id: String,
+    pub label: String,
+    pub rom_id: i64,
+    pub rom_file_id: Option<i64>,
+    /// The newest snapshot, which is what a sync compares against. None while the channel is empty.
+    pub current: Option<i64>,
+    pub is_hardcore: bool,
+    created: SystemTime,
+    updated: SystemTime,
+    /// The snapshot each device is recorded as playing from — `?hold=true`.
+    held: BTreeMap<String, i64>,
+}
+
+/// One snapshot: a save and a bank at one moment, immutable once made.
+#[derive(Debug, Clone)]
+pub struct Snap {
+    pub id: i64,
+    pub channel: Option<String>,
+    pub parent: Option<i64>,
+    /// The save row this snapshot holds, with the shape and format the push declared.
+    pub save: Option<(i64, String, String)>,
+    /// The bank: core → slot → state row.
+    pub states: BTreeMap<String, BTreeMap<String, i64>>,
+    pub is_hardcore: bool,
+    /// `branch` for a push that arrived against an older current, `channel` for the line itself.
+    pub kind: &'static str,
+    pub pinned: bool,
+    pub device: Option<String>,
+    created: SystemTime,
+}
+
+/// What a snapshot holds, as the digest is taken over it: the save's hash, shape and format, and
+/// the bank as core → slot → content hash.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct Holds {
+    /// hash, shape, format.
+    save: Option<(String, String, String)>,
+    bank: BTreeMap<String, BTreeMap<String, String>>,
+}
+
+impl Holds {
+    /// The digest RomM gives it: `sha256:` over Python's `json.dumps(sort_keys=True,
+    /// separators=(",", ":"))` of the save and the bank.
+    ///
+    /// Built here with `serde_json`, whose maps sort their keys and whose output carries no spaces
+    /// — the same two properties `sort_keys` and those separators give. It is deliberately not
+    /// [`crate::sync::channels::Content::digest`]: the client's own version is pinned to digests a
+    /// real 5.5.2 returned, and this one is a second opinion rather than the same code twice.
+    fn digest(&self) -> String {
+        use sha2::Digest;
+        let save = match &self.save {
+            None => Value::Null,
+            Some((hash, shape, format)) => json!({ "format": format, "hash": hash, "shape": shape }),
+        };
+        let canonical = json!({ "save": save, "states": self.bank }).to_string();
+        let hex: String = sha2::Sha256::digest(canonical.as_bytes()).iter().map(|b| format!("{b:02x}")).collect();
+        format!("sha256:{hex}")
+    }
+}
+
+impl Server {
+    /// What a stored snapshot holds, by the rows it names.
+    fn holds(&self, snap: &Snap) -> Holds {
+        let hash_of = |id: i64| self.versions.iter().find(|v| v.id == id).map(|v| v.content_hash.clone());
+        let save = snap.save.as_ref().and_then(|(id, shape, format)| Some((hash_of(*id)?, shape.clone(), format.clone())));
+        let mut bank: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+        for (core, slots) in &snap.states {
+            let mut taken = BTreeMap::new();
+            for (slot, id) in slots {
+                if let Some(state) = self.states.iter().find(|s| s.id == *id) {
+                    taken.insert(slot.clone(), hash::file(&state.bytes));
+                }
+            }
+            if !taken.is_empty() {
+                bank.insert(core.clone(), taken);
+            }
+        }
+        Holds { save, bank }
+    }
+
+    fn snapshot_json(&self, snap: &Snap) -> Value {
+        let save = snap.save.as_ref().and_then(|(id, shape, format)| {
+            let version = self.versions.iter().find(|v| v.id == *id)?;
+            Some(json!({
+                "id": version.id,
+                "file_name": version.file_name,
+                "file_size_bytes": version.bytes.len(),
+                "content_hash": version.content_hash,
+                "shape": shape,
+                "format": format,
+                "emulator": version.emulator,
+                "download_path": format!("/api/raw/assets/saves/{}", version.id),
+            }))
+        });
+        let mut bank = serde_json::Map::new();
+        for (core, slots) in &snap.states {
+            let mut taken = serde_json::Map::new();
+            for (slot, id) in slots {
+                if let Some(state) = self.states.iter().find(|s| s.id == *id) {
+                    taken.insert(slot.clone(), json!({
+                        "id": state.id,
+                        "file_name": state.file_name,
+                        "file_size_bytes": state.bytes.len(),
+                        "content_hash": hash::file(&state.bytes),
+                        "download_path": format!("/api/states/{}/content", state.id),
+                    }));
+                }
+            }
+            bank.insert(core.clone(), Value::Object(taken));
+        }
+        let held: Vec<Value> = self
+            .channels
+            .iter()
+            .filter(|c| Some(&c.id) == snap.channel.as_ref())
+            .flat_map(|c| c.held.iter())
+            .filter(|(_, at)| **at == snap.id)
+            .map(|(device, _)| json!({ "device": { "id": device } }))
+            .collect();
+        json!({
+            "id": snap.id,
+            "digest": self.holds(snap).digest(),
+            "kind": snap.kind,
+            "parent_snapshot_id": snap.parent,
+            "channel_id": snap.channel,
+            "device": snap.device.as_ref().map(|id| json!({ "id": id })),
+            "is_hardcore": snap.is_hardcore,
+            "is_pinned": snap.pinned,
+            "pin_count": i64::from(snap.pinned),
+            "created_at": written(snap.created),
+            "held_by": held,
+            "save": save,
+            "states": Value::Object(bank),
+        })
+    }
+
+    fn channel_json(&self, chan: &Chan) -> Value {
+        let current = chan.current.and_then(|id| self.snapshots.iter().find(|s| s.id == id)).map(|s| self.snapshot_json(s));
+        json!({
+            "id": chan.id,
+            "label": chan.label,
+            "is_public": false,
+            "is_hardcore": chan.is_hardcore,
+            "is_own": true,
+            "owner_username": "tester",
+            "current_snapshot_id": chan.current,
+            "rom_id": chan.rom_id,
+            "rom_file_id": chan.rom_file_id,
+            "created_at": written(chan.created),
+            "updated_at": written(chan.updated),
+            "current": current,
+            "snapshot_count": self.snapshots.iter().filter(|s| s.channel.as_ref() == Some(&chan.id)).count(),
+        })
+    }
+
+    /// `POST /api/channels`.
+    fn make_channel(&mut self, body: &Value) -> (u16, Value) {
+        let rom_file_id = body["rom_file_id"].as_i64();
+        let rom_id = body["rom_id"].as_i64();
+        if rom_file_id.is_none() && rom_id.is_none() {
+            return (422, json!({ "detail": "rom_file_id or rom_id is required" }));
+        }
+        let at = self.tick();
+        let id = match body["id"].as_str() {
+            Some(given) => given.to_string(),
+            None => format!("01a265ed-0000-7000-8000-{:012}", self.next_id()),
+        };
+        if self.channels.iter().any(|c| c.id == id) {
+            return (409, json!({ "detail": "That channel already exists" }));
+        }
+        let chan = Chan {
+            id,
+            label: body["label"].as_str().unwrap_or("default").to_string(),
+            // A file's rom, as RomM knows it; the fake keys every file to the game of its own id.
+            rom_id: rom_id.or(rom_file_id).unwrap_or_default(),
+            rom_file_id,
+            current: None,
+            is_hardcore: false,
+            created: at,
+            updated: at,
+            held: BTreeMap::new(),
+        };
+        self.channels.push(chan);
+        let made = self.channels.last().cloned().expect("just pushed");
+        (201, self.channel_json(&made))
+    }
+
+    /// Which channels a key names: a rom file's, or a physical game's.
+    fn channels_of(&self, query: &HashMap<String, String>) -> Vec<&Chan> {
+        let file: Option<i64> = query.get("rom_file_id").and_then(|v| v.parse().ok());
+        let rom: Option<i64> = query.get("rom_id").and_then(|v| v.parse().ok());
+        self.channels
+            .iter()
+            .filter(|c| match (file, rom) {
+                (Some(file), _) => c.rom_file_id == Some(file),
+                (None, Some(rom)) => c.rom_file_id.is_none() && c.rom_id == rom,
+                (None, None) => false,
+            })
+            .collect()
+    }
+
+    /// `POST /api/snapshots`: the manifest, and whichever parts came with it.
+    ///
+    /// Two phases, as RomM's own: content is named by hash, and a hash the server does not already
+    /// hold for the game has to arrive as a part named by its *role* — `save`, `state:<core>:<slot>`.
+    /// A push that names content it did not carry comes back 400 with those role names, so the
+    /// cheap path is the manifest alone.
+    fn snapshot_push(&mut self, manifest: &Value, parts: HashMap<String, (String, Vec<u8>)>, device: Option<&str>) -> (u16, Value) {
+        let key_file = manifest["rom_file_id"].as_i64();
+        let key_rom = manifest["rom_id"].as_i64();
+        let Some(rom_id) = key_rom.or(key_file) else {
+            return (422, json!({ "detail": "rom_file_id or rom_id is required" }));
+        };
+
+        // The channel: the one named, else the key's, made as `default` where there is none.
+        let named = manifest["channel_id"].as_str().map(str::to_string);
+        let channel_id = match &named {
+            Some(id) => match self.channels.iter().any(|c| &c.id == id) {
+                true => id.clone(),
+                false => return not_found(&format!("Channel {id}")),
+            },
+            None => {
+                let existing = self
+                    .channels
+                    .iter()
+                    .find(|c| match key_file {
+                        Some(file) => c.rom_file_id == Some(file),
+                        None => c.rom_file_id.is_none() && c.rom_id == rom_id,
+                    })
+                    .map(|c| c.id.clone());
+                match existing {
+                    Some(id) => id,
+                    None => {
+                        let label = manifest["label"].as_str().unwrap_or("default");
+                        let mut body = json!({ "label": label });
+                        match key_file {
+                            Some(file) => body["rom_file_id"] = file.into(),
+                            None => body["rom_id"] = rom_id.into(),
+                        }
+                        let (_, made) = self.make_channel(&body);
+                        made["id"].as_str().unwrap_or_default().to_string()
+                    }
+                }
+            }
+        };
+        let chan = self.channels.iter().find(|c| c.id == channel_id).cloned().expect("the channel just resolved");
+
+        // Another client's snapshot landing between this push being built and being judged.
+        if let Some(bytes) = self.snapshot_racer.take() {
+            self.land(&channel_id, rom_id, &bytes);
+        }
+        let chan = self.channels.iter().find(|c| c.id == chan.id).cloned().expect("still there");
+
+        // What the push expects to be building on. A *null* `expected_current_id` says the channel
+        // should be empty; the field being absent says "whatever this device last saw", which the
+        // fake takes as the channel's current.
+        let expected = match manifest.get("expected_current_id") {
+            None => chan.current,
+            Some(Value::Null) => None,
+            Some(value) => value.as_i64(),
+        };
+        let parent = expected.and_then(|id| self.snapshots.iter().find(|s| s.id == id)).cloned();
+        let held = parent.as_ref().map(|p| self.holds(p)).unwrap_or_default();
+
+        // The snapshot this push describes: what the manifest says, over what the parent held.
+        let is_hardcore = manifest["is_hardcore"].as_bool().unwrap_or(false);
+        let save = match manifest.get("save") {
+            // Left out: the parent's save carries over.
+            None => held.save.clone(),
+            Some(Value::Null) => None,
+            Some(entry) => {
+                let shape = entry["shape"].as_str().unwrap_or("SINGLE").to_string();
+                let format = entry["format"].as_str().unwrap_or("native").to_string();
+                match (entry["hash"].as_str(), entry["copy_of"].as_i64()) {
+                    (Some(hash), _) => Some((hash.to_string(), shape, format)),
+                    // `copy_of`: the hash is whatever the copied save holds.
+                    (None, Some(copied)) => match self.versions.iter().find(|v| v.id == copied) {
+                        Some(version) => Some((version.content_hash.clone(), shape, format)),
+                        None => return not_found(&format!("Save {copied}")),
+                    },
+                    (None, None) => return (422, json!({ "detail": "a save needs hash or copy_of" })),
+                }
+            }
+        };
+        // A listed core replaces every slot the parent had for it; a core listed empty is dropped.
+        // A hardcore snapshot holds no bank at all.
+        let mut bank = held.bank.clone();
+        if let Some(listed) = manifest["states"].as_object() {
+            for (core, slots) in listed {
+                let taken: BTreeMap<String, String> = slots
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|(slot, hash)| Some((slot.clone(), hash.as_str()?.to_string())))
+                    .collect();
+                match taken.is_empty() {
+                    true => bank.remove(core),
+                    false => bank.insert(core.clone(), taken),
+                };
+            }
+        }
+        if is_hardcore {
+            bank.clear();
+        }
+        let wanted = Holds { save: save.clone(), bank: bank.clone() };
+
+        // Content the game has no row for has to be carried, named by its role.
+        let have_save = |hash: &str| self.versions.iter().any(|v| v.rom_id == rom_id && v.content_hash == hash);
+        // Seen of 5.5.2: a state is looked up by hash across the whole game, not the channel, so a
+        // hash another playthrough already uploaded is adopted with no bytes travelling.
+        let have_state = |hash: &str| self.states.iter().any(|s| s.rom_id == rom_id && hash::file(&s.bytes) == hash);
+        let mut missing: Vec<String> = Vec::new();
+        if let Some((hash, ..)) = &save
+            && !have_save(hash)
+            && !parts.contains_key("save")
+        {
+            missing.push("save".into());
+        }
+        for (core, slots) in &bank {
+            for (slot, hash) in slots {
+                let role = format!("state:{core}:{slot}");
+                if !have_state(hash) && !parts.contains_key(&role) {
+                    missing.push(role);
+                }
+            }
+        }
+        if !missing.is_empty() {
+            missing.sort();
+            return (400, json!({ "missing": missing }));
+        }
+
+        // The channel moved while this push was being built: it is kept as a branch, and the
+        // conflict names both sides for the caller to settle.
+        if expected != chan.current {
+            let branch = self.store_snapshot(&channel_id, rom_id, parent.as_ref().map(|p| p.id), &wanted, &parts, is_hardcore, "branch", device);
+            let current = chan.current.and_then(|id| self.snapshots.iter().find(|s| s.id == id)).map(|s| self.snapshot_json(s));
+            let mine = self.snapshots.iter().find(|s| s.id == branch).map(|s| self.snapshot_json(s));
+            return (
+                409,
+                json!({
+                    "reason": "moved_from_older",
+                    "channel_id": channel_id,
+                    "current": current,
+                    "branch": mine,
+                }),
+            );
+        }
+        // A push of exactly what the channel already holds writes nothing.
+        if parent.is_some() && held == wanted {
+            let current = self.snapshots.iter().find(|s| Some(s.id) == chan.current).map(|s| self.snapshot_json(s));
+            return (200, current.unwrap_or(Value::Null));
+        }
+        let made = self.store_snapshot(&channel_id, rom_id, expected, &wanted, &parts, is_hardcore, "channel", device);
+        let at = self.tick();
+        if let Some(chan) = self.channels.iter_mut().find(|c| c.id == channel_id) {
+            chan.current = Some(made);
+            chan.updated = at;
+            chan.is_hardcore = is_hardcore;
+        }
+        let snap = self.snapshots.iter().find(|s| s.id == made).cloned().expect("just stored");
+        (201, self.snapshot_json(&snap))
+    }
+
+    /// Store one snapshot and whatever rows its carried parts make, answering its id.
+    #[allow(clippy::too_many_arguments)]
+    fn store_snapshot(
+        &mut self,
+        channel_id: &str,
+        rom_id: i64,
+        parent: Option<i64>,
+        wanted: &Holds,
+        parts: &HashMap<String, (String, Vec<u8>)>,
+        is_hardcore: bool,
+        kind: &'static str,
+        device: Option<&str>,
+    ) -> i64 {
+        let at = self.tick();
+        let save = wanted.save.as_ref().map(|(hash, shape, format)| {
+            let existing = self.versions.iter().find(|v| v.rom_id == rom_id && v.content_hash == *hash).map(|v| v.id);
+            let id = existing.unwrap_or_else(|| {
+                let (name, bytes) = parts.get("save").cloned().unwrap_or_default();
+                let id = self.next_id();
+                self.versions.push(Version {
+                    id,
+                    rom_id,
+                    file_name: name,
+                    slot: Some(crate::sync::threads::AUTOSAVE.to_string()),
+                    emulator: None,
+                    content_hash: hash.clone(),
+                    updated_at: at,
+                    bytes,
+                    origin: device.map(str::to_string),
+                });
+                id
+            });
+            (id, shape.clone(), format.clone())
+        });
+        let mut states: BTreeMap<String, BTreeMap<String, i64>> = BTreeMap::new();
+        for (core, slots) in &wanted.bank {
+            let mut taken = BTreeMap::new();
+            for (slot, hash) in slots {
+                // By hash across the game: a row another playthrough uploaded is adopted as it is.
+                let existing = self.states.iter().find(|s| s.rom_id == rom_id && hash::file(&s.bytes) == *hash).map(|s| s.id);
+                let id = existing.unwrap_or_else(|| {
+                    let (name, bytes) = parts.get(&format!("state:{core}:{slot}")).cloned().unwrap_or_default();
+                    let id = self.next_id();
+                    self.states.push(State { id, rom_id, file_name: name, emulator: Some(core.clone()), updated_at: at, bytes, picture: None });
+                    id
+                });
+                taken.insert(slot.clone(), id);
+            }
+            states.insert(core.clone(), taken);
+        }
+        let id = self.next_id();
+        self.snapshots.push(Snap {
+            id,
+            channel: Some(channel_id.to_string()),
+            parent,
+            save,
+            states,
+            is_hardcore,
+            kind,
+            pinned: false,
+            device: device.map(str::to_string),
+            created: at,
+        });
+        // Seen of 5.5.2: a push that names its device is recorded in the new snapshot's `held_by`,
+        // and one that does not leaves it empty.
+        if let Some(device) = device
+            && let Some(chan) = self.channels.iter_mut().find(|c| c.id == channel_id)
+        {
+            chan.held.insert(device.to_string(), id);
+        }
+        id
+    }
+
+    /// Another client advancing the channel: a snapshot of `bytes` on top of whatever is there.
+    fn land(&mut self, channel_id: &str, rom_id: i64, bytes: &[u8]) -> i64 {
+        let parent = self.channels.iter().find(|c| c.id == channel_id).and_then(|c| c.current);
+        let held = parent.and_then(|id| self.snapshots.iter().find(|s| s.id == id)).map(|s| self.holds(s)).unwrap_or_default();
+        let wanted = Holds { save: Some((hash::file(bytes), "SINGLE".into(), "native".into())), bank: held.bank.clone() };
+        let parts = HashMap::from([("save".to_string(), ("elsewhere.srm".to_string(), bytes.to_vec()))]);
+        let made = self.store_snapshot(channel_id, rom_id, parent, &wanted, &parts, false, "channel", None);
+        let at = self.tick();
+        if let Some(chan) = self.channels.iter_mut().find(|c| c.id == channel_id) {
+            chan.current = Some(made);
+            chan.updated = at;
+        }
+        made
+    }
+}
+
+/// Every part of a multipart body, by field name: each part's file name and bytes.
+fn all_parts(headers: &str, body: &[u8]) -> HashMap<String, (String, Vec<u8>)> {
+    let mut found = HashMap::new();
+    let Some(separator) = boundary(headers) else { return found };
+    let mut rest = body;
+    while let Some(at) = position(rest, separator.as_bytes()) {
+        rest = &rest[at + separator.len()..];
+        let Some(head_end) = position(rest, b"\r\n\r\n") else { break };
+        let head = String::from_utf8_lossy(&rest[..head_end]).to_string();
+        let content = &rest[head_end + 4..];
+        let end = position(content, separator.as_bytes()).map_or(content.len(), |e| e.saturating_sub(2));
+        let field = head.split("name=\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or_default().to_string();
+        let name = head.split("filename=\"").nth(1).and_then(|r| r.split('"').next()).unwrap_or_default().to_string();
+        if !field.is_empty() {
+            found.insert(field, (name, content[..end].to_vec()));
+        }
+    }
+    found
+}
+
+/// A multipart body's boundary, as `--<boundary>`.
+fn boundary(headers: &str) -> Option<String> {
+    let content_type = headers.lines().filter_map(|l| l.split_once(':')).find(|(name, _)| name.trim().eq_ignore_ascii_case("content-type"))?.1;
+    let boundary = content_type.split(';').find_map(|p| p.trim().strip_prefix("boundary="))?.trim_matches('"');
+    Some(format!("--{boundary}"))
 }
 
 /// The file sent as a multipart body's part named `field`: its name and bytes.

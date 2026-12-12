@@ -4,11 +4,11 @@
 //! or memory card files, a PCSX2 memory card's folders for it, a PPSSPP game's save folders, a
 //! Dolphin GCI folder's files with its id. They travel to RomM as the unit sigil packs — one file as
 //! it is, or a zip — in the game's `autosave` slot, the shape RomM's Android app syncs (one file goes
-//! on in another slot when RomM's newest version of it is there — see [`super::session`]); and a unit
+//! on in another slot when RomM's newest version of it is there — see [`super::channels`]); and a unit
 //! from RomM goes back through sigil, which writes only this game's files, into a memory card every
 //! other game shares as well.
 //!
-//! A [`Unit`] is a place for [`super::session`]'s engine, beside a single file and the sets of the
+//! A [`Unit`] is a place for [`super::channels`]'s engine, beside a single file and the sets of the
 //! engine before: what changed, what moves and what a conflict keeps are decided there, the same for
 //! every place.
 //!
@@ -26,7 +26,7 @@ use std::time::SystemTime;
 
 use super::names;
 use super::retroarch::Install;
-use super::session::{self, Place, Thread};
+use super::threads::{Place, Thread};
 use super::standalone;
 use crate::library::Stamp;
 use crate::romm::models::{SaveFormat, SaveShape};
@@ -65,27 +65,15 @@ pub struct Unit {
     pub request: sigil::Request,
     /// The name sigil gives the unit: `Chrono Trigger (USA).srm`, `ULUS10538.zip`.
     pub artifact: String,
-    /// The name it goes up under: the artifact, unless that is a name the shape before sigil gave a
-    /// save of another shape — see the module's notes.
-    pub name: String,
     pub shape: Shape,
     /// The game's files that are here, and where the ones not here yet would go.
     members: Vec<PathBuf>,
     expected: Vec<PathBuf>,
     /// Files every game shares that this game's saves are on: a memory card, a backup RAM volume.
     shared: Vec<PathBuf>,
-    /// The extensions a file of RomM's may have and still be this save, from any client: a PS1 card
-    /// is an `.srm` to one and an `.mcd` to another, and sigil reads either.
-    kinds: Vec<String>,
-    /// The names this game's saves had on RomM in a shape before sigil that sigil does not read: a
-    /// standalone emulator's save folders zipped one by one.
-    legacy_names: Vec<String>,
     /// The engine before sigil's threads for the same saves, settled before the game's first sync
-    /// through sigil — see [`super::session::sync`]. Empty when the shape did not change.
+    /// through sigil — see [`super::channels::sync`]. Empty when the shape did not change.
     pub legacy: Vec<Thread>,
-    /// For a standalone emulator's game: how to find those threads again once RomM has said which
-    /// sets it holds, so a set only RomM has comes down in the old shape too.
-    pub legacy_source: Option<(standalone::Emulator, PathBuf, String)>,
 }
 
 /// A game's saves as they are on this device right now, read in one go: the bytes that would go up,
@@ -119,18 +107,6 @@ impl Unit {
             Some(file) => file.to_path_buf(),
             None => self.request.root.join(".deckhand-sigil").join(&self.artifact),
         }
-    }
-
-    /// Whether `server_name`, one of RomM's files of this game's slot, is a version of this save.
-    pub fn holds(&self, server_name: &str) -> bool {
-        let name = names::canonical(server_name);
-        if name.eq_ignore_ascii_case(&self.name) || name.eq_ignore_ascii_case(&self.artifact) {
-            return true;
-        }
-        if self.legacy_names.iter().any(|l| l.eq_ignore_ascii_case(&name)) {
-            return false;
-        }
-        extension(&name).is_some_and(|ext| self.kinds.contains(&ext))
     }
 
     /// Every file this save is held in, as far as is known.
@@ -187,7 +163,7 @@ impl Unit {
         }
     }
 
-    /// The shape RomM would read `bytes` as — [`super::session::Thread::shape`] for a unit.
+    /// The shape RomM would read `bytes` as — [`super::threads::Thread::shape`] for a unit.
     fn travels_as(&self, bytes: &[u8]) -> SaveShape {
         match self.shape {
             Shape::Single => SaveShape::Single,
@@ -205,7 +181,7 @@ impl Unit {
     }
 
     /// RomM's hash of the save's one file as it is on disk, for a unit that is one — see
-    /// `session::Held::raw`. None for any other.
+    /// `threads::Held::raw`. None for any other.
     pub fn raw(&self) -> Option<String> {
         fs::read(self.file()?).ok().map(|bytes| super::hash::file(&bytes))
     }
@@ -274,17 +250,6 @@ impl Unit {
         self.body().map(|(data, _)| data)
     }
 
-    /// Take the game's saves away. Not where they share a memory card with other games' — those are
-    /// left, and their next change sends them up again.
-    pub fn clear(&self) -> Result<(), String> {
-        if !self.shared.is_empty() {
-            return Err("its saves are on a memory card other games share, so they were left there".into());
-        }
-        self.members.iter().try_for_each(|p| match fs::remove_file(p) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
-            _ => Ok(()),
-        })
-    }
 }
 
 /// The game's saves as a thread of its `autosave` slot, kept through sigil.
@@ -300,22 +265,12 @@ pub fn thread(game: Game<'_>, runner: Runner<'_>, install: Result<&Install, &str
             (request, emulator.tag().to_string(), old)
         }
     };
-    let source = match runner {
-        Runner::Standalone(emulator) => Some((emulator, game.rom.to_path_buf(), game.title.to_string())),
-        Runner::RetroArch(_) => None,
-    };
-    assemble(game, request, tag, old, source)
+    assemble(game, request, tag, old)
 }
 
 /// The thread for `request`: what sigil resolves it to, named so it never takes a name of `old` —
 /// the engine before sigil's threads for the same game — that held another shape.
-fn assemble(
-    game: Game<'_>,
-    request: sigil::Request,
-    tag: String,
-    old: Vec<Thread>,
-    legacy_source: Option<(standalone::Emulator, PathBuf, String)>,
-) -> Result<Thread, String> {
+fn assemble(game: Game<'_>, request: sigil::Request, tag: String, old: Vec<Thread>) -> Result<Thread, String> {
     let mut resolved = request.resolve().map_err(|e| format!("sigil could not find its saves: {e}"))?;
     // The name is what collecting packs, which is not always what resolving names: an N64 game's
     // `.srm` resolves as itself and goes up as a zip of its save types — under its own name, never
@@ -348,32 +303,21 @@ fn assemble(
     } else {
         resolved.artifact.clone()
     };
-    let kinds = kinds(request.platform.as_deref(), &resolved.artifact);
-    // A zip of a game's save folders shares its slot with the ones before it and other clients'
-    // files, which RomM's history-trimming would count against it. One file has the slot to itself,
-    // and so does the one file a game with nothing here yet will have.
-    let one_file = resolved.shape == Shape::Single || (resolved.shape == Shape::None && expected.len() == 1 && members.is_empty());
     let unit = Unit {
         request,
         artifact: resolved.artifact,
-        name: name.clone(),
         shape: resolved.shape,
         members,
         expected,
         shared: resolved.shared,
-        kinds,
-        legacy_names,
         legacy,
-        legacy_source,
     };
     Ok(Thread {
         rom_id: game.rom_id,
         stamp: game.stamp.cloned(),
-        slot: session::AUTOSAVE.into(),
         name,
         emulator: tag,
         place: Place::Sigil(Box::new(unit)),
-        shared: !one_file,
     })
 }
 
@@ -446,27 +390,6 @@ fn layout_of_core(core: &str) -> String {
     if id.starts_with("mupen64plus_next") { "mupen64plus_next".into() } else { id.to_string() }
 }
 
-/// What else a file of RomM's may be called and be this save — see [`Unit::kinds`]. A zip is a
-/// folder unit, which only its name says is this game's, so it never counts by extension.
-fn kinds(platform: Option<&str>, artifact: &str) -> Vec<String> {
-    let more: &[&str] = match platform {
-        Some("psx") => &["srm", "mcd", "mcr"],
-        Some("n64") => &["srm", "eep", "sra", "fla", "mpk"],
-        Some("gb" | "gbc") => &["srm", "sav", "rtc"],
-        Some("saturn" | "segacd") => &["srm", "bkr", "bcr", "brm", "smpc", "ram"],
-        Some("dreamcast") => &["bin"],
-        _ => &[],
-    };
-    let mut kinds: Vec<String> = extension(artifact).filter(|e| e != "zip").into_iter().chain(more.iter().map(|s| s.to_string())).collect();
-    kinds.sort();
-    kinds.dedup();
-    kinds
-}
-
-fn extension(name: &str) -> Option<String> {
-    name.rsplit_once('.').map(|(_, ext)| ext.to_ascii_lowercase())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,25 +401,16 @@ mod tests {
         dir
     }
 
-    fn unit(request: sigil::Request, legacy_names: Vec<String>) -> Unit {
+    fn unit(request: sigil::Request) -> Unit {
         let resolved = request.resolve().unwrap();
-        let name = if legacy_names.iter().any(|n| n.eq_ignore_ascii_case(&resolved.artifact)) {
-            format!("sigil {}", resolved.artifact)
-        } else {
-            resolved.artifact.clone()
-        };
         Unit {
-            kinds: kinds(request.platform.as_deref(), &resolved.artifact),
             request,
             artifact: resolved.artifact,
-            name,
             shape: resolved.shape,
             members: resolved.members.iter().map(|m| m.path.clone()).collect(),
             expected: resolved.expected.iter().map(|m| m.path.clone()).collect(),
             shared: resolved.shared,
-            legacy_names,
             legacy: Vec::new(),
-            legacy_source: None,
         }
     }
 
@@ -527,11 +441,8 @@ mod tests {
             profile: None,
             game_ids: Vec::new(),
         };
-        let card = unit(request, vec!["Ape Escape (USA).old".into()]);
-        assert_eq!(card.name, "Ape Escape (USA).srm");
-        assert!(card.holds("Ape Escape (USA) [2026-08-04_20-10-10].srm"));
-        assert!(card.holds("Ape Escape (USA)_1 [2026-08-04_20-10-10].mcd"), "another client's card");
-        assert!(!card.holds("Ape Escape (USA).zip"));
+        let card = unit(request);
+        assert_eq!(card.artifact, "Ape Escape (USA).srm");
         assert_eq!(card.file(), Some(root.join("Ape Escape (USA).srm").as_path()), "keyed on its file, as before sigil");
         let _ = fs::remove_dir_all(&root);
     }
@@ -541,12 +452,8 @@ mod tests {
         let root = temp("collide");
         fs::create_dir_all(root.join("PSP/SAVEDATA/ULUS10538")).unwrap();
         fs::write(root.join("PSP/SAVEDATA/ULUS10538/SD.BIN"), b"dj max, here").unwrap();
-        let folders = unit(psp(&root), vec!["ULUS10538.zip".into()]);
+        let folders = unit(psp(&root));
         assert_eq!(folders.artifact, "ULUS10538.zip");
-        assert_eq!(folders.name, "sigil ULUS10538.zip", "the name the folder's own zip had before sigil is not taken");
-        assert!(folders.holds("sigil ULUS10538 [2026-10-14_10-00-00].zip"));
-        assert!(folders.holds("ULUS10538 [2026-08-06_11-11-06].zip"), "the old shape, and Argosy's: read and adapted");
-        assert!(!folders.holds("ULUS10538DATA00.zip"), "another folder's zip from before");
 
         // The Kotlin app's zip of the folder: its files at the top.
         let old = standalone::pack(&[("SD.BIN".to_string(), b"dj max, from the tv".to_vec())]).unwrap();
@@ -565,7 +472,7 @@ mod tests {
         fs::create_dir_all(root.join("PSP/SAVEDATA/ULUS10538DATA00")).unwrap();
         fs::write(root.join("PSP/SAVEDATA/ULUS10538/SD.BIN"), b"one").unwrap();
         fs::write(root.join("PSP/SAVEDATA/ULUS10538DATA00/DATA.BIN"), b"two").unwrap();
-        let here = unit(psp(&root), Vec::new());
+        let here = unit(psp(&root));
         let (body, hash) = here.body().unwrap();
         assert_eq!(hash, super::super::hash::of_upload(&body));
         assert!(here.covers(&[root.join("PSP/SAVEDATA/ULUS10538DATA00/DATA.BIN")]));
@@ -573,7 +480,7 @@ mod tests {
 
         let there = temp("round-trip-there");
         fs::create_dir_all(there.join("PSP/SAVEDATA")).unwrap();
-        let fresh = unit(psp(&there), Vec::new());
+        let fresh = unit(psp(&there));
         let (now, _) = fresh.put(&body, None, "ULUS10538.zip").unwrap();
         assert_eq!(now, hash, "the same saves, the same hash");
         let _ = fs::remove_dir_all(&root);
@@ -585,7 +492,7 @@ mod tests {
     use crate::config::Connection;
     use crate::fake_romm::FakeRomm;
     use crate::romm::RommClient;
-    use super::super::session::{Outcome, sync};
+    use crate::romm::models::ChannelKey;
 
     const ROM: i64 = 7;
 
@@ -627,14 +534,16 @@ mod tests {
         fn unit(&self, folders: &[&str]) -> Thread {
             let game = Game { rom_id: ROM, rom: Path::new("/roms/psp/DJ Max - Portable 3.chd"), system: "psp", title: "DJ Max", stamp: None };
             let old = folders.iter().map(|f| self.old(f)).collect();
-            assemble(game, psp(&self.root.join("stick")), "ppsspp".into(), old, None).unwrap()
+            assemble(game, psp(&self.root.join("stick")), "ppsspp".into(), old).unwrap()
         }
 
+        /// Through the channel engine, one job per thread, keyed to the game's rom file.
         async fn sync(&self, threads: Vec<Thread>) -> super::super::Report {
-            match sync(&RommClient::new().unwrap(), &self.conn, &self.root.join("store"), threads, &[ROM], Vec::new(), &|_| None).await.unwrap() {
-                Outcome::Done(report) => *report,
-                Outcome::Unsupported(why) => panic!("{why}"),
-            }
+            let jobs = threads
+                .into_iter()
+                .map(|thread| super::super::channels::Job { thread, key: ChannelKey::RomFile(ROM), states: None })
+                .collect();
+            super::super::channels::sync(&RommClient::new().unwrap(), &self.conn, &self.root.join("store"), jobs).await.unwrap()
         }
     }
 
@@ -650,68 +559,35 @@ mod tests {
         names
     }
 
+    /// A set of files is one save to a channel: it travels as sigil's zip, inside a snapshot, and
+    /// is unpacked into the folders the emulator reads on the far side.
     #[tokio::test]
-    async fn a_psp_game_moves_onto_sigil_without_a_conflict_on_any_device_and_the_old_shape_still_comes_through() {
+    async fn a_psp_games_unit_travels_through_its_channel_and_is_unpacked_on_the_other_device() {
         let server = FakeRomm::start().await;
-        let (deck, laptop, pc) = (Device::new("deck", &server), Device::new("laptop", &server), Device::new("pc", &server));
+        let (deck, pc) = (Device::new("deck", &server), Device::new("pc", &server));
 
-        // Before sigil: the Deck's save folder goes up as a zip of its own files, and the laptop
-        // takes it.
         deck.play("ULUS10538", "chapter 1");
-        deck.sync(vec![deck.old("ULUS10538")]).await;
-        laptop.sync(vec![laptop.old("ULUS10538")]).await;
-        assert_eq!(laptop.save("ULUS10538").as_deref(), Some("chapter 1"));
-        assert_eq!(entries(&server.newest(ROM, "autosave").unwrap().bytes), ["SD.BIN"], "the old shape");
-
-        // The Deck moves onto sigil. Nothing changed, so nothing goes up — and nobody is asked.
         let report = deck.sync(vec![deck.unit(&["ULUS10538"])]).await;
-        assert!(report.conflicts.is_empty() && report.pushed.is_empty(), "{report:?}");
-        assert_eq!(server.rows(ROM).len(), 1);
+        assert_eq!(report.pushed, ["sigil ULUS10538.zip"], "{report:?}");
+        assert_eq!(entries(&server.current_save(ROM).unwrap()), ["ULUS10538/SD.BIN"], "sigil's shape, as the playthrough holds it");
         let report = deck.sync(vec![deck.unit(&["ULUS10538"])]).await;
-        assert_eq!((report.in_sync, report.pushed.len()), (1, 0), "and it stays agreed: {report:?}");
+        assert_eq!((report.in_sync, report.pushed.len()), (1, 0), "and then it is agreed: {report:?}");
 
-        // Played on, its unit goes up — under a name the old shape never gave anything.
-        deck.play("ULUS10538", "chapter 2");
-        let report = deck.sync(vec![deck.unit(&["ULUS10538"])]).await;
-        assert_eq!(report.pushed, ["sigil ULUS10538.zip"]);
-        let newest = server.newest(ROM, "autosave").unwrap();
-        assert_eq!(names::canonical(&newest.file_name), "sigil ULUS10538.zip");
-        assert_eq!(entries(&newest.bytes), ["ULUS10538/SD.BIN"], "sigil's shape");
-
-        // A PC with nothing takes the unit.
+        // A device with nothing takes the whole set, each file where its emulator keeps it.
         let report = pc.sync(vec![pc.unit(&["ULUS10538"])]).await;
-        assert_eq!(pc.save("ULUS10538").as_deref(), Some("chapter 2"), "{report:?}");
+        assert_eq!(pc.save("ULUS10538").as_deref(), Some("chapter 1"), "{report:?}");
 
-        // The laptop, unchanged since it agreed in the old shape, moves over and is only behind.
-        let report = laptop.sync(vec![laptop.unit(&["ULUS10538"])]).await;
-        assert!(report.conflicts.is_empty(), "{report:?}");
-        assert_eq!(laptop.save("ULUS10538").as_deref(), Some("chapter 2"));
-
-        // A TV still on the Kotlin app pushes the old shape under the old name. Read, adapted, taken.
-        let flat = standalone::pack(&[("SD.BIN".to_string(), b"chapter 3".to_vec())]).unwrap();
-        server.push_from(Some("device-tv"), ROM, "autosave", "ULUS10538.zip", &flat);
+        // Played on there, the Deck is only behind: it takes the newer set without being asked.
+        pc.play("ULUS10538", "chapter 2");
+        let report = pc.sync(vec![pc.unit(&["ULUS10538"])]).await;
+        assert_eq!(report.pushed.len(), 1, "{report:?}");
         let report = deck.sync(vec![deck.unit(&["ULUS10538"])]).await;
         assert!(report.conflicts.is_empty(), "{report:?}");
-        assert_eq!(deck.save("ULUS10538").as_deref(), Some("chapter 3"));
-        assert!(!deck.savedata().join("ULUS10538/ULUS10538").exists());
+        assert_eq!(deck.save("ULUS10538").as_deref(), Some("chapter 2"));
     }
 
-    #[tokio::test]
-    async fn what_another_device_pushed_in_the_old_shape_comes_down_before_the_game_moves() {
-        let server = FakeRomm::start().await;
-        let deck = Device::new("deck-behind", &server);
-        deck.play("ULUS10538", "chapter 1");
-        deck.sync(vec![deck.old("ULUS10538")]).await;
-        // A TV on the old shape moves on.
-        let flat = standalone::pack(&[("SD.BIN".to_string(), b"chapter 2, on the tv".to_vec())]).unwrap();
-        server.push_from(Some("device-tv"), ROM, "autosave", "ULUS10538.zip", &flat);
-
-        let report = deck.sync(vec![deck.unit(&["ULUS10538"])]).await;
-        assert!(report.conflicts.is_empty(), "{report:?}");
-        assert_eq!(deck.save("ULUS10538").as_deref(), Some("chapter 2, on the tv"));
-        assert!(report.pushed.is_empty(), "the same saves, not sent back: {report:?}");
-    }
-
+    /// The names the engine before sigil gave a set are settled into the unit first, so the unit
+    /// goes up under the name they held and not a second one beside it.
     #[tokio::test]
     async fn a_game_whose_old_names_were_never_the_units_sends_its_unit_once_they_are_settled() {
         let server = FakeRomm::start().await;
@@ -721,7 +597,7 @@ mod tests {
 
         let report = deck.sync(vec![deck.unit(&["ULUS10538DATA00"])]).await;
         assert_eq!(report.pushed, ["ULUS10538.zip"], "{report:?}");
-        assert_eq!(entries(&server.newest(ROM, "autosave").unwrap().bytes), ["ULUS10538DATA00/SD.BIN"]);
+        assert_eq!(entries(&server.current_save(ROM).unwrap()), ["ULUS10538DATA00/SD.BIN"]);
         let report = deck.sync(vec![deck.unit(&["ULUS10538DATA00"])]).await;
         assert_eq!((report.in_sync, report.pushed.len()), (1, 0), "{report:?}");
     }
@@ -799,11 +675,10 @@ mod tests {
             },
         );
         let game = Game { rom_id: 7, rom: &rom_path, system: "n64", title: "Super Mario 64", stamp: None };
-        let thread = assemble(game, request, "mupen64plus_next".into(), vec![old], None).unwrap();
+        let thread = assemble(game, request, "mupen64plus_next".into(), vec![old]).unwrap();
         assert_eq!(thread.name, "Super Mario 64 (USA).zip", "the zip sigil packs, under a zip's name");
         let Place::Sigil(unit) = &thread.place else { unreachable!() };
         assert_eq!(unit.legacy.len(), 1, "the .srm before is settled first");
-        assert!(unit.holds("Super Mario 64 (USA) [2026-10-01_10-00-00].srm"), "and RomM's web player's .srm is still this save");
         let (body, _) = unit.body().unwrap();
         assert!(super::super::hash::zip_entries(&body).is_some());
         // A zip of save types put back is not taken for a save folder.
@@ -837,9 +712,7 @@ mod tests {
                 root: dir.join("saves"),
                 profile: None,
                 game_ids: vec![identity.title_id()],
-            },
-            Vec::new(),
-        );
+        });
 
         let packed = unit.content().unwrap().expect("a unit");
         assert_eq!(packed.format, SaveFormat::Neutral, "{:?}", packed.disagreement);
@@ -868,9 +741,7 @@ mod tests {
                 root: dir.join("saves"),
                 profile: None,
                 game_ids: Vec::new(),
-            },
-            Vec::new(),
-        );
+        });
 
         let packed = unit.content().unwrap().expect("a unit");
         // Sigil only locates the family — RomM calls them native-save platforms itself — so the
@@ -886,8 +757,5 @@ mod tests {
     fn a_cores_builds_share_its_layout() {
         assert_eq!(layout_of_core("mupen64plus_next_gles3"), "mupen64plus_next");
         assert_eq!(layout_of_core("mednafen_psx_hw"), "mednafen_psx_hw");
-        assert_eq!(kinds(Some("gb"), "Pokemon Yellow.srm"), ["rtc", "sav", "srm"]);
-        assert_eq!(kinds(Some("psp"), "ULUS10538.zip"), Vec::<String>::new());
-        assert_eq!(kinds(None, "Sonic.srm"), ["srm"]);
     }
 }

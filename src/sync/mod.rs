@@ -2,18 +2,22 @@
 //! by argosy-sigil, whatever runs it — see [`units`]; RetroArch's other `.srm` files, of games
 //! played here that were not downloaded through this app, sync as the files they are.
 //!
-//! A port of the per-game half of the Kotlin app's `SaveSyncEngine` (`syncGameSaves`), the half
-//! that decides from facts rather than from clocks:
+//! A game's saves are a **playthrough**: a channel on RomM whose newest snapshot is the save, with
+//! that moment's save states beside it as its bank. Every save this app sends goes through one, and
+//! the engine that works out what a sync owes is [`channels`]. The rules it keeps:
 //!
-//! - **What changed is decided by content.** The index remembers, for each save, the hash of the
-//!   content last on both sides and the RomM save that content is. A local file whose hash differs
-//!   has changed here; a newest server save with a different id has changed there. An mtime says
-//!   when a file was written, not whether it holds anything new — a core rewriting unchanged SRAM
-//!   on exit moves it — and clocks drift between devices.
-//! - **A conflict is both sides changing**, and only that reaches a decision. It is settled
-//!   newest-first, the one place a clock is read, and only between two versions that each hold
-//!   progress. Neither is lost: RomM keeps a history of ten, and a local copy that loses is copied
-//!   aside before it is overwritten — which the Kotlin app does not do.
+//! - **What changed is decided by content.** The agreement remembers, for each save, the hash of
+//!   the content both sides last held and the snapshot that content was. A local file whose hash
+//!   differs has changed here; a channel whose current is another snapshot has moved there. An
+//!   mtime says when a file was written, not whether it holds anything new — a core rewriting
+//!   unchanged SRAM on exit moves it — and clocks drift between devices.
+//! - **A conflict is both sides changing**, and only that reaches a decision. A device that is
+//!   merely behind the playthrough is not one: what is here is a moment the channel already holds,
+//!   so it takes the newer save without being asked. A real conflict is settled newest-first, the
+//!   one place a clock is read, and neither side is lost — RomM keeps the other as a branch of the
+//!   playthrough, and a local copy that loses is copied aside before it is overwritten.
+//! - **RomM 5.5 or later.** There is no second engine behind this one: a server with no save
+//!   channels fails each sync, saying so, and nothing on this device is touched.
 //! - **A sweep creates nothing.** [`run`] refreshes or pushes only saves already on this device: a
 //!   game with a save on RomM and none here is left alone, because a sweep cannot tell whether that
 //!   game is on this device at all. [`sync_game`] can — it is handed the game's content file — so it
@@ -23,28 +27,30 @@
 //! comes from the library's file stems, so matching costs no request — see [`Matcher`]. The two
 //! entry points are the Settings page's sweep and [`crate::cli`]'s launch wrapper.
 //!
-//! Save states sync per game alongside its save, in [`states`] — around a launch, and in a sweep
-//! narrowed to what changed, for the games whose own states are among it ([`changed_states`]). A
-//! whole-device sweep leaves them to a launch: RomM has no negotiation for states, so each game
-//! would cost a request of its own.
+//! A game's save states go up inside its snapshot, as that moment's bank: a save and the states
+//! that belonged with it are one moment, so they travel together and are never half-sent. Every
+//! game a sweep syncs whose core it knows is banked, not only the ones a launch brackets, and a
+//! state written while the window sat open therefore counts as its game changing — see [`banks`].
+//! A standalone emulator's states are not a bank: they are files of the emulator's own naming
+//! rather than slots, and go up beside the save through [`states`].
 //!
 //! A conflict is put to a [`Resolver`] when one is in scope — the window's chooser, around a launch
 //! ([`with_resolver`]) — and otherwise keeps the newer side.
 
 mod index;
+pub mod leftovers;
 pub(crate) mod names;
 pub mod channels;
 pub mod neutral;
 pub mod device;
 pub mod hash;
 pub mod progress;
-pub mod session;
+pub mod threads;
 pub mod standalone;
 pub mod states;
 pub mod units;
 pub use names::{format_timestamp, parse_timestamp};
 #[cfg(test)]
-pub use names::format_timestamp_precise;
 #[cfg(test)]
 mod scenarios;
 pub mod retroarch;
@@ -58,11 +64,11 @@ use md5::{Digest, Md5};
 
 use crate::config::Connection;
 use crate::library::{Library, Stamp};
-use crate::romm::models::{ChannelKey, PlaySession, SaveAsset};
+use crate::romm::models::ChannelKey;
 use crate::romm::{ApiError, RommClient};
 use index::{Entry, Index};
 use retroarch::{GameSaves, Install, LocalSave};
-use session::{Outcome, Place, Thread};
+use threads::{Place, Thread};
 
 /// A save that changed on both sides since they last agreed, as it is put to whoever decides.
 #[derive(Debug, Clone)]
@@ -160,7 +166,7 @@ pub struct Report {
     pub conflicts: Vec<String>,
     /// Saves no game in the library is named for, or that several games are.
     pub unmatched: Vec<String>,
-    /// Pushes RomM put off — see [`RommClient::upload_save`]. The next run tries them again.
+    /// Pushes RomM put off. The next run tries them again.
     pub deferred: Vec<String>,
     /// Local copies of saves RomM removed, each saying where the copy was set aside.
     pub removed: Vec<String>,
@@ -175,8 +181,6 @@ pub struct Report {
     pub pictureless: usize,
     /// Anything else worth saying about the run that is not a count — why nothing happened, say.
     pub notes: Vec<String>,
-    /// Play sessions RomM took with the sync session — see [`session::sync`].
-    pub plays_recorded: usize,
     /// Every file on this device the run wrote or took away. What the window's watcher is told, so
     /// a sync's own writes are not read back as changes to sync again — and only those, leaving a
     /// save a game wrote while the sync ran the news it is. See [`crate::watch::Watcher::wrote`].
@@ -209,22 +213,14 @@ pub enum Happened {
     InSync,
     /// Changed here and on RomM: which side was kept, and where this device's went when RomM's was.
     Settled { kept_here: bool, aside: Option<PathBuf> },
-    /// Removed on RomM; this device's copy was set aside here.
-    SetAside(PathBuf),
     /// Left as it is, and why.
     LeftAlone(String),
     /// Could not be synced, and why.
     Failed(String),
 }
 
-/// What a save RomM put off is left with.
-pub const PUT_OFF: &str = "RomM put it off; the next sync tries again";
-
 /// What a save no game in the library is named for is left with.
 pub const NO_GAME: &str = "No game in the library is named for it";
-
-/// What a save RomM has that this device has nowhere to put is left with.
-pub const NOWHERE: &str = "On RomM, but nothing here keeps saves for this game yet";
 
 /// The game a save named `name` is the save of, by the library's file stems, as a sweep matches
 /// them — for an [`Event`] the run could only name. None for no game, or several.
@@ -254,7 +250,6 @@ impl Report {
         self.other_cores.extend(other.other_cores);
         self.pictureless += other.pictureless;
         self.notes.extend(other.notes);
-        self.plays_recorded += other.plays_recorded;
         self.written.extend(other.written);
         self.events.extend(other.events);
     }
@@ -299,19 +294,6 @@ impl Report {
     pub(crate) fn settled(&mut self, rom_id: Option<i64>, name: &str, state: bool, kept_here: bool, aside: Option<PathBuf>, said: String) {
         self.conflicts.push(said);
         self.saw(rom_id, name, state, Happened::Settled { kept_here, aside });
-    }
-
-    /// A push RomM put off.
-    pub(crate) fn put_off(&mut self, rom_id: Option<i64>, name: &str, state: bool) {
-        self.deferred.push(name.to_string());
-        self.saw(rom_id, name, state, Happened::LeftAlone(PUT_OFF.into()));
-    }
-
-    /// A save removed on RomM, this device's copy set aside at `kept` — `said` in a line, for
-    /// [`Report::removed`].
-    pub(crate) fn set_aside(&mut self, rom_id: Option<i64>, name: &str, kept: PathBuf, said: String) {
-        self.removed.push(said);
-        self.saw(rom_id, name, false, Happened::SetAside(kept));
     }
 
     /// A save left as it is, and why.
@@ -370,12 +352,12 @@ pub async fn games_here(settings: crate::config::Settings, store: PathBuf, host:
 }
 
 /// Sync every save `install` holds against RomM, and every save of `games` — the games downloaded
-/// here — through a sync session where RomM holds them ([`session`]); the saves `install` holds, the
-/// way before that, where it does not.
+/// here — each through its own playthrough ([`channels`]).
 ///
-/// In a session the downloaded games are what RomM is asked about beyond the saves on disk, so a save
-/// one of them has on RomM and not here comes down — into the folder of the core that runs it, or the
-/// standalone emulator's own.
+/// The downloaded games are what RomM is asked about beyond the saves on disk, so a save one of them
+/// has on RomM and not here comes down — into the folder of the core that runs it, or the standalone
+/// emulator's own. Each of those games also brings its save states, which go up inside the snapshot
+/// as its bank; see [`banks`].
 ///
 /// An error is only for a run that could not start — RetroArch's folder unreadable, RomM's save
 /// list unreachable. A single save that fails is reported in the [`Report`] and the run goes on.
@@ -388,7 +370,7 @@ pub async fn run(
     games: &[crate::launch::Plan],
     changed: Option<&[PathBuf]>,
 ) -> Result<Report, String> {
-    let _one_at_a_time = session::exclusive(store).await?;
+    let _one_at_a_time = threads::exclusive(store).await?;
     let saves = install.saves();
     let matcher = Matcher::new(builds);
     let index = Index::load(store.join("save-index.json"));
@@ -467,134 +449,71 @@ pub async fn run(
             }
         }
     }
-    let mut scope: Vec<i64> = games.iter().map(|g| g.rom_id).filter(|id| !held.iter().any(|(held, ..)| held == id)).collect();
-    // Only what changed: those games' saves, and RomM asked about those games alone. A watcher's
-    // sync after one save was written once read, zipped and hashed every save on the device.
+    // Each game's save states, to go up inside its snapshot — see [`banks`]. A sweep's bank is
+    // keyed by the core the game's launch would run, which is what decides whether a state loads
+    // anywhere else; a game whose core nothing names has no bank, and its save goes on alone.
+    let banks = banks(install, &games);
+
+    // Only what changed: those games' saves and states, and RomM asked about those games alone. A
+    // watcher's sync after one save was written once read, zipped and hashed every save on the
+    // device.
     //
-    // Save states go with it, for the games whose own states are among what changed — see
-    // [`changed_states`]. A state written while the window is open would otherwise wait for the next
-    // launch of its game, and the watcher looks over RetroArch's state folder too.
-    let mut states = Report::default();
+    // A state counts as its game changing, the same as a save: the two are one snapshot. A state
+    // written while the window is open would otherwise wait for the next launch of its game, and
+    // the watcher looks over RetroArch's state folder too.
     if let Some(changed) = changed {
-        let touched: HashSet<i64> = threads.iter().filter(|t| t.covers(changed)).map(|t| t.rom_id).collect();
+        let touched: HashSet<i64> = threads
+            .iter()
+            .filter(|t| t.covers(changed) || banks.get(&t.rom_id).is_some_and(|here| here.holds_any(changed)))
+            .map(|t| t.rom_id)
+            .collect();
         threads.retain(|t| touched.contains(&t.rom_id));
-        scope.retain(|id| touched.contains(id));
         // A held game is told of again when its own cards were written, not on every change.
         held.retain(|(.., why)| why.cards.iter().any(|card| changed.iter().any(|path| path.starts_with(card))));
         unmatched.clear();
-        states = changed_states(client, connection, install, store, &games, builds, changed).await;
-        if threads.is_empty() && scope.is_empty() {
+        if threads.is_empty() {
             let mut report = Report { folder: install.saves.clone(), ..Report::default() };
-            report.absorb(states);
             report.held(&held);
             return Ok(report);
         }
     }
     let others = if changed.is_some() { 0 } else { others };
-    let late = |op: &crate::romm::models::SyncOperation| {
-        let (emulator, game, stamp) = sets.get(&op.rom_id)?;
-        standalone::late(*emulator, &game.rom, &game.title, game.rom_id, stamp.as_ref(), op)
-    };
 
-    // RomM 5.5: every save on this device goes through its channel, the same engine a launch uses.
-    // Both paths have to be the one engine, not one each — a save pushed into a slot by a sweep is
-    // outside every channel, and a snapshot's save listed without a slot is not a slot's for a
-    // negotiation to reason about.
-    if has_channels(client, connection).await? {
-        // The sweep's states are not in these jobs: they go through [`states`] as before, since a
-        // sweep has no core named for a game it did not launch, and a bank is one core's. Stage 8's
-        // removal of the slot engine is where the two meet.
-        let (of_channel, keyless) = with_channel_keys(client, connection, store, threads).await;
-        let mut report = Report { folder: install.saves.clone(), ..channels::sync(client, connection, store, of_channel).await? };
-        for name in &unmatched {
-            report.left(None, name, false, NO_GAME.into());
-        }
-        report.unmatched = unmatched;
-        report.notes.extend(notes);
-        report.notes.extend(keyless);
-        if others > 0 {
-            report.notes.push(format!("{others} older copies kept under another core's folder were left as they are"));
-        }
-        report.absorb(states);
-        report.held(&held);
-        return Ok(report);
+    // Every save on this device goes through its channel, the same engine a launch uses — a save
+    // pushed outside a channel is a save the channel engine would never see again.
+    let (of_channel, keyless) = with_channel_keys(client, connection, store, threads, &banks).await;
+    let mut report = Report { folder: install.saves.clone(), ..channels::sync(client, connection, store, of_channel).await? };
+    for name in &unmatched {
+        report.left(None, name, false, NO_GAME.into());
     }
-
-    match session::sync(client, connection, store, threads, &scope, Vec::new(), &late).await? {
-        Outcome::Done(report) => {
-            let mut report = *report;
-            report.folder = install.saves.clone();
-            for name in &unmatched {
-                report.left(None, name, false, NO_GAME.into());
-            }
-            report.unmatched = unmatched;
-            report.notes.extend(notes);
-            if !report.homeless.is_empty() {
-                let more = report.homeless.len().saturating_sub(3);
-                let named = report.homeless.iter().take(3).cloned().collect::<Vec<_>>().join(", ");
-                let tail = if more > 0 { format!(" and {more} more") } else { String::new() };
-                report.notes.push(format!("RomM has saves this device has nowhere to put yet: {named}{tail}"));
-            }
-            if others > 0 {
-                report.notes.push(format!("{others} older copies kept under another core's folder were left as they are"));
-            }
-            report.absorb(states);
-            report.held(&held);
-            Ok(report)
-        }
-        Outcome::Unsupported(why) => {
-            let mut report = sweep(client, connection, install, builds, store, changed).await?;
-            report.notes.push(format!("synced without a RomM sync session: {why}"));
-            report.absorb(states);
-            report.held(&held);
-            Ok(report)
-        }
+    report.unmatched = unmatched;
+    report.notes.extend(notes);
+    report.notes.extend(keyless);
+    if others > 0 {
+        report.notes.push(format!("{others} older copies kept under another core's folder were left as they are"));
     }
+    report.held(&held);
+    Ok(report)
 }
 
-/// Sync the save states of the games among `games` that one of `changed` is a state of — what a
-/// [`run`] narrowed to what changed adds to the saves it moves.
+/// Where each game among `games` keeps its save states, keyed by rom — what a sweep sends as the
+/// snapshot's bank.
 ///
-/// Only a narrowed run does this. RomM has no negotiation for states ([`states`]), so each game
-/// costs a request of its own, and asking after every game on the device whenever *Sync now* is
-/// pressed would be hundreds of them for states nothing touched. A watcher's sync knows which game
-/// wrote, so it is one request — and it is the one path that catches a state saved in a game started
-/// outside Deckhand, which no launch of ours brackets.
-async fn changed_states(
-    client: &RommClient,
-    connection: &Connection,
-    install: &Install,
-    store: &Path,
-    games: &[&crate::launch::Plan],
-    builds: &[Build],
-    changed: &[PathBuf],
-) -> Report {
-    let mut report = Report::default();
-    // Nothing among them is a state, which is most changes: no state folder is worked out and no
-    // override config read, for any of the games on the device.
-    let a_state = |path: &PathBuf| path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.to_lowercase().contains(".state"));
-    if !changed.iter().any(a_state) {
-        return report;
-    }
+/// Only a game RetroArch runs has one: the bank is one core's, and the core is what a launch of the
+/// game would run. A standalone emulator's states are not a bank — they are files of their own,
+/// named by the emulator rather than slotted — and go up as they always have.
+fn banks(install: &Install, games: &[&crate::launch::Plan]) -> HashMap<i64, channels::Here> {
+    let mut banks = HashMap::new();
     for game in games {
         let Some(core) = game.emulator.syncs() else { continue };
         let install = install.for_game(&game.rom, core);
         let (Ok(dir), Some(stem)) = (install.game_states_dir(&game.rom, core), game.rom.file_stem().and_then(|s| s.to_str())) else {
             continue;
         };
-        let theirs = |path: &PathBuf| {
-            path.parent() == Some(dir.as_path())
-                && path.file_name().and_then(|n| n.to_str()).is_some_and(|name| states::is_slot_of(name, stem))
-        };
-        if !changed.iter().any(theirs) {
-            continue;
-        }
-        let stamp = stamp_of(builds, game.rom_id).or_else(|| game.stamp.clone());
-        let mut run = Run::with_index(client, connection, store, dir.clone(), "state-index.json").stamped(stamp);
-        run.states(&dir, stem, game.rom_id, &states::Core::of(core, &install)).await;
-        report.absorb(run.report);
+        let core = states::Core::of(core, &install).tag().to_string();
+        banks.insert(game.rom_id, channels::Here { dir, stem: stem.to_string(), core });
     }
-    report
+    banks
 }
 
 /// What runs `game`, as [`units`] takes it — None for an emulator whose saves are not synced.
@@ -701,52 +620,10 @@ fn retroarch_thread(rom_id: i64, stamp: Option<Stamp>, save: &LocalSave) -> Thre
     Thread {
         rom_id,
         stamp,
-        slot: session::AUTOSAVE.into(),
         name: file_name(&save.path),
         emulator: save.emulator.clone(),
         place: Place::File(save.path.clone()),
-        shared: false,
     }
-}
-
-/// [`run`] for a RomM without sync sessions: every save against the newest of its name on RomM.
-async fn sweep(
-    client: &RommClient,
-    connection: &Connection,
-    install: &Install,
-    builds: &[Build],
-    store: &Path,
-    changed: Option<&[PathBuf]>,
-) -> Result<Report, String> {
-    let saves: Vec<LocalSave> = install.saves().into_iter().filter(|s| changed.is_none_or(|c| c.contains(&s.path))).collect();
-    let mut run = Run::new(client, connection, store, install.saves.clone());
-    if saves.is_empty() {
-        return Ok(run.finish().await);
-    }
-
-    let mut server: HashMap<i64, Vec<SaveAsset>> = HashMap::new();
-    for save in client
-        .fetch_saves(connection, None)
-        .await
-        .map_err(|e| format!("Could not read the saves on RomM: {}", describe(&e)))?
-    {
-        if let Some(rom_id) = save.rom_id {
-            server.entry(rom_id).or_default().push(save);
-        }
-    }
-
-    let matcher = Matcher::new(builds);
-    for save in &saves {
-        let Match::One(rom_id) = rom_of(&matcher, &run.index, save) else {
-            let name = file_name(&save.path);
-            run.report.left(None, &name, false, NO_GAME.into());
-            run.report.unmatched.push(name);
-            continue;
-        };
-        run.stamp = matcher.stamp(rom_id);
-        run.save(save, rom_id, server.get(&rom_id).map(Vec::as_slice).unwrap_or_default()).await;
-    }
-    Ok(run.finish().await)
 }
 
 /// Sync the save of one game — the one whose content file is `rom`, run by `core` when the caller
@@ -765,11 +642,10 @@ pub async fn sync_game(
     store: &Path,
     rom: &Path,
     core: Option<&str>,
-    plays: Vec<PlaySession>,
 ) -> Result<Report, String> {
     let rom_id = find_rom(builds, rom)?;
     let system = builds.iter().find(|b| b.rom_id == rom_id).map(|b| b.system_id.clone()).unwrap_or_default();
-    sync_rom(client, connection, install, store, rom, &system, core, rom_id, stamp_of(builds, rom_id).as_ref(), plays).await
+    sync_rom(client, connection, install, store, rom, &system, core, rom_id, stamp_of(builds, rom_id).as_ref()).await
 }
 
 /// Whether RomM still holds, under `rom_id`, the game `is` recognises — asked of RomM itself before a
@@ -809,9 +685,10 @@ pub fn find_rom(builds: &[Build], rom: &Path) -> Result<i64, String> {
 /// a game kept in a folder of its own, or one whose title two systems share, into "not in the
 /// library".
 ///
-/// The save goes through a sync session where RomM holds them ([`session`]), closing it with `plays`
-/// — the play session a launch just ended — and the way before that where RomM does not. `system`
-/// is the game's, ES-DE's name or RomM's: what tells sigil which console's saves these are.
+/// The save goes up as a moment of the game's playthrough, with its save states as that moment's
+/// bank ([`channels`]). It opens no RomM sync session, so the play session a launch just ended is
+/// the caller's to post. `system` is the game's, ES-DE's name or RomM's: what tells sigil which
+/// console's saves these are.
 #[allow(clippy::too_many_arguments)]
 pub async fn sync_rom(
     client: &RommClient,
@@ -823,9 +700,8 @@ pub async fn sync_rom(
     core: Option<&str>,
     rom_id: i64,
     stamp: Option<&Stamp>,
-    plays: Vec<PlaySession>,
 ) -> Result<Report, String> {
-    let _one_at_a_time = session::exclusive(store).await?;
+    let _one_at_a_time = threads::exclusive(store).await?;
     // The game's overrides, if its core has any, decide where its saves and states are.
     let install = &install.for_game(rom, core);
     let name = file_name(rom);
@@ -848,94 +724,71 @@ pub async fn sync_rom(
             (launched(&saves).map(|save| retroarch_thread(rom_id, stamp.cloned(), save)).into_iter().collect(), folder.to_path_buf())
         }
     };
-    let route = save_route(client, connection, rom_id).await?;
+    // Nothing to work on: no save here and nowhere to put one. Worth saying, because the usual
+    // cause is fixable — see the note below.
+    let nowhere = threads.is_empty() && saves.existing.is_empty() && saves.target.is_none();
+    let key = save_route(client, connection, rom_id).await?;
     // A snapshot is a save and a bank at one moment, so the states go up with the save rather than
-    // after it. Where the state folder cannot be worked out there is no bank to send, and the
-    // note below says so for the slot engine as much as for this one.
-    let bank = route.and(install.game_states_dir(rom, core).ok()).and_then(|dir| {
+    // after it. Where the state folder cannot be worked out there is no bank to send, and the note
+    // below says so.
+    let bank = install.game_states_dir(rom, core).ok().and_then(|dir| {
         let stem = rom.file_stem().and_then(|s| s.to_str())?;
         Some(channels::Here { dir, stem: stem.to_string(), core: states::Core::of(core, install).tag().to_string() })
     });
-    let mut report = match route {
-        // RomM 5.5: the game's save is a channel's newest snapshot — see [`channels`].
-        Some(key) => {
-            let of_channel = threads
-                .into_iter()
-                .map(|thread| channels::Job { thread, key, states: bank.clone() })
-                .collect();
-            Report { folder: folder.clone(), ..channels::sync(client, connection, store, of_channel).await? }
-        }
-        None => match session::sync(client, connection, store, threads, &[rom_id], plays, &|_| None).await? {
-            Outcome::Done(report) => Report { folder: folder.clone(), ..*report },
-            Outcome::Unsupported(why) => {
-                let mut report = legacy_rom(client, connection, store, &folder, &saves, rom_id, stamp).await?;
-                report.notes.push(format!("synced without a RomM sync session: {why}"));
-                report
-            }
-        },
-    };
+    // The game's save is a channel's newest snapshot — see [`channels`].
+    let of_channel = threads.into_iter().map(|thread| channels::Job { thread, key, states: bank.clone() }).collect();
+    let mut report = Report { folder: folder.clone(), ..channels::sync(client, connection, store, of_channel).await? };
     report.notes.extend(notes);
-    if saves.existing.is_empty() && saves.target.is_none() && !std::mem::take(&mut report.homeless).is_empty() {
+    if nowhere {
         report.notes.push(format!(
             "{name} has no save here yet, and RetroArch files saves by core — without knowing which core \
-             runs it there is nowhere to put the one RomM has"
+             runs it there is nowhere to put the playthrough's"
         ));
     }
 
-    // Its save states, beside — see [`states`]. Tagged with the core, which is what decides whether
-    // a state loads anywhere else.
-    //
-    // Not on a server with channels: there the states went up *inside* the snapshot, as its bank,
-    // and running the slot engine over them as well would file every one of them a second time
-    // under its own name. The two engines keep their own indexes, so neither would be wrong — only
-    // RomM would hold each state twice until stage 8 takes the old names away.
-    match (install.game_states_dir(rom, core), rom.file_stem().and_then(|s| s.to_str())) {
-        _ if bank.is_some() => {}
-        (Ok(dir), Some(stem)) => {
-            let mut states = Run::with_index(client, connection, store, dir.clone(), "state-index.json").stamped(stamp.cloned());
-            states.states(&dir, stem, rom_id, &states::Core::of(core, install)).await;
-            report.absorb(states.report);
-        }
-        (Err(why), _) => report.notes.push(format!("{name}'s save states are not synced: {why}")),
-        (_, None) => {}
+    // The states went up inside the snapshot, as its bank. Where the state folder could not be
+    // worked out there was no bank to send, and that is said here rather than passing in silence.
+    if bank.is_none()
+        && let Err(why) = install.game_states_dir(rom, core)
+    {
+        report.notes.push(format!("{name}'s save states are not synced: {why}"));
     }
     Ok(report)
 }
 
-/// Which engine this RomM's saves go through, and the channel key for the game `rom_id` when it is
-/// the channel engine.
+/// The channel a game's save goes through, as the key RomM files it by.
 ///
-/// `Some(key)` is RomM 5.5 or later, where a game's save is a channel's newest snapshot. `None` is
-/// a server before that, which keeps the slot engine — step 8 of the save-channels work retires it,
-/// and until then a 5.4 server syncs exactly as it did.
+/// Save sync needs RomM 5.5 or later, where a game's save is a channel's newest snapshot. A server
+/// before that has no channels at all, and there is no second engine behind this one any more: the
+/// sync fails, saying so, and nothing on this device is touched.
 ///
 /// The key is the game's as RomM files it: one of its files, chosen by RomM's own rule, or the game
 /// itself for a physical one — see [`crate::romm::models::RomDetail::channel_key`]. A game RomM
 /// holds no file for and does not call physical has nowhere to hang a channel, which is a failure
-/// rather than a reason to fall back: the slot engine would write a save outside every channel, and
-/// the channel engine would never see it.
+/// too: there is nothing left to write such a save to.
 ///
 /// One `GET /api/roms/{id}` per sync, which a launch can afford. A whole-device sweep cannot — it
-/// would be one per game — so it still goes through the slot engine; it joins this one by taking
-/// the channel from [`channels::Agreed`] where a game has synced before, and asking only for the
-/// games that have not.
-async fn save_route(client: &RommClient, conn: &Connection, rom_id: i64) -> Result<Option<ChannelKey>, String> {
-    if !has_channels(client, conn).await? {
-        return Ok(None);
-    }
+/// would be one per game — so it takes the channel from [`channels::Agreed`] where a game has
+/// synced before, and asks only about the games that have not; see [`with_channel_keys`].
+async fn save_route(client: &RommClient, conn: &Connection, rom_id: i64) -> Result<ChannelKey, String> {
+    needs_channels(client, conn).await?;
     channel_key_of(client, conn, rom_id)
         .await?
-        .map(Some)
         .ok_or_else(|| "RomM holds no file of this game for its save channel to hang off".to_string())
 }
 
-/// Whether this RomM has save channels, from the one block that says so.
-async fn has_channels(client: &RommClient, conn: &Connection) -> Result<bool, String> {
-    client
+/// What a sync says when RomM is too old for save channels.
+pub const NEEDS_5_5: &str =
+    "Save sync needs RomM 5.5 or later, where a game's saves are a playthrough's. This server has no \
+     save channels, so nothing was sent or changed here.";
+
+/// That this RomM has save channels, from the one block that says so — the gate every sync passes.
+async fn needs_channels(client: &RommClient, conn: &Connection) -> Result<(), String> {
+    let sync = client
         .save_sync(conn)
         .await
-        .map(|sync| sync.is_some())
-        .map_err(|e| format!("Could not ask RomM what its save sync can do: {}", describe(&e)))
+        .map_err(|e| format!("Could not ask RomM what its save sync can do: {}", describe(&e)))?;
+    sync.map(|_| ()).ok_or_else(|| NEEDS_5_5.to_string())
 }
 
 /// The channel key for one game, asked of RomM. None for a game RomM holds no file of and does not
@@ -960,6 +813,7 @@ async fn with_channel_keys(
     conn: &Connection,
     store: &Path,
     threads: Vec<Thread>,
+    banks: &HashMap<i64, channels::Here>,
 ) -> (Vec<channels::Job>, Vec<String>) {
     use futures::StreamExt;
 
@@ -992,9 +846,10 @@ async fn with_channel_keys(
     let mut of_channel = Vec::with_capacity(threads.len());
     for thread in threads {
         match known.get(&thread.rom_id) {
-            // No bank: a sweep does not know which core a game it did not launch runs under, and
-            // a bank is one core's.
-            Some(key) => of_channel.push(channels::Job { thread, key: *key, states: None }),
+            Some(key) => {
+                let states = banks.get(&thread.rom_id).cloned();
+                of_channel.push(channels::Job { thread, key: *key, states });
+            }
             // Its game has a note above already; the save stays as it is rather than going up
             // outside every channel.
             None => continue,
@@ -1013,63 +868,6 @@ fn launched(saves: &GameSaves) -> Option<&LocalSave> {
         .or(target)
 }
 
-/// [`sync_rom`]'s save for a RomM without sync sessions: each copy against the newest of its name.
-async fn legacy_rom(
-    client: &RommClient,
-    connection: &Connection,
-    store: &Path,
-    folder: &Path,
-    saves: &GameSaves,
-    rom_id: i64,
-    stamp: Option<&Stamp>,
-) -> Result<Report, String> {
-    let mut run = Run::new(client, connection, store, folder.to_path_buf()).stamped(stamp.cloned());
-    let server: Vec<SaveAsset> = client
-        .fetch_saves(connection, Some(rom_id))
-        .await
-        .map_err(|e| format!("Could not read the saves on RomM: {}", describe(&e)))?
-        .into_iter()
-        .filter(|s| s.rom_id.is_none_or(|id| id == rom_id))
-        .collect();
-    for save in &saves.existing {
-        run.save(save, rom_id, &server).await;
-    }
-    if saves.existing.is_empty()
-        && let Some(target) = &saves.target
-    {
-        run.fetch_new(target, rom_id, &server).await;
-    }
-    if saves.existing.is_empty() && saves.target.is_none() && !server.is_empty() {
-        run.report.homeless.push(String::new());
-    }
-    Ok(run.finish().await)
-}
-
-/// What one save needs, from what each side has done since they last agreed.
-#[derive(Debug, PartialEq, Eq)]
-enum Plan {
-    InSync,
-    Push,
-    Pull,
-    Conflict,
-}
-
-/// `hash` is the local content's; `last` what both sides last held; `server` the id of the newest
-/// save RomM has under this save's name.
-///
-/// A save never seen before has "changed" locally, so it is pushed — or, when RomM has one too, it
-/// is a conflict, which [`Run::settle`] resolves without a transfer when the two are the same.
-fn plan(hash: &str, last: Option<&Entry>, server: Option<i64>) -> Plan {
-    let local_changed = last.is_none_or(|e| e.hash != hash);
-    let server_changed = server.is_some_and(|id| last.is_none_or(|e| e.save_id != id));
-    match (local_changed, server_changed) {
-        (false, false) => Plan::InSync,
-        (true, false) => Plan::Push,
-        (false, true) => Plan::Pull,
-        (true, true) => Plan::Conflict,
-    }
-}
-
 /// One run's state: the connection, the index it updates, and the report it fills.
 struct Run<'a> {
     client: &'a RommClient,
@@ -1077,19 +875,12 @@ struct Run<'a> {
     index: Index,
     backups: PathBuf,
     report: Report,
-    /// RomM saves this run took or agreed on, to acknowledge for this device at the end — see
-    /// [`device`].
-    acks: Vec<i64>,
     /// Which rom the game whose saves these are is — see [`Entry::follows`]. None in a run over
     /// several games' that has not been told.
     stamp: Option<Stamp>,
 }
 
 impl<'a> Run<'a> {
-    fn new(client: &'a RommClient, connection: &'a Connection, store: &Path, folder: PathBuf) -> Self {
-        Self::with_index(client, connection, store, folder, "save-index.json")
-    }
-
     /// A run over its own index — states keep theirs apart from saves', since a slot and a save
     /// are different files with different histories on RomM.
     fn with_index(client: &'a RommClient, connection: &'a Connection, store: &Path, folder: PathBuf, index: &str) -> Self {
@@ -1099,7 +890,6 @@ impl<'a> Run<'a> {
             index: Index::load(store.join(index)),
             backups: store.join("save-backups"),
             report: Report { folder, ..Default::default() },
-            acks: Vec::new(),
             stamp: None,
         }
     }
@@ -1110,161 +900,10 @@ impl<'a> Run<'a> {
         self
     }
 
-    /// Bring down a save this device has none of, if RomM has one under the name RetroArch will
-    /// look for. Nothing on either side is not news, and is left unsaid.
-    async fn fetch_new(&mut self, target: &LocalSave, rom_id: i64, server: &[SaveAsset]) {
-        let name = file_name(&target.path);
-        let Some(remote) = newest_on_server(server, &target.stem, &name) else { return };
-        if let Some(bytes) = self.download(remote, rom_id, &name).await
-            && self.write(target, rom_id, remote, &bytes, &name)
-        {
-            self.report.down(Some(rom_id), &name, false);
-        }
-    }
-
-    async fn save(&mut self, save: &LocalSave, rom_id: i64, server: &[SaveAsset]) {
-        let name = file_name(&save.path);
-        let local = match fs::read(&save.path) {
-            Ok(bytes) => bytes,
-            Err(e) => return self.report.fail(Some(rom_id), &name, false, e),
-        };
-        let hash = md5_hex(&local);
-        let newest = newest_on_server(server, &save.stem, &name);
-
-        match (plan(&hash, self.index.agreed(&save.path, rom_id, self.stamp.as_ref()), newest.map(|s| s.id)), newest) {
-            (Plan::InSync, _) => {
-                self.reaffirm(&save.path, rom_id);
-                self.report.agreed(Some(rom_id), &name, false);
-            }
-            (Plan::Push, _) => {
-                if self.push(save, rom_id, &name, local, hash).await {
-                    self.report.up(Some(rom_id), &name, false);
-                }
-            }
-            (Plan::Pull, Some(remote)) => {
-                if let Some(bytes) = self.download(remote, rom_id, &name).await
-                    && self.write(save, rom_id, remote, &bytes, &name)
-                {
-                    self.report.down(Some(rom_id), &name, false);
-                }
-            }
-            (Plan::Conflict, Some(remote)) => self.settle(save, rom_id, remote, local, hash, name).await,
-            // `plan` only answers Pull or Conflict when there is a server save.
-            (Plan::Pull | Plan::Conflict, None) => unreachable!("a server change with no server save"),
-        }
-    }
-
-    /// Both sides changed since they last agreed.
-    async fn settle(
-        &mut self,
-        save: &LocalSave,
-        rom_id: i64,
-        remote: &SaveAsset,
-        local: Vec<u8>,
-        hash: String,
-        name: String,
-    ) {
-        let Some(bytes) = self.download(remote, rom_id, &name).await else { return };
-        // The same progress on both sides — a save first seen on this device that another one had
-        // already pushed, say. Agreeing on it costs nothing and moves no data.
-        if md5_hex(&bytes) == hash {
-            if self.remember(save, rom_id, hash, remote.id, &name) {
-                self.report.agreed(Some(rom_id), &name, false);
-                self.acks.push(remote.id);
-            }
-            return;
-        }
-
-        let local_time = fs::metadata(&save.path).and_then(|m| m.modified()).ok();
-        let remote_time = remote.updated_at.as_deref().and_then(names::parse_timestamp);
-        if choose(&name, local_time, remote_time, local.len() as u64).await == Choice::Remote {
-            // The local copy holds progress RomM has never seen, so it is set aside before it goes.
-            let Some(kept) = self.back_up(&save.path, &local, &name) else { return };
-            if self.write(save, rom_id, remote, &bytes, &name) {
-                let said = format!("{name}: kept RomM's copy; this device's is at {}", kept.display());
-                self.report.settled(Some(rom_id), &name, false, false, Some(kept), said);
-            }
-        } else if self.push(save, rom_id, &name, local, hash).await {
-            self.report.settled(Some(rom_id), &name, false, true, None, format!("{name}: kept this device's copy; RomM keeps the other"));
-        }
-    }
-
-    async fn push(&mut self, save: &LocalSave, rom_id: i64, name: &str, bytes: Vec<u8>, hash: String) -> bool {
-        match self.client.upload_save(self.connection, rom_id, &save.emulator, name, bytes).await {
-            Ok(Some(created)) => self.remember(save, rom_id, hash, created.id, name),
-            Ok(None) => {
-                self.report.put_off(Some(rom_id), name, false);
-                false
-            }
-            Err(e) => {
-                self.report.fail(Some(rom_id), name, false, describe(&e));
-                false
-            }
-        }
-    }
-
-    async fn download(&mut self, remote: &SaveAsset, rom_id: i64, name: &str) -> Option<Vec<u8>> {
-        match self.client.download_save(self.connection, remote).await {
-            Ok(bytes) => Some(bytes),
-            Err(e) => {
-                self.report.fail(Some(rom_id), name, false, describe(&e));
-                None
-            }
-        }
-    }
-
-    /// Put `bytes` — `remote`'s content — in place of the local save.
-    ///
-    /// Written beside it and renamed over it, so a run cut short leaves the old save whole rather
-    /// than half of the new one. The file then takes RomM's time rather than now, so a later
-    /// conflict weighs when the progress was made, not when it was copied here.
-    fn write(&mut self, save: &LocalSave, rom_id: i64, remote: &SaveAsset, bytes: &[u8], name: &str) -> bool {
-        if let Err(e) = write_atomic(&save.path, bytes) {
-            self.report.fail(Some(rom_id), name, false, e);
-            return false;
-        }
-        if let Some(time) = remote.updated_at.as_deref().and_then(names::parse_timestamp)
-            && let Ok(file) = fs::File::options().write(true).open(&save.path)
-        {
-            let _ = file.set_modified(time);
-        }
-        let ok = self.remember(save, rom_id, md5_hex(bytes), remote.id, name);
-        if ok {
-            self.acks.push(remote.id);
-            self.report.written.push(save.path.clone());
-        }
-        ok
-    }
-
-    /// Tell RomM this device holds the saves this run took — what lets its next push through. A
-    /// failed acknowledgement costs at most one deferred push, and is tried again next time.
-    async fn finish(mut self) -> Report {
-        if let Some(device) = self.connection.device_id.clone() {
-            self.acks.sort_unstable();
-            self.acks.dedup();
-            for id in std::mem::take(&mut self.acks) {
-                let _ = self.client.confirm_downloaded(self.connection, id, &device, None).await;
-            }
-        }
-        session::prune_backups(&self.backups);
-        self.report
-    }
-
-    fn remember(&mut self, save: &LocalSave, rom_id: i64, hash: String, save_id: i64, name: &str) -> bool {
-        let device = self.connection.device_id.clone();
-        match self.index.set(&save.path, Entry { rom_id, hash, save_id, stamp: self.stamp.clone(), device, ..Default::default() }) {
-            Ok(()) => true,
-            Err(e) => {
-                self.report.fail(Some(rom_id), name, false, format!("synced, but could not record it ({e})"));
-                false
-            }
-        }
-    }
-
     /// The agreement on `key` this run has just found still holds, brought up to date: the device it
     /// is for ([`Entry::device`]), and the rom's stamp where it has none. What lets the Saves page
-    /// count an entry written before either was kept ([`Entry::held_as`]), which a save nobody
-    /// touches would otherwise never be again.
+    /// count an entry written before either was kept, which a save nobody touches would otherwise
+    /// never be again.
     ///
     /// Nothing else changes, and the index is written only when this does. Not news when that write
     /// fails: the sync stands, and the next one tries again.
@@ -1279,10 +918,10 @@ impl<'a> Run<'a> {
     }
 
     /// Copy a save that is about to be overwritten into the backups folder — see
-    /// [`session::back_up`], which names the copies so they sort by when they were made and never
+    /// [`threads::back_up`], which names the copies so they sort by when they were made and never
     /// writes over one already there.
     fn back_up(&mut self, path: &Path, bytes: &[u8], name: &str) -> Option<PathBuf> {
-        match session::back_up(&self.backups, name, bytes) {
+        match threads::back_up(&self.backups, name, bytes) {
             Ok(kept) => Some(kept),
             Err(e) => {
                 // Without the copy the overwrite would lose the only one, so it does not happen.
@@ -1291,14 +930,6 @@ impl<'a> Run<'a> {
             }
         }
     }
-}
-
-/// The newest save RomM holds under the name of the local file `name` (stem `stem`).
-fn newest_on_server<'a>(server: &'a [SaveAsset], stem: &str, name: &str) -> Option<&'a SaveAsset> {
-    server
-        .iter()
-        .filter(|s| names::local_name(&names::canonical(&s.file_name), stem).eq_ignore_ascii_case(name))
-        .max_by_key(|s| (s.updated_at.as_deref().and_then(names::parse_timestamp), s.id))
 }
 
 /// Which game a save belongs to, by its name against every build's file name.
@@ -1431,32 +1062,6 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::stub_server;
-
-    fn entry(hash: &str, save_id: i64) -> Entry {
-        Entry { rom_id: 1, hash: hash.into(), save_id, ..Default::default() }
-    }
-
-    #[test]
-    fn each_side_changing_alone_moves_the_save_toward_the_other() {
-        let last = entry("aaa", 10);
-        assert_eq!(plan("aaa", Some(&last), Some(10)), Plan::InSync);
-        assert_eq!(plan("bbb", Some(&last), Some(10)), Plan::Push);
-        assert_eq!(plan("aaa", Some(&last), Some(11)), Plan::Pull);
-        assert_eq!(plan("bbb", Some(&last), Some(11)), Plan::Conflict);
-    }
-
-    #[test]
-    fn a_save_seen_for_the_first_time_is_pushed_unless_romm_has_one_too() {
-        assert_eq!(plan("aaa", None, None), Plan::Push);
-        assert_eq!(plan("aaa", None, Some(10)), Plan::Conflict);
-    }
-
-    #[test]
-    fn a_save_deleted_from_romm_is_not_pushed_back_unless_it_changes() {
-        // Deleting a save on the server is a choice; re-uploading it unasked would undo it.
-        assert_eq!(plan("aaa", Some(&entry("aaa", 10)), None), Plan::InSync);
-        assert_eq!(plan("bbb", Some(&entry("aaa", 10)), None), Plan::Push);
-    }
 
     #[test]
     fn a_save_only_named_finds_its_game_by_the_librarys_stems() {
@@ -1643,8 +1248,7 @@ mod tests {
         async fn launch(&self, host: String, rom: &str, core: Option<&str>) -> Result<Report, String> {
             let install = retroarch::read(&self.root.join("ra/retroarch.cfg")).unwrap();
             let rom = self.root.join("roms").join(rom);
-            sync_game(&RommClient::new().unwrap(), &connection(host), &install, &chrono(), &self.store(), &rom, core, Vec::new())
-                .await
+            sync_game(&RommClient::new().unwrap(), &connection(host), &install, &chrono(), &self.store(), &rom, core).await
         }
 
         fn save(&self, name: &str, contents: &str) -> PathBuf {
@@ -1683,66 +1287,14 @@ mod tests {
         vec![build(1, CHRONO, "snes")]
     }
 
-    fn server_save(id: i64, stamp: &str, iso: &str) -> String {
-        serde_json::json!({
-            "id": id,
-            "rom_id": 1,
-            "file_name": format!("{CHRONO} [{stamp}].srm"),
-            "emulator": "snes9x",
-            "updated_at": iso,
-            "download_path": format!("/api/raw/assets/saves/{id}.srm"),
-        })
-        .to_string()
-    }
-
-    #[tokio::test]
-    async fn a_new_save_is_pushed_and_the_next_run_finds_it_in_sync() {
-        let device = Device::new("push");
-        device.save(&format!("{CHRONO}.srm"), "progress");
-        let created = server_save(10, "2026-06-29_13-48-43", "2026-06-29T13:48:43Z");
-
-        let (host, requests) = stub_server::start_recording(vec![
-            ("GET /api/saves", 200, "[]".into()),
-            ("POST /api/saves", 201, created.clone()),
-        ])
-        .await;
-        let report = device.sync(host, &chrono()).await;
-        assert_eq!(report.pushed, vec![format!("{CHRONO}.srm")], "{report:?}");
-        let sent = Event { rom_id: Some(1), name: format!("{CHRONO}.srm"), state: false, happened: Happened::Up };
-        assert_eq!(report.events, vec![sent], "what the page lists, by game");
-        let upload = requests.lock().unwrap().iter().find(|r| r.starts_with("POST")).cloned().unwrap();
-        assert!(upload.contains("rom_id=1") && upload.contains("slot=autosave"), "{upload}");
-
-        // RomM now lists what was uploaded, under its own history name.
-        let host = stub_server::start(vec![("GET /api/saves", 200, format!("[{created}]"))]).await;
-        let report = device.sync(host, &chrono()).await;
-        assert_eq!(report.in_sync, 1, "{report:?}");
-        assert!(report.pushed.is_empty() && report.pulled.is_empty(), "{report:?}");
-        assert_eq!(report.events.iter().map(|e| (e.rom_id, &e.happened)).collect::<Vec<_>>(), [(Some(1), &Happened::InSync)]);
-    }
-
-    #[tokio::test]
-    async fn a_sync_for_what_changed_moves_only_that_game_s_save() {
-        let device = Device::new("narrow");
-        let chrono = device.save(&format!("{CHRONO}.srm"), "progress");
-        device.save("Secret of Mana (USA).srm", "other progress");
-        let builds = vec![build(1, CHRONO, "snes"), build(2, "Secret of Mana (USA)", "snes")];
-        let created = server_save(10, "2026-06-29_13-48-43", "2026-06-29T13:48:43Z");
-        let (host, requests) = stub_server::start_recording(vec![
-            ("GET /api/saves", 200, "[]".into()),
-            ("POST /api/saves", 201, created),
-        ])
-        .await;
-        let report = device.sync_changed(host, &builds, Some(&[chrono])).await;
-        assert_eq!(report.pushed, vec![format!("{CHRONO}.srm")], "only the save that changed: {report:?}");
-        assert_eq!(requests.lock().unwrap().iter().filter(|r| r.starts_with("POST")).count(), 1);
-    }
-
     #[tokio::test]
     async fn a_sync_for_what_changed_takes_up_a_save_state_written_since() {
         // A game started from ES-DE without the hooks, which saved a state while the window sat
-        // open: no launch of ours brackets it, so the watcher's sync is what has to carry it.
-        let device = Device::sorted("changed-state");
+        // open: no launch of ours brackets it, so the watcher's sync is what has to carry it. Its
+        // save file never changed, so only the bank says this game has anything to send.
+        let server = crate::fake_romm::FakeRomm::start().await;
+        let device = Device::new("changed-state");
+        device.save(&format!("{CHRONO}.srm"), "progress");
         let roms = device.root.join("roms/snes");
         fs::create_dir_all(&roms).unwrap();
         fs::write(roms.join(format!("{CHRONO}.sfc")), "rom").unwrap();
@@ -1750,15 +1302,6 @@ mod tests {
         let state = roms.join(format!("{CHRONO}.state"));
         fs::write(&state, "a state saved outside Deckhand").unwrap();
 
-        let created = serde_json::json!({
-            "id": 70, "rom_id": 1, "file_name": "created", "emulator": "snes9x",
-            "updated_at": "2026-07-02T10:00:00Z", "download_path": "/api/raw/assets/states/70.state",
-        });
-        let (host, requests) = stub_server::start_recording(vec![
-            ("GET /api/states", 200, "[]".into()),
-            ("POST /api/states", 201, created.to_string()),
-        ])
-        .await;
         let install = retroarch::read(&device.root.join("ra/retroarch.cfg")).unwrap();
         let plan = crate::launch::Plan {
             rom_id: 1,
@@ -1773,7 +1316,7 @@ mod tests {
         };
         let report = run(
             &RommClient::new().unwrap(),
-            &connection(host),
+            &as_device(server.host.clone(), "changed-state"),
             &install,
             &chrono(),
             &device.store(),
@@ -1783,161 +1326,15 @@ mod tests {
         .await
         .unwrap();
 
-        assert_eq!(report.pushed, vec![format!("{CHRONO}.state")], "{report:?}");
-        let lines = requests.lock().unwrap().clone();
-        assert!(lines.iter().any(|l| l.starts_with("POST /api/states?")), "{lines:?}");
-        // The game's save is untouched: a state changing is not its save changing.
-        assert!(!lines.iter().any(|l| l.starts_with("POST /api/saves")), "{lines:?}");
-    }
-
-    #[tokio::test]
-    async fn a_save_found_in_sync_records_the_device_and_stamp_it_was_written_without() {
-        let device = Device::new("reaffirm");
-        let path = device.save(&format!("{CHRONO}.srm"), "progress");
-        let before_stamps = Entry { rom_id: 1, hash: md5_hex(b"progress"), save_id: 10, ..Default::default() };
-        Index::load(device.store().join("save-index.json")).set(&path, before_stamps.clone()).unwrap();
-        let stamp = stamp_of(&chrono(), 1);
-        assert_eq!((before_stamps.device.as_deref(), before_stamps.stamp.as_ref()), (None, None), "nothing says whose it is yet");
-
-        let host = stub_server::start(vec![("GET /api/saves", 200, format!("[{}]", server_save(10, "2026-06-29_13-48-43", "2026-06-29T13:48:43Z")))]).await;
-        let install = retroarch::read(&device.root.join("ra/retroarch.cfg")).unwrap();
-        let conn = Connection { device_id: Some("d-1".into()), ..connection(host) };
-        let report = run(&RommClient::new().unwrap(), &conn, &install, &chrono(), &device.store(), &[], None).await.unwrap();
-        assert_eq!(report.in_sync, 1, "{report:?}");
-
-        let entry = Index::load(device.store().join("save-index.json")).get(&path).cloned().unwrap();
-        assert_eq!(entry, Entry { device: Some("d-1".into()), stamp: stamp.clone(), ..before_stamps }, "nothing else changes");
-        assert_eq!((entry.device.as_deref(), entry.stamp), (Some("d-1"), stamp), "named for this RomM and this row");
-    }
-
-    #[tokio::test]
-    async fn a_registered_device_acknowledges_what_it_pulls_and_names_itself_on_a_push() {
-        let device = Device::new("ack");
-        let path = device.save(&format!("{CHRONO}.srm"), "old progress");
-        Index::load(device.store().join("save-index.json"))
-            .set(&path, Entry { rom_id: 1, hash: md5_hex(b"old progress"), save_id: 10, ..Default::default() })
-            .unwrap();
-        let (host, requests) = stub_server::start_recording(vec![
-            ("GET /api/saves", 200, format!("[{}]", server_save(11, "2026-07-01_10-00-00", "2026-07-01T10:00:00Z"))),
-            ("GET /api/raw/assets/saves/11.srm", 200, "new progress".into()),
-            ("POST /api/saves/11/downloaded", 200, "{}".into()),
-        ])
-        .await;
-        let install = retroarch::read(&device.root.join("ra/retroarch.cfg")).unwrap();
-        let conn = Connection { device_id: Some("d-1".into()), ..connection(host) };
-        let report = run(&RommClient::new().unwrap(), &conn, &install, &chrono(), &device.store(), &[], None).await.unwrap();
-        assert_eq!(report.pulled.len(), 1, "{report:?}");
-        assert!(requests.lock().unwrap().iter().any(|l| l.starts_with("POST /api/saves/11/downloaded")), "the pull is acknowledged");
-
-        // Changed here now: the push says which device it is.
-        fs::write(&path, "played after").unwrap();
-        let (host, requests) = stub_server::start_recording(vec![
-            ("GET /api/saves", 200, format!("[{}]", server_save(11, "2026-07-01_10-00-00", "2026-07-01T10:00:00Z"))),
-            ("POST /api/saves", 201, server_save(12, "2026-07-02_10-00-00", "2026-07-02T10:00:00Z")),
-        ])
-        .await;
-        let conn = Connection { device_id: Some("d-1".into()), ..connection(host) };
-        let report = run(&RommClient::new().unwrap(), &conn, &install, &chrono(), &device.store(), &[], None).await.unwrap();
-        assert_eq!(report.pushed.len(), 1, "{report:?}");
-        let upload = requests.lock().unwrap().iter().find(|l| l.starts_with("POST /api/saves?")).cloned().unwrap();
-        assert!(upload.contains("device_id=d-1"), "{upload}");
-    }
-
-    #[tokio::test]
-    async fn a_save_changed_only_on_romm_is_pulled_over_the_local_one() {
-        let device = Device::new("pull");
-        let path = device.save(&format!("{CHRONO}.srm"), "old progress");
-        Index::load(device.store().join("save-index.json"))
-            .set(&path, Entry { rom_id: 1, hash: md5_hex(b"old progress"), save_id: 10, ..Default::default() })
-            .unwrap();
-
-        let saves = format!(
-            "[{},{}]",
-            server_save(10, "2026-06-29_13-48-43", "2026-06-29T13:48:43Z"),
-            server_save(11, "2026-07-01_10-00-00", "2026-07-01T10:00:00Z"),
+        // One snapshot, carrying the game's save and the state in its bank: a moment is both.
+        assert_eq!(report.pushed, vec![format!("{CHRONO}.srm")], "{report:?}");
+        assert_eq!(server.current_save(1).as_deref(), Some(b"progress".as_slice()), "{report:?}");
+        let bank = server.current_bank(1);
+        assert_eq!(
+            bank.values().flat_map(|slots| slots.values()).collect::<Vec<_>>(),
+            [b"a state saved outside Deckhand".as_slice()],
+            "the state the window wrote: {bank:?}"
         );
-        let host = stub_server::start(vec![
-            ("GET /api/saves", 200, saves),
-            ("GET /api/raw/assets/saves/11.srm", 200, "new progress".into()),
-        ])
-        .await;
-        let report = device.sync(host, &chrono()).await;
-
-        assert_eq!(report.pulled, vec![format!("{CHRONO}.srm")], "{report:?}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "new progress");
-        assert_eq!(Index::load(device.store().join("save-index.json")).get(&path).unwrap().save_id, 11);
-    }
-
-    #[tokio::test]
-    async fn a_resolver_in_scope_decides_a_conflict_instead_of_the_clocks() {
-        let device = Device::new("asked");
-        let path = device.save(&format!("{CHRONO}.srm"), "played here, long ago");
-        Index::load(device.store().join("save-index.json"))
-            .set(&path, Entry { rom_id: 1, hash: md5_hex(b"what both last had"), save_id: 10, ..Default::default() })
-            .unwrap();
-        let long_ago = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
-        fs::File::options().write(true).open(&path).unwrap().set_modified(long_ago).unwrap();
-        let (host, requests) = stub_server::start_recording(vec![
-            ("GET /api/saves", 200, format!("[{}]", server_save(11, "2026-07-01_10-00-00", "2026-07-01T10:00:00Z"))),
-            ("GET /api/raw/assets/saves/11.srm", 200, "played elsewhere, recently".into()),
-            ("POST /api/saves", 201, server_save(12, "2026-07-02_10-00-00", "2026-07-02T10:00:00Z")),
-        ])
-        .await;
-
-        // RomM's is newer, and the player keeps this device's anyway.
-        let asked = std::sync::Arc::new(std::sync::Mutex::new(None));
-        let seen = asked.clone();
-        let resolver: Resolver = std::sync::Arc::new(move |conflict: Conflict| {
-            *seen.lock().unwrap() = Some(conflict);
-            Box::pin(async { Choice::Local })
-        });
-        let report = with_resolver(resolver, device.sync(host, &chrono())).await;
-
-        let conflict = asked.lock().unwrap().clone().expect("the conflict was put to the resolver");
-        assert_eq!((conflict.name.as_str(), conflict.newer), (format!("{CHRONO}.srm").as_str(), Choice::Remote));
-        assert!(report.conflicts[0].contains("kept this device's"), "{report:?}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "played here, long ago");
-        assert!(requests.lock().unwrap().iter().any(|l| l.starts_with("POST /api/saves?")));
-    }
-
-    #[tokio::test]
-    async fn when_both_changed_the_newer_wins_and_the_local_loser_is_kept() {
-        let device = Device::new("conflict");
-        let path = device.save(&format!("{CHRONO}.srm"), "played here, long ago");
-        Index::load(device.store().join("save-index.json"))
-            .set(&path, Entry { rom_id: 1, hash: md5_hex(b"what both last had"), save_id: 10, ..Default::default() })
-            .unwrap();
-        let long_ago = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
-        fs::File::options().write(true).open(&path).unwrap().set_modified(long_ago).unwrap();
-
-        let host = stub_server::start(vec![
-            ("GET /api/saves", 200, format!("[{}]", server_save(11, "2026-07-01_10-00-00", "2026-07-01T10:00:00Z"))),
-            ("GET /api/raw/assets/saves/11.srm", 200, "played elsewhere, recently".into()),
-        ])
-        .await;
-        let report = device.sync(host, &chrono()).await;
-
-        assert_eq!(report.conflicts.len(), 1, "{report:?}");
-        assert_eq!(fs::read_to_string(&path).unwrap(), "played elsewhere, recently");
-        let kept: Vec<_> = fs::read_dir(device.store().join("save-backups")).unwrap().flatten().collect();
-        assert_eq!(kept.len(), 1);
-        assert_eq!(fs::read_to_string(kept[0].path()).unwrap(), "played here, long ago");
-    }
-
-    #[tokio::test]
-    async fn a_save_first_seen_with_the_same_content_as_romm_is_agreed_without_a_transfer() {
-        let device = Device::new("agree");
-        let path = device.save(&format!("{CHRONO}.srm"), "same progress");
-        let host = stub_server::start(vec![
-            ("GET /api/saves", 200, format!("[{}]", server_save(10, "2026-06-29_13-48-43", "2026-06-29T13:48:43Z"))),
-            ("GET /api/raw/assets/saves/10.srm", 200, "same progress".into()),
-        ])
-        .await;
-        let report = device.sync(host, &chrono()).await;
-
-        assert_eq!(report.in_sync, 1, "{report:?}");
-        assert!(report.conflicts.is_empty() && report.pushed.is_empty(), "{report:?}");
-        assert_eq!(Index::load(device.store().join("save-index.json")).get(&path).unwrap().save_id, 10);
     }
 
     #[tokio::test]
@@ -1952,57 +1349,6 @@ mod tests {
     // --- Around a launch ---------------------------------------------------------------------
 
     #[tokio::test]
-    async fn a_first_launch_brings_romm_s_save_to_where_the_core_will_read_it() {
-        // A device that has never had this save: the launch is what says the game is here.
-        let device = Device::sorted("first-launch");
-        let host = stub_server::start(vec![
-            ("GET /api/saves", 200, format!("[{}]", server_save(11, "2026-07-01_10-00-00", "2026-07-01T10:00:00Z"))),
-            ("GET /api/raw/assets/saves/11.srm", 200, "progress from the other device".into()),
-        ])
-        .await;
-        let report = device.launch(host, &format!("snes/{CHRONO}.sfc"), Some("snes9x")).await.unwrap();
-
-        assert_eq!(report.pulled, vec![format!("{CHRONO}.srm")], "{report:?}");
-        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{CHRONO}.srm"));
-        assert_eq!(fs::read_to_string(&save).unwrap(), "progress from the other device");
-        assert_eq!(Index::load(device.store().join("save-index.json")).get(&save).unwrap().save_id, 11);
-    }
-
-    #[tokio::test]
-    async fn a_first_launch_with_no_core_named_pulls_nothing_and_says_why() {
-        let device = Device::sorted("no-core");
-        let host = stub_server::start(vec![
-            ("GET /api/saves", 200, format!("[{}]", server_save(11, "2026-07-01_10-00-00", "2026-07-01T10:00:00Z"))),
-        ])
-        .await;
-        let report = device.launch(host, &format!("snes/{CHRONO}.sfc"), None).await.unwrap();
-
-        assert!(report.pulled.is_empty(), "{report:?}");
-        assert!(report.notes.iter().any(|n| n.contains("no save here yet")), "{report:?}");
-        assert!(!device.root.join("ra/saves/snes").exists(), "no folder made for a guessed core");
-    }
-
-    #[tokio::test]
-    async fn after_playing_the_launched_game_s_save_is_pushed() {
-        let device = Device::sorted("after");
-        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{CHRONO}.srm"));
-        fs::create_dir_all(save.parent().unwrap()).unwrap();
-        fs::write(&save, "just played").unwrap();
-
-        let (host, requests) = stub_server::start_recording(vec![
-            ("GET /api/saves", 200, "[]".into()),
-            ("POST /api/saves", 201, server_save(12, "2026-07-02_10-00-00", "2026-07-02T10:00:00Z")),
-        ])
-        .await;
-        // No core named: the save the core wrote is found in its folder all the same.
-        let report = device.launch(host, &format!("snes/{CHRONO}.sfc"), None).await.unwrap();
-
-        assert_eq!(report.pushed, vec![format!("{CHRONO}.srm")], "{report:?}");
-        let upload = requests.lock().unwrap().iter().find(|r| r.starts_with("POST")).cloned().unwrap();
-        assert!(upload.contains("emulator=snes9x"), "tagged with the core whose folder it is in: {upload}");
-    }
-
-    #[tokio::test]
     async fn a_launched_game_the_library_does_not_have_is_an_error() {
         let device = Device::sorted("not-in-library");
         let error = device.launch("http://127.0.0.1:9".into(), "snes/Homebrew Thing.sfc", Some("snes9x")).await;
@@ -2011,8 +1357,8 @@ mod tests {
 
     /// What a RomM with save channels answers the heartbeat with. The `SAVE_SYNC` block's presence
     /// is the whole test — RomM 5.5 reports it and nothing before it does — so a stub that serves
-    /// this is a server whose saves go through [`channels`], and one that does not is a server
-    /// whose saves go through the slot engine.
+    /// this is a server a save can be synced to at all, and one that does not is a server every
+    /// sync fails against.
     const CHANNEL_HEARTBEAT: &str =
         r#"{"SYSTEM":{"VERSION":"5.5.2"},"SAVE_SYNC":{"SNAPSHOT_RETENTION":10,"SNAPSHOT_BRANCH_LIFETIME_DAYS":30}}"#;
 
@@ -2055,7 +1401,7 @@ mod tests {
     async fn launch_as(device: &Device, conn: &Connection, core: Option<&str>) -> Result<Report, String> {
         let install = retroarch::read(&device.root.join("ra/retroarch.cfg")).unwrap();
         let rom = device.root.join("roms").join(format!("snes/{CHRONO}.sfc"));
-        sync_game(&RommClient::new().unwrap(), conn, &install, &chrono(), &device.store(), &rom, core, Vec::new()).await
+        sync_game(&RommClient::new().unwrap(), conn, &install, &chrono(), &device.store(), &rom, core).await
     }
 
     #[tokio::test]
@@ -2080,10 +1426,7 @@ mod tests {
         assert_eq!(report.pushed, vec![format!("{CHRONO}.srm")], "{report:?}");
         let asked = requests.lock().unwrap().clone();
         assert!(asked.iter().any(|r| r.starts_with("POST /api/snapshots")), "{asked:?}");
-        assert!(
-            !asked.iter().any(|r| r.starts_with("POST /api/saves")),
-            "the slot engine's upload is not used on a server with channels: {asked:?}"
-        );
+        assert!(!asked.iter().any(|r| r.starts_with("POST /api/saves")), "and never as a row of its own: {asked:?}");
 
         // The agreement is kept against the channel RomM answered with, not against a slot.
         let agreed = channels::Memory::load(device.store().join(channels::MEMORY_FILE));
@@ -2236,10 +1579,7 @@ mod tests {
             "a sweep does not ask after a game whose channel key it already has: {asked:?}"
         );
         assert!(asked.iter().any(|r| r.contains("rom_file_id=7")), "and it keys the listing by it: {asked:?}");
-        assert!(
-            !asked.iter().any(|r| r.starts_with("POST /api/sync/negotiate")),
-            "nor does a sweep fall back to the slot engine on a server with channels: {asked:?}"
-        );
+        assert!(!asked.iter().any(|r| r.starts_with("POST /api/sync/negotiate")), "and asks RomM for no sync session: {asked:?}");
     }
 
     #[tokio::test]
@@ -2674,7 +2014,7 @@ mod tests {
             "the bank names the slot and its hash: {}",
             said[0]
         );
-        // And the slot engine does not file the same state under a name of its own as well.
+        // And nothing files the same state as a row of its own as well.
         assert!(
             !asked.iter().any(|r| r.starts_with("POST /api/states") || r.starts_with("GET /api/states")),
             "the states went up inside the snapshot, not beside it: {asked:?}"

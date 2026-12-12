@@ -327,8 +327,8 @@ async fn game(rom: PathBuf, core: Option<String>, system: Option<String>, stage:
     // An emulator whose saves this build does not sync has none to owe.
     let mut syncable = true;
     let result = match emulator {
-        Emulator::Core(id) => sync::sync_game(client, connection, install, builds, store, &rom, Some(&id), plays.clone()).await,
-        Emulator::RetroArch => sync::sync_game(client, connection, install, builds, store, &rom, core.as_deref(), plays.clone()).await,
+        Emulator::Core(id) => sync::sync_game(client, connection, install, builds, store, &rom, Some(&id)).await,
+        Emulator::RetroArch => sync::sync_game(client, connection, install, builds, store, &rom, core.as_deref()).await,
         Emulator::Other(label) => match sync::standalone::Emulator::for_launch(&system.unwrap_or_default(), &label) {
             None => {
                 syncable = false;
@@ -338,18 +338,17 @@ async fn game(rom: PathBuf, core: Option<String>, system: Option<String>, stage:
                 Ok(rom_id) => {
                     let title = rom.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                     let stamp = sync::stamp_of(builds, rom_id);
-                    sync::standalone::sync(client, connection, store, standalone, &rom, &title, rom_id, stamp.as_ref(), plays.clone()).await
+                    sync::standalone::sync(client, connection, store, standalone, &rom, &title, rom_id, stamp.as_ref()).await
                 }
                 Err(why) => Err(why),
             },
         },
     };
     let saves_owed = syncable && result.as_ref().map_or(true, |r| !r.failed.is_empty());
-    // A play session no sync session took — a RomM without them, a sync that failed — goes on its own.
-    let mut sent = result.as_ref().is_ok_and(|r| r.plays_recorded > 0);
-    if let Some(play) = plays.first()
-        && !sent
-    {
+    // The playtime goes on its own: a save goes up as a playthrough's snapshot now, which opens no
+    // RomM sync session for a play session to close with.
+    let mut sent = false;
+    if let Some(play) = plays.first() {
         match client.post_play_session(connection, play).await {
             Ok(()) => sent = true,
             Err(e) => eprintln!("deckhand post: playtime not recorded on RomM yet: {e}"),
