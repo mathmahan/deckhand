@@ -5,7 +5,7 @@
 //! achievement is named there only by its badge id, so that is what the two are matched by.
 //!
 //! A badge is not an achievement, though: a game can give several achievements the same picture
-//! (Ape Escape: 68 achievements, five earned, eleven sharing those five badges). So a badge only
+//! (one game seen here: 68 achievements, five earned, eleven sharing those five badges). So a badge only
 //! one achievement wears says which one was earned; one shared by several says it only when all of
 //! them or none of them are — in between, the achievement is drawn neither earned nor locked rather
 //! than guessed. The count is RetroAchievements' own, which is exact either way.

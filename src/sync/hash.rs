@@ -1,10 +1,11 @@
 //! Content hashes exactly as RomM computes them, so a save that is the same on both sides is seen to
 //! be the same without moving a byte.
 //!
-//! RomM's sync negotiation (`/api/sync/negotiate`) settles a save as *identical* when the client's
-//! `content_hash` equals the one RomM stored when the save was uploaded — and nothing else about a
-//! save is as cheap or as certain. So the hash sent has to be RomM's to the bit, which is two rules
-//! in `fs_asset_handler.compute_content_hash`:
+//! A snapshot names its save by the `content_hash` RomM stored when that save was uploaded, so a
+//! push that offers the same hash moves no bytes and a channel's history can be searched for
+//! content this device already holds — and nothing else about a save is as cheap or as certain. So
+//! the hash sent has to be RomM's to the bit, which is two rules in
+//! `fs_asset_handler.compute_content_hash`:
 //!
 //! - **A plain file** is the MD5 of its bytes.
 //! - **A zip** — a standalone emulator's save set travels as one — is *not* the MD5 of the archive,

@@ -73,7 +73,7 @@ use threads::{Place, Thread};
 /// A save that changed on both sides since they last agreed, as it is put to whoever decides.
 #[derive(Debug, Clone)]
 pub struct Conflict {
-    /// The save's file name — `Chrono Trigger (USA).srm`, `Chrono Trigger (USA).state2`.
+    /// The save's file name — `Golden Tactics (USA).srm`, `Golden Tactics (USA).state2`.
     pub name: String,
     pub local_time: Option<SystemTime>,
     pub remote_time: Option<SystemTime>,
@@ -226,7 +226,7 @@ pub const NO_GAME: &str = "No game in the library is named for it";
 /// them — for an [`Event`] the run could only name. None for no game, or several.
 pub fn game_of(builds: &[Build], name: &str) -> Option<i64> {
     // The longest stem the name starts with, then a dot: a state's name runs on past the save's
-    // (`.slot2.retroarch.deckhand.state`), and a name can hold dots of its own (`Bros. 3`).
+    // (`.slot2.retroarch.deckhand.state`), and a name can hold dots of its own (`Vol. 3`).
     let name = name.to_lowercase();
     let named = |b: &&Build| name.strip_prefix(&b.stem.to_lowercase()).is_some_and(|rest| rest.starts_with('.'));
     let longest = builds.iter().filter(named).map(|b| b.stem.len()).max()?;
@@ -592,17 +592,61 @@ pub async fn restore_snapshot(
     channel_id: &str,
     snapshot: &crate::romm::models::Snapshot,
 ) -> Result<Report, String> {
+    let job = one_job(client, connection, install, game).await?;
+    channels::restore(client, connection, store, &job, channel_id, snapshot).await
+}
+
+/// Start a playthrough of this game, from the save on this device or from nothing — see
+/// [`channels::begin`].
+pub async fn start_playthrough(
+    client: &RommClient,
+    connection: &Connection,
+    install: Result<&Install, &str>,
+    store: &Path,
+    game: &crate::launch::Plan,
+    label: &str,
+    from: channels::Start,
+) -> Result<Report, String> {
+    let job = one_job(client, connection, install, game).await?;
+    channels::begin(client, connection, store, &job, label, from).await
+}
+
+/// The one job a page's action works on: this game's own save, the channel key it hangs off, and
+/// where its states live.
+/// The one save a playthrough verb works on, out of what this game keeps on this device.
+///
+/// A playthrough holds one save. A game that keeps several separate ones — a memory card with a
+/// folder per slot, say — has no single save to carry into a playthrough, and taking the first of
+/// them would put one slot's progress in the playthrough and leave the rest behind. A sweep leaves
+/// such a game alone and says so (`channels::one_save_each`); so does this, before anything is
+/// made on RomM.
+///
+/// A game's saves as sigil reads them are one thread, however many files they are, which is the
+/// whole point of a unit — so one is taken where it is there, and several only ever means the
+/// separate saves a sweep would leave too.
+fn one_thread(threads: &[Thread]) -> Result<&Thread, String> {
+    match threads {
+        [] => Err("there is no save on this device for this game".to_string()),
+        [only] => Ok(only),
+        several => several
+            .iter()
+            .find(|t| matches!(t.place, Place::Sigil(_)))
+            .ok_or_else(|| channels::SEVERAL_SAVES.to_string()),
+    }
+}
+
+async fn one_job(
+    client: &RommClient,
+    connection: &Connection,
+    install: Result<&Install, &str>,
+    game: &crate::launch::Plan,
+) -> Result<channels::Job, String> {
     let threads = threads_of(install, game)?;
-    // The game's own save, not a sibling's: a snapshot is one file's playthrough, and the thread
-    // that carries the unit is the one the channel engine syncs.
-    let thread = threads
-        .iter()
-        .find(|t| matches!(t.place, Place::Sigil(_)))
-        .or_else(|| threads.first())
-        .ok_or_else(|| "there is no save on this device for this game".to_string())?;
-    let key = channel_key_of(client, connection, thread.rom_id)
-        .await?
-        .ok_or_else(|| "RomM has no file for this game to hang a channel off".to_string())?;
+    let thread = one_thread(&threads)?;
+    // `save_route` rather than the key alone: it is also the gate that says this RomM has save
+    // channels at all, so a server too old to have them is told apart from one that answered 404
+    // for a reason of its own.
+    let key = save_route(client, connection, thread.rom_id).await?;
     // Where this game's states live here, when it keeps them in slots at all. Keyed by the core's
     // `tag`, exactly as a push keys the bank it sends — a bank read under another name would be a
     // different core's as far as the channel is concerned.
@@ -611,8 +655,7 @@ pub async fn restore_snapshot(
         let stem = game.rom.file_stem().and_then(|s| s.to_str())?.to_string();
         Some(channels::Here { dir, stem, core: states::Core::of(core, install).tag().to_string() })
     });
-    let job = channels::Job { thread: thread.clone(), key, states };
-    channels::restore(client, connection, store, &job, channel_id, snapshot).await
+    Ok(channels::Job { thread: thread.clone(), key, states })
 }
 
 /// A RetroArch battery save as a thread of its game's `autosave` slot — the engine before sigil.
@@ -1063,14 +1106,32 @@ mod tests {
     use super::*;
     use crate::stub_server;
 
+    /// A playthrough holds one save, so a game that keeps several separate ones has none to carry
+    /// into one — the same refusal a sweep gives it, before anything is made on RomM.
+    #[test]
+    fn a_playthrough_verb_takes_one_save_and_refuses_a_game_that_keeps_several() {
+        let thread = |name: &str, place: Place| Thread {
+            rom_id: 1,
+            stamp: None,
+            name: name.to_string(),
+            emulator: "pcsx2".into(),
+            place,
+        };
+        let file = |name: &str| thread(name, Place::File(PathBuf::from(name)));
+
+        assert!(one_thread(&[]).unwrap_err().contains("no save on this device"));
+        assert_eq!(one_thread(std::slice::from_ref(&file("a.srm"))).unwrap().name, "a.srm");
+        assert_eq!(one_thread(&[file("a.srm"), file("b.srm")]).unwrap_err(), channels::SEVERAL_SAVES);
+    }
+
     #[test]
     fn a_save_only_named_finds_its_game_by_the_librarys_stems() {
-        let builds = [build(1, "Chrono Trigger (USA)", "snes"), build(2, "Twin", "snes"), build(3, "Twin", "n64"), build(4, "Bros. 3", "nes"), build(5, "Bros", "nes")];
-        assert_eq!(game_of(&builds, "Chrono Trigger (USA).srm"), Some(1));
-        assert_eq!(game_of(&builds, "chrono trigger (usa).slot2.retroarch.deckhand.state"), Some(1), "a state's name, any case");
+        let builds = [build(1, "Golden Tactics (USA)", "snes"), build(2, "Twin", "snes"), build(3, "Twin", "n64"), build(4, "Vol. 3", "nes"), build(5, "Vol", "nes")];
+        assert_eq!(game_of(&builds, "Golden Tactics (USA).srm"), Some(1));
+        assert_eq!(game_of(&builds, "golden tactics (usa).slot2.retroarch.deckhand.state"), Some(1), "a state's name, any case");
         assert_eq!(game_of(&builds, "Twin.srm"), None, "two games named alike: neither");
         assert_eq!(game_of(&builds, "Homebrew Thing.srm"), None);
-        assert_eq!(game_of(&builds, "Bros. 3.srm"), Some(4), "a name with a dot of its own, over a shorter one");
+        assert_eq!(game_of(&builds, "Vol. 3.srm"), Some(4), "a name with a dot of its own, over a shorter one");
     }
 
     fn build(rom_id: i64, stem: &str, system: &str) -> Build {
@@ -1086,11 +1147,11 @@ mod tests {
 
     #[test]
     fn a_save_finds_its_build_by_name_including_a_sibling_build() {
-        let builds = [build(1, "Chrono Trigger (USA)", "snes"), build(2, "Chrono Trigger (Japan)", "snes")];
+        let builds = [build(1, "Golden Tactics (USA)", "snes"), build(2, "Golden Tactics (Japan)", "snes")];
         let matcher = Matcher::new(&builds);
-        assert_eq!(found(&matcher, "Chrono Trigger (USA)", None), Some(1));
-        assert_eq!(found(&matcher, "chrono trigger (japan)", None), Some(2));
-        assert_eq!(found(&matcher, "Secret of Mana (USA)", None), None);
+        assert_eq!(found(&matcher, "Golden Tactics (USA)", None), Some(1));
+        assert_eq!(found(&matcher, "golden tactics (japan)", None), Some(2));
+        assert_eq!(found(&matcher, "Sunken Harbour (USA)", None), None);
     }
 
     const REBUILT: &str = "2026-10-12T19:00:00+00:00";
@@ -1102,7 +1163,7 @@ mod tests {
 
     #[test]
     fn a_save_remembered_under_an_id_a_rebuilt_romm_gave_to_another_game_goes_by_its_name_again() {
-        let builds = [born(1, "Zipang (Japan)", REBUILT), born(12, "Banjo-Kazooie (USA)", REBUILT), born(3, "New Name", BEFORE)];
+        let builds = [born(1, "Zephyr (Japan)", REBUILT), born(12, "Bramble Kingdom (USA)", REBUILT), born(3, "New Name", BEFORE)];
         let matcher = Matcher::new(&builds);
         let dir = std::env::temp_dir().join(format!("deckhand-rom-of-{}", std::process::id()));
         let mut index = Index::load(dir.join("save-index.json"));
@@ -1118,13 +1179,13 @@ mod tests {
             Match::None | Match::Many => None,
         };
 
-        let banjo = Stamp { stem: "Banjo-Kazooie (USA)".into(), born: Some(BEFORE.into()) };
-        index.set(&save("Banjo-Kazooie (USA)").path, remembered(1, Some(banjo))).unwrap();
-        assert_eq!(of(&index, "Banjo-Kazooie (USA)"), Some(12), "not Zipang, which has its number now");
-        index.set(&save("Banjo-Kazooie (USA)").path, remembered(1, None)).unwrap();
-        assert_eq!(of(&index, "Banjo-Kazooie (USA)"), Some(12), "an entry from before stamps goes by the save's name");
-        index.set(&save("Banjo-Kazooie (USA)").path, remembered(12, None)).unwrap();
-        assert_eq!(of(&index, "Banjo-Kazooie (USA)"), Some(12));
+        let bramble = Stamp { stem: "Bramble Kingdom (USA)".into(), born: Some(BEFORE.into()) };
+        index.set(&save("Bramble Kingdom (USA)").path, remembered(1, Some(bramble))).unwrap();
+        assert_eq!(of(&index, "Bramble Kingdom (USA)"), Some(12), "not Zephyr, which has its number now");
+        index.set(&save("Bramble Kingdom (USA)").path, remembered(1, None)).unwrap();
+        assert_eq!(of(&index, "Bramble Kingdom (USA)"), Some(12), "an entry from before stamps goes by the save's name");
+        index.set(&save("Bramble Kingdom (USA)").path, remembered(12, None)).unwrap();
+        assert_eq!(of(&index, "Bramble Kingdom (USA)"), Some(12));
 
         // Renamed in RomM since it was matched: the same row, so the save stays with it.
         let renamed = Stamp { stem: "Old Name".into(), born: Some(BEFORE.into()) };
@@ -1137,26 +1198,26 @@ mod tests {
     fn a_downloaded_game_is_synced_by_a_sweep_unless_its_id_holds_another_game() {
         let game = |stamp: Option<Stamp>| crate::launch::Plan {
             rom_id: 1,
-            title: "Banjo-Kazooie".into(),
-            rom: PathBuf::from("Banjo-Kazooie (USA).z64"),
+            title: "Bramble Kingdom".into(),
+            rom: PathBuf::from("Bramble Kingdom (USA).z64"),
             system: "n64".into(),
             platform_id: None,
             launcher: Err("not needed".into()),
             emulator: crate::launch::Emulator::RetroArch,
             stamp,
-            names: vec!["Banjo-Kazooie (USA)".into()],
+            names: vec!["Bramble Kingdom (USA)".into()],
         };
-        let banjo = Some(Stamp { stem: "Banjo-Kazooie (USA)".into(), born: Some(BEFORE.into()) });
-        assert!(!Matcher::new(&[born(1, "Zipang (Japan)", REBUILT)]).holds(&game(banjo.clone())));
-        assert!(!Matcher::new(&[born(1, "Zipang (Japan)", REBUILT)]).holds(&game(None)), "nor by its files' names");
-        assert!(Matcher::new(&[born(1, "Banjo-Kazooie (USA)", REBUILT)]).holds(&game(banjo.clone())), "the same file, scanned again");
-        assert!(Matcher::new(&[]).holds(&game(banjo)), "a library without the id says nothing against it");
+        let bramble = Some(Stamp { stem: "Bramble Kingdom (USA)".into(), born: Some(BEFORE.into()) });
+        assert!(!Matcher::new(&[born(1, "Zephyr (Japan)", REBUILT)]).holds(&game(bramble.clone())));
+        assert!(!Matcher::new(&[born(1, "Zephyr (Japan)", REBUILT)]).holds(&game(None)), "nor by its files' names");
+        assert!(Matcher::new(&[born(1, "Bramble Kingdom (USA)", REBUILT)]).holds(&game(bramble.clone())), "the same file, scanned again");
+        assert!(Matcher::new(&[]).holds(&game(bramble)), "a library without the id says nothing against it");
     }
 
     #[tokio::test]
     async fn romm_is_asked_whether_an_id_is_still_the_game_and_only_another_game_there_says_no() {
-        let zipang = serde_json::json!({ "id": 1, "fs_name_no_ext": "Zipang (Japan)" }).to_string();
-        let old_server = serde_json::json!({ "id": 2, "fs_name": "Chrono Trigger (USA).sfc", "fs_extension": "sfc", "files": [] }).to_string();
+        let zipang = serde_json::json!({ "id": 1, "fs_name_no_ext": "Zephyr (Japan)" }).to_string();
+        let old_server = serde_json::json!({ "id": 2, "fs_name": "Golden Tactics (USA).sfc", "fs_extension": "sfc", "files": [] }).to_string();
         let host = stub_server::start(vec![
             ("GET /api/roms/1/simple", 200, zipang),
             ("GET /api/roms/2/simple", 404, "{}".into()),
@@ -1166,25 +1227,25 @@ mod tests {
         let (client, conn) = (RommClient::new().unwrap(), connection(host));
         let is = |stem: &'static str| move |now: &Stamp| now.stem == stem;
 
-        let refused = still_holds(&client, &conn, 1, &is("Banjo-Kazooie (USA)")).await.unwrap_err();
-        assert!(refused.contains("\"Zipang (Japan)\""), "{refused}");
-        assert!(still_holds(&client, &conn, 1, &is("Zipang (Japan)")).await.is_ok());
-        assert!(still_holds(&client, &conn, 2, &is("Chrono Trigger (USA)")).await.is_ok(), "a RomM before `/simple` answers with the whole rom");
-        assert!(still_holds(&client, &conn, 2, &is("Banjo-Kazooie (USA)")).await.is_err());
-        assert!(still_holds(&client, &conn, 3, &is("Banjo-Kazooie (USA)")).await.is_ok(), "nothing under the id is no other game");
+        let refused = still_holds(&client, &conn, 1, &is("Bramble Kingdom (USA)")).await.unwrap_err();
+        assert!(refused.contains("\"Zephyr (Japan)\""), "{refused}");
+        assert!(still_holds(&client, &conn, 1, &is("Zephyr (Japan)")).await.is_ok());
+        assert!(still_holds(&client, &conn, 2, &is("Golden Tactics (USA)")).await.is_ok(), "a RomM before `/simple` answers with the whole rom");
+        assert!(still_holds(&client, &conn, 2, &is("Bramble Kingdom (USA)")).await.is_err());
+        assert!(still_holds(&client, &conn, 3, &is("Bramble Kingdom (USA)")).await.is_ok(), "nothing under the id is no other game");
     }
 
     #[test]
     fn a_looser_form_is_tried_only_when_the_exact_name_names_nothing() {
         let builds = [
-            build(1, "Final Fantasy VII (USA)", "psx"),
-            build(2, "Pokemon Yellow (USA) (CGB+SGB Enhanced)", "gb"),
+            build(1, "Lantern Legend VII (USA)", "psx"),
+            build(2, "Amber Tales (USA) (CGB+SGB Enhanced)", "gb"),
         ];
         let matcher = Matcher::new(&builds);
         // One disc of the set, against the set.
-        assert_eq!(found(&matcher, "Final Fantasy VII (USA) (Disc 2)", None), Some(1));
+        assert_eq!(found(&matcher, "Lantern Legend VII (USA) (Disc 2)", None), Some(1));
         // A name an uploader stripped of punctuation.
-        assert_eq!(found(&matcher, "Pokemon Yellow (USA) (CGBSGB Enhanced)", None), Some(2));
+        assert_eq!(found(&matcher, "Amber Tales (USA) (CGBSGB Enhanced)", None), Some(2));
     }
 
     #[test]
@@ -1248,7 +1309,7 @@ mod tests {
         async fn launch(&self, host: String, rom: &str, core: Option<&str>) -> Result<Report, String> {
             let install = retroarch::read(&self.root.join("ra/retroarch.cfg")).unwrap();
             let rom = self.root.join("roms").join(rom);
-            sync_game(&RommClient::new().unwrap(), &connection(host), &install, &chrono(), &self.store(), &rom, core).await
+            sync_game(&RommClient::new().unwrap(), &connection(host), &install, &golden(), &self.store(), &rom, core).await
         }
 
         fn save(&self, name: &str, contents: &str) -> PathBuf {
@@ -1281,10 +1342,10 @@ mod tests {
         }
     }
 
-    const CHRONO: &str = "Chrono Trigger (USA)";
+    const GOLDEN: &str = "Golden Tactics (USA)";
 
-    fn chrono() -> Vec<Build> {
-        vec![build(1, CHRONO, "snes")]
+    fn golden() -> Vec<Build> {
+        vec![build(1, GOLDEN, "snes")]
     }
 
     #[tokio::test]
@@ -1294,19 +1355,19 @@ mod tests {
         // save file never changed, so only the bank says this game has anything to send.
         let server = crate::fake_romm::FakeRomm::start().await;
         let device = Device::new("changed-state");
-        device.save(&format!("{CHRONO}.srm"), "progress");
+        device.save(&format!("{GOLDEN}.srm"), "progress");
         let roms = device.root.join("roms/snes");
         fs::create_dir_all(&roms).unwrap();
-        fs::write(roms.join(format!("{CHRONO}.sfc")), "rom").unwrap();
+        fs::write(roms.join(format!("{GOLDEN}.sfc")), "rom").unwrap();
         // This config names no savestate_directory, so RetroArch keeps states beside the games.
-        let state = roms.join(format!("{CHRONO}.state"));
+        let state = roms.join(format!("{GOLDEN}.state"));
         fs::write(&state, "a state saved outside Deckhand").unwrap();
 
         let install = retroarch::read(&device.root.join("ra/retroarch.cfg")).unwrap();
         let plan = crate::launch::Plan {
             rom_id: 1,
-            title: CHRONO.into(),
-            rom: roms.join(format!("{CHRONO}.sfc")),
+            title: GOLDEN.into(),
+            rom: roms.join(format!("{GOLDEN}.sfc")),
             system: "snes".into(),
             platform_id: None,
             launcher: Err("not needed to sync".into()),
@@ -1318,7 +1379,7 @@ mod tests {
             &RommClient::new().unwrap(),
             &as_device(server.host.clone(), "changed-state"),
             &install,
-            &chrono(),
+            &golden(),
             &device.store(),
             std::slice::from_ref(&plan),
             Some(&[state]),
@@ -1327,7 +1388,7 @@ mod tests {
         .unwrap();
 
         // One snapshot, carrying the game's save and the state in its bank: a moment is both.
-        assert_eq!(report.pushed, vec![format!("{CHRONO}.srm")], "{report:?}");
+        assert_eq!(report.pushed, vec![format!("{GOLDEN}.srm")], "{report:?}");
         assert_eq!(server.current_save(1).as_deref(), Some(b"progress".as_slice()), "{report:?}");
         let bank = server.current_bank(1);
         assert_eq!(
@@ -1342,7 +1403,7 @@ mod tests {
         let device = Device::new("unmatched");
         device.save("Homebrew Thing.srm", "progress");
         let host = stub_server::start(vec![("GET /api/saves", 200, "[]".into())]).await;
-        let report = device.sync(host, &chrono()).await;
+        let report = device.sync(host, &golden()).await;
         assert_eq!(report.unmatched, vec!["Homebrew Thing.srm".to_string()]);
     }
 
@@ -1366,7 +1427,7 @@ mod tests {
     fn rom_with_one_file() -> String {
         serde_json::json!({
             "id": 1,
-            "files": [{ "id": 7, "file_name": format!("{CHRONO}.sfc"), "category": "game" }],
+            "files": [{ "id": 7, "file_name": format!("{GOLDEN}.sfc"), "category": "game" }],
         })
         .to_string()
     }
@@ -1381,7 +1442,7 @@ mod tests {
             "created_at": "2026-07-01T10:00:00+00:00",
             "save": {
                 "id": 5,
-                "file_name": format!("{CHRONO} [2026-07-01_10-00-00-000].srm"),
+                "file_name": format!("{GOLDEN} [2026-07-01_10-00-00-000].srm"),
                 "file_size_bytes": bytes.len(),
                 "content_hash": hash::file(bytes.as_bytes()),
                 "shape": "SINGLE",
@@ -1400,14 +1461,14 @@ mod tests {
     /// [`Device::launch`] against a server with save channels, as this device.
     async fn launch_as(device: &Device, conn: &Connection, core: Option<&str>) -> Result<Report, String> {
         let install = retroarch::read(&device.root.join("ra/retroarch.cfg")).unwrap();
-        let rom = device.root.join("roms").join(format!("snes/{CHRONO}.sfc"));
-        sync_game(&RommClient::new().unwrap(), conn, &install, &chrono(), &device.store(), &rom, core).await
+        let rom = device.root.join("roms").join(format!("snes/{GOLDEN}.sfc"));
+        sync_game(&RommClient::new().unwrap(), conn, &install, &golden(), &device.store(), &rom, core).await
     }
 
     #[tokio::test]
     async fn on_a_server_with_channels_a_new_save_goes_up_as_a_snapshot_and_not_as_a_slot_version() {
         let device = Device::sorted("channel-push");
-        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{CHRONO}.srm"));
+        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{GOLDEN}.srm"));
         fs::create_dir_all(save.parent().unwrap()).unwrap();
         fs::write(&save, "progress").unwrap();
 
@@ -1423,7 +1484,7 @@ mod tests {
         let conn = as_device(host, "this-deck");
         let report = launch_as(&device, &conn, Some("snes9x")).await.unwrap();
 
-        assert_eq!(report.pushed, vec![format!("{CHRONO}.srm")], "{report:?}");
+        assert_eq!(report.pushed, vec![format!("{GOLDEN}.srm")], "{report:?}");
         let asked = requests.lock().unwrap().clone();
         assert!(asked.iter().any(|r| r.starts_with("POST /api/snapshots")), "{asked:?}");
         assert!(!asked.iter().any(|r| r.starts_with("POST /api/saves")), "and never as a row of its own: {asked:?}");
@@ -1463,8 +1524,8 @@ mod tests {
         let conn = as_device(host, "this-deck");
         let report = launch_as(&device, &conn, Some("snes9x")).await.unwrap();
 
-        assert_eq!(report.pulled, vec![format!("{CHRONO}.srm")], "{report:?}");
-        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{CHRONO}.srm"));
+        assert_eq!(report.pulled, vec![format!("{GOLDEN}.srm")], "{report:?}");
+        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{GOLDEN}.srm"));
         assert_eq!(fs::read_to_string(&save).unwrap(), "progress from the other device");
 
         let asked = requests.lock().unwrap().clone();
@@ -1482,7 +1543,7 @@ mod tests {
         // game's save, but holding no snapshot of it. This device's copy must not become the
         // channel's first snapshot without that save being in it.
         let device = Device::sorted("channel-seed");
-        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{CHRONO}.srm"));
+        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{GOLDEN}.srm"));
         fs::create_dir_all(save.parent().unwrap()).unwrap();
         fs::write(&save, "progress made here").unwrap();
 
@@ -1499,7 +1560,7 @@ mod tests {
         let migrated = serde_json::json!([{
             "id": 11,
             "rom_id": 1,
-            "file_name": format!("{CHRONO} [2026-07-01_10-00-00].srm"),
+            "file_name": format!("{GOLDEN} [2026-07-01_10-00-00].srm"),
             "emulator": "snes9x",
             "updated_at": "2026-07-01T10:00:00Z",
             "channel_id": "01a265ed-0000-7000-8000-000000000001",
@@ -1546,7 +1607,7 @@ mod tests {
     #[tokio::test]
     async fn a_sweep_on_a_channel_server_uses_the_key_it_remembers_rather_than_asking_for_it_again() {
         let device = Device::new("channel-sweep");
-        let save = device.save(&format!("{CHRONO}.srm"), "newer progress");
+        let save = device.save(&format!("{GOLDEN}.srm"), "newer progress");
         // What an earlier sync left behind: the channel, the key, and the content both sides held.
         let mut memory = channels::Memory::load(device.store().join(channels::MEMORY_FILE));
         memory
@@ -1570,9 +1631,9 @@ mod tests {
             ("POST /api/snapshots", 201, server_snapshot(10, "newer progress")),
         ])
         .await;
-        let report = device.sync(host, &chrono()).await;
+        let report = device.sync(host, &golden()).await;
 
-        assert_eq!(report.pushed, vec![format!("{CHRONO}.srm")], "{report:?}");
+        assert_eq!(report.pushed, vec![format!("{GOLDEN}.srm")], "{report:?}");
         let asked = requests.lock().unwrap().clone();
         assert!(
             !asked.iter().any(|r| r.starts_with("GET /api/roms")),
@@ -1585,7 +1646,7 @@ mod tests {
     #[tokio::test]
     async fn a_sweep_asks_once_for_the_key_of_a_game_it_has_never_synced_through_a_channel() {
         let device = Device::new("channel-sweep-cold");
-        device.save(&format!("{CHRONO}.srm"), "progress");
+        device.save(&format!("{GOLDEN}.srm"), "progress");
 
         let (host, requests) = stub_server::start_recording(vec![
             ("GET /api/heartbeat", 200, CHANNEL_HEARTBEAT.into()),
@@ -1596,9 +1657,9 @@ mod tests {
             ("POST /api/snapshots", 201, server_snapshot(1, "progress")),
         ])
         .await;
-        let report = device.sync(host, &chrono()).await;
+        let report = device.sync(host, &golden()).await;
 
-        assert_eq!(report.pushed, vec![format!("{CHRONO}.srm")], "{report:?}");
+        assert_eq!(report.pushed, vec![format!("{GOLDEN}.srm")], "{report:?}");
         let asked = requests.lock().unwrap().clone();
         assert_eq!(
             asked.iter().filter(|r| r.starts_with("GET /api/roms")).count(),
@@ -1607,7 +1668,7 @@ mod tests {
         );
         // And the answer is on disk, so the next sweep asks nothing.
         let kept = channels::Memory::load(device.store().join(channels::MEMORY_FILE));
-        let save = device.root.join("ra/saves").join(format!("{CHRONO}.srm"));
+        let save = device.root.join("ra/saves").join(format!("{GOLDEN}.srm"));
         assert_eq!(kept.get(&save).and_then(|a| a.key), Some(ChannelKey::RomFile(7)));
     }
 
@@ -1671,7 +1732,7 @@ mod tests {
     /// A device whose save has moved on since its channel agreement, so a sync pushes it.
     fn device_owing(name: &str) -> (Device, PathBuf) {
         let device = Device::sorted(name);
-        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{CHRONO}.srm"));
+        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{GOLDEN}.srm"));
         fs::create_dir_all(save.parent().unwrap()).unwrap();
         fs::write(&save, mine()).unwrap();
         let mut memory = channels::Memory::load(device.store().join(channels::MEMORY_FILE));
@@ -1971,7 +2032,7 @@ mod tests {
     fn server_state(id: i64, bytes: &str) -> serde_json::Value {
         serde_json::json!({
             "id": id,
-            "file_name": format!("{CHRONO}.state"),
+            "file_name": format!("{GOLDEN}.state"),
             "file_size_bytes": bytes.len(),
             "content_hash": hash::file(bytes.as_bytes()),
             "download_path": format!("/api/states/{id}/content"),
@@ -1981,12 +2042,12 @@ mod tests {
     #[tokio::test]
     async fn a_launchs_save_states_go_up_inside_the_snapshot_as_its_bank() {
         let device = Device::sorted("bank-push");
-        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{CHRONO}.srm"));
+        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{GOLDEN}.srm"));
         fs::create_dir_all(save.parent().unwrap()).unwrap();
         fs::write(&save, "progress").unwrap();
         // With no savestate directory configured, RetroArch keeps states beside the game.
         fs::create_dir_all(device.root.join("roms/snes")).unwrap();
-        let state = device.root.join("roms/snes").join(format!("{CHRONO}.state"));
+        let state = device.root.join("roms/snes").join(format!("{GOLDEN}.state"));
         fs::write(&state, "a state").unwrap();
 
         let (host, requests, bodies) = stub_server::start_scripted(vec![
@@ -2006,7 +2067,7 @@ mod tests {
         let conn = as_device(host, "this-deck");
         let report = launch_as(&device, &conn, Some("snes9x")).await.unwrap();
 
-        assert_eq!(report.pushed, vec![format!("{CHRONO}.srm")], "{report:?}");
+        assert_eq!(report.pushed, vec![format!("{GOLDEN}.srm")], "{report:?}");
         let asked = requests.lock().unwrap().clone();
         let said = pushed_manifests(&asked, &bodies.lock().unwrap());
         assert!(
@@ -2027,11 +2088,11 @@ mod tests {
     #[tokio::test]
     async fn going_back_to_a_moment_writes_its_save_and_its_bank_holds_it_and_pushes_nothing() {
         let device = Device::sorted("snapshot-restore");
-        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{CHRONO}.srm"));
+        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{GOLDEN}.srm"));
         fs::create_dir_all(save.parent().unwrap()).unwrap();
         fs::write(&save, "chapter 2").unwrap();
         fs::create_dir_all(device.root.join("roms/snes")).unwrap();
-        let state = device.root.join("roms/snes").join(format!("{CHRONO}.state"));
+        let state = device.root.join("roms/snes").join(format!("{GOLDEN}.state"));
         fs::write(&state, "a later state").unwrap();
 
         // The moment being gone back to: its own save, and the state that stood beside it.
@@ -2050,8 +2111,8 @@ mod tests {
         let install = retroarch::read(&device.root.join("ra/retroarch.cfg")).unwrap();
         let plan = crate::launch::Plan {
             rom_id: 1,
-            title: CHRONO.into(),
-            rom: device.root.join("roms/snes").join(format!("{CHRONO}.sfc")),
+            title: GOLDEN.into(),
+            rom: device.root.join("roms/snes").join(format!("{GOLDEN}.sfc")),
             system: "snes".into(),
             platform_id: None,
             launcher: Err("not needed to put a moment back".into()),
@@ -2107,12 +2168,12 @@ mod tests {
     #[tokio::test]
     async fn a_first_sync_asks_once_whether_this_devices_own_slots_join_the_bank_and_remembers_the_answer() {
         let device = Device::sorted("bank-ask");
-        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{CHRONO}.srm"));
+        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{GOLDEN}.srm"));
         fs::create_dir_all(save.parent().unwrap()).unwrap();
         fs::write(&save, "progress").unwrap();
         fs::create_dir_all(device.root.join("roms/snes")).unwrap();
         // A slot here the channel's bank has nothing to say about, and no agreement to settle it.
-        let state = device.root.join("roms/snes").join(format!("{CHRONO}.state"));
+        let state = device.root.join("roms/snes").join(format!("{GOLDEN}.state"));
         fs::write(&state, "only on this device").unwrap();
 
         let bank = serde_json::json!({ "snes9x": { "3": server_state(44, "their state") } });
@@ -2154,7 +2215,7 @@ mod tests {
     #[tokio::test]
     async fn a_slot_in_the_channels_bank_that_this_device_has_never_had_comes_down_to_it() {
         let device = Device::sorted("bank-pull");
-        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{CHRONO}.srm"));
+        let save = device.root.join("ra/saves/snes/Snes9x").join(format!("{GOLDEN}.srm"));
         fs::create_dir_all(save.parent().unwrap()).unwrap();
         fs::write(&save, "progress").unwrap();
         fs::create_dir_all(device.root.join("roms/snes")).unwrap();
@@ -2199,7 +2260,7 @@ mod tests {
         let conn = as_device(host, "this-deck");
         let report = launch_as(&device, &conn, Some("snes9x")).await.unwrap();
 
-        let landed = device.root.join("roms/snes").join(format!("{CHRONO}.state3"));
+        let landed = device.root.join("roms/snes").join(format!("{GOLDEN}.state3"));
         assert_eq!(fs::read_to_string(&landed).unwrap(), "their state", "{report:?}");
         // The save already agrees, so this is the bank moving on its own.
         let asked = requests.lock().unwrap().clone();

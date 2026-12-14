@@ -17,7 +17,7 @@
 //! as its `.srm`. Where a game's unit is something else, its first sync through sigil settles what
 //! RomM holds in the old shape first, with the engine that wrote it ([`Unit::legacy`]), and the unit
 //! goes up after. A unit is never put up under a name the old shape gave a save of another shape: a
-//! PSP game's unit is `ULUS10538.zip`, the name that game's first save folder had as a zip of its
+//! PSP game's unit is `ULUS01234.zip`, the name that game's first save folder had as a zip of its
 //! own, and an app on the old shape would unpack the one into the other's place.
 
 use std::fs;
@@ -63,7 +63,7 @@ pub enum Runner<'a> {
 #[derive(Debug, Clone)]
 pub struct Unit {
     pub request: sigil::Request,
-    /// The name sigil gives the unit: `Chrono Trigger (USA).srm`, `ULUS10538.zip`.
+    /// The name sigil gives the unit: `Golden Tactics (USA).srm`, `ULUS01234.zip`.
     pub artifact: String,
     pub shape: Shape,
     /// The game's files that are here, and where the ones not here yet would go.
@@ -112,6 +112,18 @@ impl Unit {
     /// Every file this save is held in, as far as is known.
     pub fn paths(&self) -> Vec<PathBuf> {
         self.members.iter().chain(&self.shared).cloned().collect()
+    }
+
+    /// The game's own files here, for taking its saves off this device.
+    ///
+    /// Err naming the volume where any of them is one other games are on too — a memory card, a
+    /// backup RAM file. This game's saves cannot be taken off one of those without taking theirs
+    /// with them, so the caller says so rather than removing anything.
+    pub fn own_files(&self) -> Result<Vec<PathBuf>, &Path> {
+        match self.shared.first() {
+            Some(volume) => Err(volume),
+            None => Ok(self.members.clone()),
+        }
     }
 
     /// Whether any of `changed` is this save's: one of its files, a card it is on, or anything in
@@ -418,12 +430,12 @@ mod tests {
         sigil::Request {
             layout: "ppsspp_standalone".into(),
             platform: Some("psp".into()),
-            content: PathBuf::from("/roms/psp/DJ Max - Portable 3.chd"),
-            identity: Some(sigil::Identity::made_up("psp", "ULUS10538", "ULUS10538", 1)),
+            content: PathBuf::from("/roms/psp/Beat Runner - Portable 3.chd"),
+            identity: Some(sigil::Identity::made_up("psp", "ULUS01234", "ULUS01234", 1)),
             options: Vec::new(),
             root: root.to_path_buf(),
             profile: None,
-            game_ids: vec!["ULUS10538".into()],
+            game_ids: vec!["ULUS01234".into()],
         }
     }
 
@@ -450,17 +462,17 @@ mod tests {
     #[test]
     fn a_unit_never_goes_up_under_a_name_the_old_shape_gave_another_and_reads_that_shape_back() {
         let root = temp("collide");
-        fs::create_dir_all(root.join("PSP/SAVEDATA/ULUS10538")).unwrap();
-        fs::write(root.join("PSP/SAVEDATA/ULUS10538/SD.BIN"), b"dj max, here").unwrap();
+        fs::create_dir_all(root.join("PSP/SAVEDATA/ULUS01234")).unwrap();
+        fs::write(root.join("PSP/SAVEDATA/ULUS01234/SD.BIN"), b"dj max, here").unwrap();
         let folders = unit(psp(&root));
-        assert_eq!(folders.artifact, "ULUS10538.zip");
+        assert_eq!(folders.artifact, "ULUS01234.zip");
 
         // The Kotlin app's zip of the folder: its files at the top.
         let old = standalone::pack(&[("SD.BIN".to_string(), b"dj max, from the tv".to_vec())]).unwrap();
-        let (hash, written) = folders.put(&old, None, "ULUS10538 [2026-08-06_11-11-06].zip").unwrap();
-        assert_eq!(fs::read(root.join("PSP/SAVEDATA/ULUS10538/SD.BIN")).unwrap(), b"dj max, from the tv");
-        assert!(!root.join("PSP/SAVEDATA/ULUS10538/ULUS10538").exists(), "not a folder inside the folder");
-        assert!(written.contains(&root.join("PSP/SAVEDATA/ULUS10538/SD.BIN")));
+        let (hash, written) = folders.put(&old, None, "ULUS01234 [2026-08-06_11-11-06].zip").unwrap();
+        assert_eq!(fs::read(root.join("PSP/SAVEDATA/ULUS01234/SD.BIN")).unwrap(), b"dj max, from the tv");
+        assert!(!root.join("PSP/SAVEDATA/ULUS01234/ULUS01234").exists(), "not a folder inside the folder");
+        assert!(written.contains(&root.join("PSP/SAVEDATA/ULUS01234/SD.BIN")));
         assert_eq!(hash, folders.held().unwrap().unwrap().0);
         let _ = fs::remove_dir_all(&root);
     }
@@ -468,20 +480,20 @@ mod tests {
     #[test]
     fn a_unit_goes_up_and_comes_back_whole() {
         let root = temp("round-trip");
-        fs::create_dir_all(root.join("PSP/SAVEDATA/ULUS10538")).unwrap();
-        fs::create_dir_all(root.join("PSP/SAVEDATA/ULUS10538DATA00")).unwrap();
-        fs::write(root.join("PSP/SAVEDATA/ULUS10538/SD.BIN"), b"one").unwrap();
-        fs::write(root.join("PSP/SAVEDATA/ULUS10538DATA00/DATA.BIN"), b"two").unwrap();
+        fs::create_dir_all(root.join("PSP/SAVEDATA/ULUS01234")).unwrap();
+        fs::create_dir_all(root.join("PSP/SAVEDATA/ULUS01234DATA00")).unwrap();
+        fs::write(root.join("PSP/SAVEDATA/ULUS01234/SD.BIN"), b"one").unwrap();
+        fs::write(root.join("PSP/SAVEDATA/ULUS01234DATA00/DATA.BIN"), b"two").unwrap();
         let here = unit(psp(&root));
         let (body, hash) = here.body().unwrap();
         assert_eq!(hash, super::super::hash::of_upload(&body));
-        assert!(here.covers(&[root.join("PSP/SAVEDATA/ULUS10538DATA00/DATA.BIN")]));
-        assert!(!here.covers(&[root.join("PSP/SAVEDATA/UCUS98711/DATA.BIN")]));
+        assert!(here.covers(&[root.join("PSP/SAVEDATA/ULUS01234DATA00/DATA.BIN")]));
+        assert!(!here.covers(&[root.join("PSP/SAVEDATA/UCUS01289/DATA.BIN")]));
 
         let there = temp("round-trip-there");
         fs::create_dir_all(there.join("PSP/SAVEDATA")).unwrap();
         let fresh = unit(psp(&there));
-        let (now, _) = fresh.put(&body, None, "ULUS10538.zip").unwrap();
+        let (now, _) = fresh.put(&body, None, "ULUS01234.zip").unwrap();
         assert_eq!(now, hash, "the same saves, the same hash");
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&there);
@@ -532,7 +544,7 @@ mod tests {
 
         /// The game through sigil, its folders before sigil `folders`.
         fn unit(&self, folders: &[&str]) -> Thread {
-            let game = Game { rom_id: ROM, rom: Path::new("/roms/psp/DJ Max - Portable 3.chd"), system: "psp", title: "DJ Max", stamp: None };
+            let game = Game { rom_id: ROM, rom: Path::new("/roms/psp/Beat Runner - Portable 3.chd"), system: "psp", title: "Beat Runner", stamp: None };
             let old = folders.iter().map(|f| self.old(f)).collect();
             assemble(game, psp(&self.root.join("stick")), "ppsspp".into(), old).unwrap()
         }
@@ -566,24 +578,24 @@ mod tests {
         let server = FakeRomm::start().await;
         let (deck, pc) = (Device::new("deck", &server), Device::new("pc", &server));
 
-        deck.play("ULUS10538", "chapter 1");
-        let report = deck.sync(vec![deck.unit(&["ULUS10538"])]).await;
-        assert_eq!(report.pushed, ["sigil ULUS10538.zip"], "{report:?}");
-        assert_eq!(entries(&server.current_save(ROM).unwrap()), ["ULUS10538/SD.BIN"], "sigil's shape, as the playthrough holds it");
-        let report = deck.sync(vec![deck.unit(&["ULUS10538"])]).await;
+        deck.play("ULUS01234", "chapter 1");
+        let report = deck.sync(vec![deck.unit(&["ULUS01234"])]).await;
+        assert_eq!(report.pushed, ["sigil ULUS01234.zip"], "{report:?}");
+        assert_eq!(entries(&server.current_save(ROM).unwrap()), ["ULUS01234/SD.BIN"], "sigil's shape, as the playthrough holds it");
+        let report = deck.sync(vec![deck.unit(&["ULUS01234"])]).await;
         assert_eq!((report.in_sync, report.pushed.len()), (1, 0), "and then it is agreed: {report:?}");
 
         // A device with nothing takes the whole set, each file where its emulator keeps it.
-        let report = pc.sync(vec![pc.unit(&["ULUS10538"])]).await;
-        assert_eq!(pc.save("ULUS10538").as_deref(), Some("chapter 1"), "{report:?}");
+        let report = pc.sync(vec![pc.unit(&["ULUS01234"])]).await;
+        assert_eq!(pc.save("ULUS01234").as_deref(), Some("chapter 1"), "{report:?}");
 
         // Played on there, the Deck is only behind: it takes the newer set without being asked.
-        pc.play("ULUS10538", "chapter 2");
-        let report = pc.sync(vec![pc.unit(&["ULUS10538"])]).await;
+        pc.play("ULUS01234", "chapter 2");
+        let report = pc.sync(vec![pc.unit(&["ULUS01234"])]).await;
         assert_eq!(report.pushed.len(), 1, "{report:?}");
-        let report = deck.sync(vec![deck.unit(&["ULUS10538"])]).await;
+        let report = deck.sync(vec![deck.unit(&["ULUS01234"])]).await;
         assert!(report.conflicts.is_empty(), "{report:?}");
-        assert_eq!(deck.save("ULUS10538").as_deref(), Some("chapter 2"));
+        assert_eq!(deck.save("ULUS01234").as_deref(), Some("chapter 2"));
     }
 
     /// The names the engine before sigil gave a set are settled into the unit first, so the unit
@@ -592,13 +604,13 @@ mod tests {
     async fn a_game_whose_old_names_were_never_the_units_sends_its_unit_once_they_are_settled() {
         let server = FakeRomm::start().await;
         let deck = Device::new("deck-data", &server);
-        deck.play("ULUS10538DATA00", "chapter 1");
-        deck.sync(vec![deck.old("ULUS10538DATA00")]).await;
+        deck.play("ULUS01234DATA00", "chapter 1");
+        deck.sync(vec![deck.old("ULUS01234DATA00")]).await;
 
-        let report = deck.sync(vec![deck.unit(&["ULUS10538DATA00"])]).await;
-        assert_eq!(report.pushed, ["ULUS10538.zip"], "{report:?}");
-        assert_eq!(entries(&server.current_save(ROM).unwrap()), ["ULUS10538DATA00/SD.BIN"]);
-        let report = deck.sync(vec![deck.unit(&["ULUS10538DATA00"])]).await;
+        let report = deck.sync(vec![deck.unit(&["ULUS01234DATA00"])]).await;
+        assert_eq!(report.pushed, ["ULUS01234.zip"], "{report:?}");
+        assert_eq!(entries(&server.current_save(ROM).unwrap()), ["ULUS01234DATA00/SD.BIN"]);
+        let report = deck.sync(vec![deck.unit(&["ULUS01234DATA00"])]).await;
         assert_eq!((report.in_sync, report.pushed.len()), (1, 0), "{report:?}");
     }
 
@@ -645,14 +657,14 @@ mod tests {
         let dir = temp("n64");
         let mut rom = vec![0u8; 0x1000];
         rom[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
-        rom[0x20..0x34].copy_from_slice(b"SUPER MARIO 64      ");
-        rom[0x3B..0x3F].copy_from_slice(b"NSME");
-        let rom_path = dir.join("Super Mario 64 (USA).z64");
+        rom[0x20..0x34].copy_from_slice(b"CAVERN RUNNER 64    ");
+        rom[0x3B..0x3F].copy_from_slice(b"NCRE");
+        let rom_path = dir.join("Cavern Runner 64 (USA).z64");
         fs::write(&rom_path, &rom).unwrap();
         fs::create_dir_all(dir.join("saves")).unwrap();
         let mut srm = vec![0u8; 0x48800];
         srm[..8].copy_from_slice(b"PROGRESS");
-        fs::write(dir.join("saves/Super Mario 64 (USA).srm"), &srm).unwrap();
+        fs::write(dir.join("saves/Cavern Runner 64 (USA).srm"), &srm).unwrap();
         let identity = sigil::identify(&rom_path, Some("n64")).unwrap();
         let request = sigil::Request {
             layout: "mupen64plus_next".into(),
@@ -668,23 +680,23 @@ mod tests {
             7,
             None,
             &super::super::retroarch::LocalSave {
-                path: dir.join("saves/Super Mario 64 (USA).srm"),
-                stem: "Super Mario 64 (USA)".into(),
+                path: dir.join("saves/Cavern Runner 64 (USA).srm"),
+                stem: "Cavern Runner 64 (USA)".into(),
                 content_folder: None,
                 emulator: "mupen64plus_next".into(),
             },
         );
-        let game = Game { rom_id: 7, rom: &rom_path, system: "n64", title: "Super Mario 64", stamp: None };
+        let game = Game { rom_id: 7, rom: &rom_path, system: "n64", title: "Cavern Runner 64", stamp: None };
         let thread = assemble(game, request, "mupen64plus_next".into(), vec![old]).unwrap();
-        assert_eq!(thread.name, "Super Mario 64 (USA).zip", "the zip sigil packs, under a zip's name");
+        assert_eq!(thread.name, "Cavern Runner 64 (USA).zip", "the zip sigil packs, under a zip's name");
         let Place::Sigil(unit) = &thread.place else { unreachable!() };
         assert_eq!(unit.legacy.len(), 1, "the .srm before is settled first");
         let (body, _) = unit.body().unwrap();
         assert!(super::super::hash::zip_entries(&body).is_some());
         // A zip of save types put back is not taken for a save folder.
-        let (_, written) = unit.put(&body, None, "Super Mario 64 (USA).zip").unwrap();
-        assert!(written.iter().all(|p| !p.to_string_lossy().contains("Super Mario 64 (USA)/")), "{written:?}");
-        assert_eq!(&fs::read(dir.join("saves/Super Mario 64 (USA).srm")).unwrap()[..8], b"PROGRESS");
+        let (_, written) = unit.put(&body, None, "Cavern Runner 64 (USA).zip").unwrap();
+        assert!(written.iter().all(|p| !p.to_string_lossy().contains("Cavern Runner 64 (USA)/")), "{written:?}");
+        assert_eq!(&fs::read(dir.join("saves/Cavern Runner 64 (USA).srm")).unwrap()[..8], b"PROGRESS");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -693,14 +705,14 @@ mod tests {
         let dir = temp("n64-format");
         let mut rom = vec![0u8; 0x1000];
         rom[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
-        rom[0x20..0x34].copy_from_slice(b"SUPER MARIO 64      ");
-        rom[0x3B..0x3F].copy_from_slice(b"NSME");
-        let rom_path = dir.join("Super Mario 64 (USA).z64");
+        rom[0x20..0x34].copy_from_slice(b"CAVERN RUNNER 64    ");
+        rom[0x3B..0x3F].copy_from_slice(b"NCRE");
+        let rom_path = dir.join("Cavern Runner 64 (USA).z64");
         fs::write(&rom_path, &rom).unwrap();
         fs::create_dir_all(dir.join("saves")).unwrap();
         let mut srm = vec![0u8; 0x48800];
         srm[..8].copy_from_slice(b"PROGRESS");
-        fs::write(dir.join("saves/Super Mario 64 (USA).srm"), &srm).unwrap();
+        fs::write(dir.join("saves/Cavern Runner 64 (USA).srm"), &srm).unwrap();
         let identity = sigil::identify(&rom_path, Some("n64")).unwrap();
         let unit = unit(
             sigil::Request {
@@ -727,10 +739,10 @@ mod tests {
     #[test]
     fn a_snes_save_goes_up_in_the_cores_own_form_because_sigil_has_no_sync_for_it() {
         let dir = temp("snes-format");
-        let rom_path = dir.join("Chrono Trigger (USA).sfc");
+        let rom_path = dir.join("Golden Tactics (USA).sfc");
         fs::write(&rom_path, vec![0u8; 0x8000]).unwrap();
         fs::create_dir_all(dir.join("saves")).unwrap();
-        fs::write(dir.join("saves/Chrono Trigger (USA).srm"), b"progress").unwrap();
+        fs::write(dir.join("saves/Golden Tactics (USA).srm"), b"progress").unwrap();
         let unit = unit(
             sigil::Request {
                 layout: "snes9x".into(),
@@ -749,7 +761,7 @@ mod tests {
         assert_eq!(packed.format, SaveFormat::Native);
         assert_eq!(packed.disagreement, None, "and that is no disagreement: sigil never claimed otherwise");
         assert_eq!(packed.bytes, b"progress", "the file as it is on disk");
-        assert!(super::super::neutral::accepts("snes", SaveShape::Single, &["Chrono Trigger (USA).srm".to_string()]).is_err());
+        assert!(super::super::neutral::accepts("snes", SaveShape::Single, &["Golden Tactics (USA).srm".to_string()]).is_err());
         let _ = fs::remove_dir_all(&dir);
     }
 

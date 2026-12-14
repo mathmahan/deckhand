@@ -266,7 +266,7 @@ mod tests {
         let smart = vec![collection(1, "Unplayed RPGs", vec![games[3]], false)];
         let generated = vec![
             VirtualCollection { id: "g-1".into(), name: Some("Action".into()), kind: "genre".into(), rom_ids: vec![games[4], games[0]] },
-            VirtualCollection { id: "s-1".into(), name: Some("Mario".into()), kind: "collection".into(), rom_ids: vec![games[5]] },
+            VirtualCollection { id: "s-1".into(), name: Some("Bramble".into()), kind: "collection".into(), rom_ids: vec![games[5]] },
             VirtualCollection { id: "g-2".into(), name: Some("Nowhere".into()), kind: "genre".into(), rom_ids: vec![999_999] },
             VirtualCollection { id: "x".into(), name: Some("Unknown".into()), kind: "age_rating".into(), rom_ids: vec![games[6]] },
         ];

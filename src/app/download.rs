@@ -292,6 +292,7 @@ impl App {
         }
         match action {
             Action::Download if state == crate::downloads::SyncState::UpdateAvailable => self.update_game(rom_id),
+            Action::NewPlaythrough => self.ask_new_playthrough(rom_id),
             Action::Download if state.is_here() => self.play_game(rom_id),
             Action::Download => self.download_game(rom_id),
             Action::Remove => self.remove_game(rom_id),

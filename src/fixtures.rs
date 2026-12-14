@@ -19,7 +19,7 @@ const SYSTEMS: &[(&str, &str)] = &[
 ];
 
 const WORDS: &[&str] = &[
-    "Chrono", "Legend", "Star", "Shadow", "Crystal", "Dragon", "Phantom", "Iron", "Silent",
+    "Verdant", "Legend", "Star", "Shadow", "Crystal", "Dragon", "Phantom", "Iron", "Silent",
     "Golden", "Mega", "Super", "Final", "Secret", "Castle", "Sky", "Ocean", "Ember", "Frost",
     "Riven", "Lunar", "Solar", "Vagrant", "Wild", "Broken",
 ];

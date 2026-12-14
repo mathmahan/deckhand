@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 /// A server save's name as an emulator would write it: RomM's history tag removed.
 ///
 /// RomM files every upload into a history slot under a new name, adding the time it arrived —
-/// `Chrono Trigger (USA) [2026-06-29_13-48-43].srm`, or with milliseconds from its web player. No
+/// `Golden Tactics (USA) [2026-06-29_13-48-43].srm`, or with milliseconds from its web player. No
 /// emulator reads or writes that name. Left on, a pulled save would land where nothing opens it,
 /// and the unchanged local copy would then upload beside it as a second save forever.
 pub fn canonical(name: &str) -> String {
@@ -195,23 +195,23 @@ mod tests {
 
     #[test]
     fn the_history_tag_is_stripped_in_every_spelling_romm_writes() {
-        assert_eq!(canonical("Chrono Trigger (USA) [2026-06-29_13-48-43].srm"), "Chrono Trigger (USA).srm");
+        assert_eq!(canonical("Golden Tactics (USA) [2026-06-29_13-48-43].srm"), "Golden Tactics (USA).srm");
         // The web player's: a space for the underscore, and milliseconds.
-        assert_eq!(canonical("Chrono Trigger (USA) [2026-06-29 13-48-43-123].srm"), "Chrono Trigger (USA).srm");
-        assert_eq!(canonical("Chrono Trigger (USA) [2026-06-29_13-48-43.5].srm"), "Chrono Trigger (USA).srm");
+        assert_eq!(canonical("Golden Tactics (USA) [2026-06-29 13-48-43-123].srm"), "Golden Tactics (USA).srm");
+        assert_eq!(canonical("Golden Tactics (USA) [2026-06-29_13-48-43.5].srm"), "Golden Tactics (USA).srm");
     }
 
     #[test]
     fn brackets_that_are_not_a_history_tag_are_part_of_the_name() {
         // Dump tags use brackets too, and they are the rom's own name.
-        assert_eq!(canonical("Zelda [!] (USA).srm"), "Zelda [!] (USA).srm");
+        assert_eq!(canonical("Embers [!] (USA).srm"), "Embers [!] (USA).srm");
         assert_eq!(canonical("Game [2026-06-29].srm"), "Game [2026-06-29].srm");
         assert_eq!(canonical("Game [2026-06-29_13-48-43-1234].srm"), "Game [2026-06-29_13-48-43-1234].srm");
     }
 
     #[test]
     fn a_disc_tag_reduces_to_the_set_and_nothing_else_does() {
-        assert_eq!(without_disc("Final Fantasy VII (USA) (Disc 1)"), "Final Fantasy VII (USA)");
+        assert_eq!(without_disc("Lantern Legend VII (USA) (Disc 1)"), "Lantern Legend VII (USA)");
         assert_eq!(without_disc("Policenauts (Japan) (Disk 2) (v1.1)"), "Policenauts (Japan) (v1.1)");
         assert_eq!(without_disc("Discworld (USA)"), "Discworld (USA)");
         assert_eq!(without_disc("Game (Discography)"), "Game (Discography)");

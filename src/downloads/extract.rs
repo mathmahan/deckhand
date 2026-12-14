@@ -324,12 +324,12 @@ mod tests {
     #[test]
     fn a_zip_unpacks_beside_itself_keeping_its_folders() {
         let dir = Dir::new("zip");
-        let archive = dir.0.join("Doom (1993).zip");
-        zip_of(&archive, &[("DOOM/", b""), ("DOOM/DOOM.EXE", b"exe"), ("DOOM/DOOM.WAD", b"wad"), ("README.TXT", b"hi")]);
+        let archive = dir.0.join("Caverns (1993).zip");
+        zip_of(&archive, &[("CAVERNS/", b""), ("CAVERNS/CAVERNS.EXE", b"exe"), ("CAVERNS/CAVERNS.WAD", b"wad"), ("README.TXT", b"hi")]);
         let mut seen = 0.0;
         let written = unpack(&archive, &|_| false, &mut |p| seen = p).unwrap();
-        assert_eq!(names(&dir.0, &written), ["DOOM/DOOM.EXE", "DOOM/DOOM.WAD", "README.TXT"]);
-        assert_eq!(fs::read(dir.0.join("DOOM/DOOM.WAD")).unwrap(), b"wad");
+        assert_eq!(names(&dir.0, &written), ["CAVERNS/CAVERNS.EXE", "CAVERNS/CAVERNS.WAD", "README.TXT"]);
+        assert_eq!(fs::read(dir.0.join("CAVERNS/CAVERNS.WAD")).unwrap(), b"wad");
         assert_eq!(seen, 1.0);
         assert!(archive.exists(), "the caller removes the archive once it has recorded what replaced it");
     }

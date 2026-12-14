@@ -1494,7 +1494,7 @@ mod tests {
     #[test]
     fn the_target_is_the_playlist_the_file_or_the_entry_point() {
         assert_eq!(target(&installed(&["a.cue", "a.bin", "b.cue", "b.bin", "Game.m3u"])), PathBuf::from("/g/psx/Game.m3u"));
-        assert_eq!(target(&installed(&["Tetris.gb"])), PathBuf::from("/g/psx/Tetris.gb"));
+        assert_eq!(target(&installed(&["Blockfall.gb"])), PathBuf::from("/g/psx/Blockfall.gb"));
         assert_eq!(target(&installed(&["G/track01.bin", "G/G.cue"])), PathBuf::from("/g/psx/G/G.cue"));
         assert_eq!(
             target(&installed(&["G/PS3_GAME/USRDIR/EBOOT.BIN", "G/PS3_GAME/PARAM.SFO"])),
@@ -1502,11 +1502,11 @@ mod tests {
             "a tree with no entry point is its folder"
         );
         assert_eq!(
-            target(&installed(&["Mana/Mana.sfc", "Mana/readme.txt", "Mana/Mana.ips"])),
-            PathBuf::from("/g/psx/Mana/Mana.sfc"),
+            target(&installed(&["Harbour/Harbour.sfc", "Harbour/readme.txt", "Harbour/Harbour.ips"])),
+            PathBuf::from("/g/psx/Harbour/Harbour.sfc"),
             "a cartridge rom among notes is the rom, not its folder"
         );
-        assert_eq!(target(&installed(&["Mana.sfc", "cover.png"])), PathBuf::from("/g/psx/Mana.sfc"));
+        assert_eq!(target(&installed(&["Harbour.sfc", "cover.png"])), PathBuf::from("/g/psx/Harbour.sfc"));
     }
 
     #[test]
@@ -1708,7 +1708,7 @@ mod tests {
     fn resuming_hands_retroarch_the_newest_slot_through_retrodeck_or_a_command_of_one_s_own() {
         let tree = Tree::new("resume");
         let rd = Launcher::RetroDeck(tree.retrodeck());
-        let rom = Path::new("/g/snes/Chrono.sfc");
+        let rom = Path::new("/g/snes/Golden.sfc");
         let words = |w: &[&str]| w.iter().map(|w| w.to_string()).collect::<Vec<_>>();
         assert_eq!(
             rd.retroarch_command("snes", rom, &words(&["--entryslot", "0"])).unwrap(),
@@ -1720,7 +1720,7 @@ mod tests {
                 "%EMULATOR_RETROARCH% -L %CORE_RETROARCH%/snes9x_libretro.so %ROM% --entryslot 0",
                 "-s",
                 "snes",
-                "/g/snes/Chrono.sfc"
+                "/g/snes/Golden.sfc"
             ],
             "the command RetroDECK would choose, as RetroDECK's -e takes one"
         );
@@ -1732,7 +1732,7 @@ mod tests {
         let ra = Launcher::Custom(vec!["retroarch".into(), "-L".into(), "/c/snes9x_libretro.so".into()]);
         assert_eq!(
             ra.retroarch_command("snes", rom, &words(&["--entryslot", "7"])).unwrap(),
-            ["retroarch", "-L", "/c/snes9x_libretro.so", "/g/snes/Chrono.sfc", "--entryslot", "7"]
+            ["retroarch", "-L", "/c/snes9x_libretro.so", "/g/snes/Golden.sfc", "--entryslot", "7"]
         );
         let other = Launcher::Custom(vec!["dolphin-emu".into(), "-b".into()]);
         assert_eq!(other.retroarch_command("gc", rom, &words(&["--entryslot", "0"])), None);
@@ -1805,7 +1805,7 @@ mod tests {
     fn the_emulator_is_es_des_choice_game_then_system_then_default() {
         let tree = Tree::new("choice");
         let rd = tree.retrodeck();
-        let rom = Path::new("/g/snes/Chrono Trigger (USA).sfc");
+        let rom = Path::new("/g/snes/Golden Tactics (USA).sfc");
         assert_eq!(rd.emulator("snes", rom), Emulator::Core("snes9x".into()), "the first command is the default");
         assert_eq!(rd.emulator("gc", Path::new("/g/gc/x.rvz")), Emulator::Other("Dolphin (Standalone)".into()));
 
@@ -1816,7 +1816,7 @@ mod tests {
         // A per-game one wins over it, matched by file name wherever the game lives.
         tree.gamelist(
             "snes",
-            "<alternativeEmulator><label>bsnes</label></alternativeEmulator>\n<gameList><game><path>./Chrono Trigger (USA).sfc</path>\
+            "<alternativeEmulator><label>bsnes</label></alternativeEmulator>\n<gameList><game><path>./Golden Tactics (USA).sfc</path>\
              <altemulator>Snes9x - Current</altemulator></game></gameList>",
         );
         assert_eq!(rd.emulator("snes", rom), Emulator::Core("snes9x".into()));
@@ -1876,12 +1876,12 @@ mod tests {
     /// another device — then a launch that writes new progress.
     #[tokio::test]
     async fn a_download_gets_its_bios_and_save_and_a_launch_sends_the_new_save_back() {
-        const CHRONO: &str = "Chrono Trigger (USA)";
+        const GOLDEN: &str = "Golden Tactics (USA)";
         let root = std::env::temp_dir().join(format!("deckhand-launch-play-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("ra")).unwrap();
         fs::create_dir_all(root.join("games/snes")).unwrap();
-        fs::write(root.join(format!("games/snes/{CHRONO}.sfc")), "rom").unwrap();
+        fs::write(root.join(format!("games/snes/{GOLDEN}.sfc")), "rom").unwrap();
         fs::write(
             root.join("ra/retroarch.cfg"),
             format!(
@@ -1891,10 +1891,10 @@ mod tests {
             ),
         )
         .unwrap();
-        let save = root.join(format!("saves/snes/{CHRONO}.srm"));
+        let save = root.join(format!("saves/snes/{GOLDEN}.srm"));
         // A RomM with the game's BIOS, and a playthrough another device has already played through.
         let server = crate::fake_romm::FakeRomm::start().await;
-        server.name_rom(1, CHRONO);
+        server.name_rom(1, GOLDEN);
         server.firmware(7, "bios.bin", b"BIOS");
         server.played_elsewhere(1, b"from the other device");
 
@@ -1928,7 +1928,7 @@ mod tests {
             retroarch_config: settings.retroarch_config.clone(),
             store: root.join("store"),
         };
-        let mut game = installed(&[&format!("{CHRONO}.sfc")]);
+        let mut game = installed(&[&format!("{GOLDEN}.sfc")]);
         game.system_id = "snes".into();
         game.platform_id = Some(7);
         game.dir = root.join("games/snes");
@@ -1955,7 +1955,7 @@ mod tests {
         let plan = Plan::new(&resuming, &game);
         let states = sync::retroarch::locate(resuming.retroarch_config.as_deref()).unwrap().game_states_dir(&plan.rom, Some("snes9x")).unwrap();
         fs::create_dir_all(&states).unwrap();
-        fs::write(states.join(format!("{CHRONO}.state")), "state").unwrap();
+        fs::write(states.join(format!("{GOLDEN}.state")), "state").unwrap();
         let session = play(ctx, resuming, game, Stop::default(), |_| {}).await.unwrap();
         assert!(session.notes.iter().any(|n| n.contains("resumed from the newest save state")), "{:?}", session.notes);
         assert_eq!(server.current_save(1).as_deref(), Some(b"played here".as_slice()), "what it played is the playthrough's now");
@@ -1967,7 +1967,7 @@ mod tests {
     /// its settings as it quits, overwrote.
     #[tokio::test]
     async fn a_launch_not_resuming_keeps_retroarch_from_loading_the_auto_state_and_puts_its_setting_back() {
-        const GAME: &str = "Chrono Trigger (USA)";
+        const GAME: &str = "Golden Tactics (USA)";
         let root = std::env::temp_dir().join(format!("deckhand-launch-auto-load-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("ra")).unwrap();
@@ -2123,16 +2123,16 @@ mod tests {
     /// nothing of it — its save, that it is being played — goes to the game RomM keeps there now.
     #[tokio::test]
     async fn a_game_whose_id_a_rebuilt_romm_gave_to_another_plays_without_its_saves_moving() {
-        const MANA: &str = "Secret of Mana (USA)";
+        const HARBOUR: &str = "Sunken Harbour (USA)";
         let root = std::env::temp_dir().join(format!("deckhand-launch-rebuilt-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         fs::create_dir_all(root.join("ra")).unwrap();
         fs::create_dir_all(root.join("games/snes")).unwrap();
-        fs::write(root.join(format!("games/snes/{MANA}.sfc")), "rom").unwrap();
+        fs::write(root.join(format!("games/snes/{HARBOUR}.sfc")), "rom").unwrap();
         fs::write(root.join("ra/retroarch.cfg"), format!("savefile_directory = \"{}/saves\"\n", root.display())).unwrap();
-        let save = root.join(format!("saves/{MANA}.srm"));
-        let zipang = serde_json::json!({ "id": 1, "fs_name_no_ext": "Zipang (Japan)", "created_at": "2026-10-12T19:00:00+00:00" });
-        let (host, requests) = crate::stub_server::start_recording(vec![("GET /api/roms/1/simple", 200, zipang.to_string())]).await;
+        let save = root.join(format!("saves/{HARBOUR}.srm"));
+        let zephyr = serde_json::json!({ "id": 1, "fs_name_no_ext": "Zephyr (Japan)", "created_at": "2026-10-12T19:00:00+00:00" });
+        let (host, requests) = crate::stub_server::start_recording(vec![("GET /api/roms/1/simple", 200, zephyr.to_string())]).await;
 
         let settings = Settings {
             retroarch_config: Some(root.join("ra/retroarch.cfg")),
@@ -2145,11 +2145,11 @@ mod tests {
             retroarch_config: settings.retroarch_config.clone(),
             store: root.join("store"),
         };
-        let mut game = installed(&[&format!("{MANA}.sfc")]);
+        let mut game = installed(&[&format!("{HARBOUR}.sfc")]);
         game.system_id = "snes".into();
         game.platform_id = Some(7);
         game.dir = root.join("games/snes");
-        game.stamp = Some(Stamp { stem: MANA.into(), born: Some("2026-08-01T22:26:48+00:00".into()) });
+        game.stamp = Some(Stamp { stem: HARBOUR.into(), born: Some("2026-08-01T22:26:48+00:00".into()) });
 
         let mut stages = Vec::new();
         let session = play(ctx, settings, game, Stop::default(), |stage| stages.push(stage)).await.unwrap();
@@ -2157,7 +2157,7 @@ mod tests {
         assert!(session.exit.success && fs::read_to_string(&save).unwrap() == "played", "the game ran");
         assert_eq!(stages, [Stage::Running], "with no save going up, nothing waits on one after");
         assert_eq!(session.notes.len(), 1, "{:?}", session.notes);
-        assert!(session.notes[0].contains("\"Zipang (Japan)\""), "and says why its save stayed: {:?}", session.notes);
+        assert!(session.notes[0].contains("\"Zephyr (Japan)\""), "and says why its save stayed: {:?}", session.notes);
         let asked = requests.lock().unwrap().clone();
         assert!(asked.iter().all(|r| r.starts_with("GET /api/roms/1/simple")), "RomM was asked, and told nothing: {asked:?}");
         let _ = fs::remove_dir_all(&root);

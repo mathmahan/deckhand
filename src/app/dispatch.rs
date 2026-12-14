@@ -281,6 +281,15 @@ impl App {
                 Task::none()
             }
             Message::SteamChanged { add, games, restarted, result } => self.steam_changed(add, games, restarted, result),
+            Message::PlaythroughStarted(tile, from, result) => {
+                match &result {
+                    Ok(report) => self.watcher.wrote(&report.written),
+                    Err(_) => self.watcher.rebase(),
+                }
+                self.say(super::browse::started(from, &result));
+                // The page reads RomM again: there is a playthrough that was not there before.
+                self.load_saves(tile)
+            }
             Message::SaveRestored(tile, result) => {
                 match &result {
                     Ok(report) => self.watcher.wrote(&report.written),

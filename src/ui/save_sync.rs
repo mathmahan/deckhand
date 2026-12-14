@@ -509,7 +509,7 @@ mod tests {
         let state = |name: &str| Event { rom_id: None, name: name.into(), state: true, happened: Happened::Up };
         assert_eq!(thing(&state("Game.slot2.retroarch.deckhand.state")), "State in slot 2");
         assert_eq!(thing(&state("Game.auto.retroarch.deckhand.state")), "Auto state");
-        assert_eq!(thing(&state("ULUS10000_1.00_0.ppst")), "State");
+        assert_eq!(thing(&state("ULUS01237_1.00_0.ppst")), "State");
         assert_eq!(thing(&event(None, "Game.srm", Happened::Up)), "Save");
         assert_eq!(sentence("could not zip it (disk full)."), "Could not zip it (disk full).");
     }

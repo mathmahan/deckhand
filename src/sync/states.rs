@@ -110,7 +110,7 @@ impl Slot {
 }
 
 /// Where RetroArch keeps a state file's thumbnail: beside it, `.png` appended.
-fn thumbnail(state: &Path) -> PathBuf {
+pub(super) fn thumbnail(state: &Path) -> PathBuf {
     let mut name = state.file_name().unwrap_or_default().to_os_string();
     name.push(".png");
     state.with_file_name(name)
@@ -485,7 +485,7 @@ mod tests {
 
     #[test]
     fn a_slot_is_named_for_the_file_retroarch_writes_it_to_and_read_back_from_it() {
-        let stem = "Chrono Trigger (USA)";
+        let stem = "Golden Tactics (USA)";
         for (file, slot) in [("state", Slot::Number(0)), ("state3", Slot::Number(3)), ("state120", Slot::Number(120)), ("state.auto", Slot::Auto)] {
             let name = format!("{stem}.{file}");
             assert_eq!(Slot::of_file(&name, stem), Some(slot), "{name}");
@@ -496,8 +496,8 @@ mod tests {
         for not_a_slot in ["state.png", "state3.png", "state.auto.png", "state0", "state07", "srm"] {
             assert_eq!(Slot::of_file(&format!("{stem}.{not_a_slot}"), stem), None, "{not_a_slot}");
         }
-        assert!(is_slot_of("Chrono Trigger (USA).state7", stem));
-        assert!(!is_slot_of("Secret of Mana (USA).state", stem), "another game's");
+        assert!(is_slot_of("Golden Tactics (USA).state7", stem));
+        assert!(!is_slot_of("Sunken Harbour (USA).state", stem), "another game's");
         for not_a_name in ["03", "+3", "", "auto "] {
             assert_eq!(slot_named(not_a_name), None, "{not_a_name:?}");
         }
@@ -553,7 +553,7 @@ mod tests {
         assert_eq!(picture_beside(&dir.join("ULUS99999_1.00_0.ppst")), Some(dir.join("ULUS99999_1.00_0.jpg")));
         assert_eq!(picture_beside(&dir.join("SLUS-99999 (0000ABCD).01.p2s")), None, "PCSX2's is inside the state");
         assert_eq!(picture_beside(&dir.join("SCUS-99999_1.sav")), None, "and DuckStation's");
-        assert_eq!(picture_beside(&dir.join("GALE01.s01")), None, "Dolphin reads none");
+        assert_eq!(picture_beside(&dir.join("GQQZ01.s01")), None, "Dolphin reads none");
     }
 
     /// A DuckStation state of `version` whose picture is `width` by `height`, stored as `stored`
@@ -580,7 +580,7 @@ mod tests {
         fs::create_dir_all(&dir).unwrap();
 
         // PCSX2's, inside the state.
-        let p2s = dir.join("SLUS-20946 (399A49CA).01.p2s");
+        let p2s = dir.join("SLUS-29464 (399A49CA).01.p2s");
         let mut zip = zip::ZipWriter::new(fs::File::create(&p2s).unwrap());
         let stored = zip::write::SimpleFileOptions::default();
         zip.start_file("eeMemory.bin", stored).unwrap();
@@ -591,16 +591,16 @@ mod tests {
         assert_eq!(picture(&p2s), Some((b"pcsx2 png".to_vec(), "png")));
 
         // PPSSPP's, beside it under the same stem.
-        let ppst = dir.join("ULUS10538_2.00_0.ppst");
+        let ppst = dir.join("ULUS01234_2.00_0.ppst");
         fs::write(&ppst, b"state").unwrap();
-        fs::write(dir.join("ULUS10538_2.00_0.jpg"), b"ppsspp jpg").unwrap();
+        fs::write(dir.join("ULUS01234_2.00_0.jpg"), b"ppsspp jpg").unwrap();
         assert_eq!(picture(&ppst), Some((b"ppsspp jpg".to_vec(), "jpg")));
 
         // RetroArch's, beside it with `.png` appended.
-        let state = dir.join("Chrono Trigger (USA).state1");
+        let state = dir.join("Golden Tactics (USA).state1");
         fs::write(&state, b"state").unwrap();
         assert_eq!(picture(&state), None, "no thumbnail, no picture");
-        fs::write(dir.join("Chrono Trigger (USA).state1.png"), b"retroarch png").unwrap();
+        fs::write(dir.join("Golden Tactics (USA).state1.png"), b"retroarch png").unwrap();
         assert_eq!(picture(&state), Some((b"retroarch png".to_vec(), "png")));
 
         // DuckStation's, raw or compressed in its own header, as a PNG.
@@ -612,7 +612,7 @@ mod tests {
         };
         let zstd = ruzstd::encoding::compress_to_vec(&pixels[..], ruzstd::encoding::CompressionLevel::Fastest);
         for (version, compression, stored) in [(66, 7, &pixels), (88, 0, &pixels), (88, 1, &deflated), (88, 2, &zstd)] {
-            let sav = dir.join("SCUS-94423_1.sav");
+            let sav = dir.join("SCUS-91284_1.sav");
             fs::write(&sav, duckstation_state(version, compression, 2, 3, stored)).unwrap();
             let (png, ext) = picture(&sav).unwrap_or_else(|| panic!("version {version}, compression {compression}"));
             assert_eq!(ext, "png");
@@ -620,7 +620,7 @@ mod tests {
             assert_eq!((shown.width(), shown.height()), (2, 3));
             assert_eq!(shown.get_pixel(1, 0).0, [40, 200, 10, 255], "opaque, whatever its alpha said");
         }
-        let xz = dir.join("SCUS-94423_2.sav");
+        let xz = dir.join("SCUS-91284_2.sav");
         fs::write(&xz, duckstation_state(88, 3, 2, 3, &pixels)).unwrap();
         assert_eq!(picture(&xz), None, "XZ is not read");
         let short = duckstation_state(88, 0, 2, 3, &pixels);
@@ -628,7 +628,7 @@ mod tests {
         assert_eq!(duckstation_picture(&duckstation_state(88, 0, 3, 3, &pixels)), None, "fewer pixels than its size");
 
         // A state that is no zip, or holds no picture, goes up without one.
-        let bare = dir.join("SLUS-20946 (399A49CA).02.p2s");
+        let bare = dir.join("SLUS-29464 (399A49CA).02.p2s");
         fs::write(&bare, b"not a zip").unwrap();
         assert_eq!(picture(&bare), None);
         let _ = fs::remove_dir_all(&dir);

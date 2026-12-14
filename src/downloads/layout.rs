@@ -13,7 +13,7 @@
 //! Reading `file_path` as a subpath *within the rom's own folder*, which is what it looks like on a
 //! single-file rom (where it happens to equal `fs_path`), rebuilds the whole library path underneath
 //! the platform directory: a two-disc PS1 game lands in
-//! `roms/psx/roms_psx/roms/psx/Driver 2 (USA)/`. The generated `.m3u` still resolves, since the same
+//! `roms/psx/roms_psx/roms/psx/Drifter 2 (USA)/`. The generated `.m3u` still resolves, since the same
 //! wrong prefix is applied to it and to the files it names — so this is not a broken launch, it is a
 //! library shown as a `roms_psx` folder with every game buried three levels inside it.
 
@@ -38,7 +38,7 @@ pub fn safe_name(name: &str) -> String {
     if cleaned == "." || cleaned == ".." { "_".to_string() } else { cleaned.to_string() }
 }
 
-/// The rom's own directory on the server (`roms/psx/Driver 2 (USA)`), or None when it sits directly
+/// The rom's own directory on the server (`roms/psx/Drifter 2 (USA)`), or None when it sits directly
 /// in the platform folder and its files are the platform folder's own.
 ///
 /// Decided by what the files say rather than by the presence of a field: a rom has its own directory
@@ -217,9 +217,9 @@ mod tests {
     fn flat() -> RomDetail {
         RomDetail {
             id: 1,
-            fs_name: Some("Chrono Trigger (USA).sfc".into()),
+            fs_name: Some("Golden Tactics (USA).sfc".into()),
             fs_path: Some("roms/snes".into()),
-            files: vec![file(10, "roms/snes", "Chrono Trigger (USA).sfc")],
+            files: vec![file(10, "roms/snes", "Golden Tactics (USA).sfc")],
             ..Default::default()
         }
     }
@@ -228,13 +228,13 @@ mod tests {
     fn multi_disc() -> RomDetail {
         RomDetail {
             id: 2,
-            fs_name: Some("Driver 2 (USA)".into()),
+            fs_name: Some("Drifter 2 (USA)".into()),
             fs_path: Some("roms/psx".into()),
             files: vec![
-                file(20, "roms/psx/Driver 2 (USA)", "Driver 2 (USA) (Disc 1).cue"),
-                file(21, "roms/psx/Driver 2 (USA)", "Driver 2 (USA) (Disc 1).bin"),
-                file(22, "roms/psx/Driver 2 (USA)", "Driver 2 (USA) (Disc 2).cue"),
-                file(23, "roms/psx/Driver 2 (USA)", "Driver 2 (USA) (Disc 2).bin"),
+                file(20, "roms/psx/Drifter 2 (USA)", "Drifter 2 (USA) (Disc 1).cue"),
+                file(21, "roms/psx/Drifter 2 (USA)", "Drifter 2 (USA) (Disc 1).bin"),
+                file(22, "roms/psx/Drifter 2 (USA)", "Drifter 2 (USA) (Disc 2).cue"),
+                file(23, "roms/psx/Drifter 2 (USA)", "Drifter 2 (USA) (Disc 2).bin"),
             ],
             ..Default::default()
         }
@@ -246,18 +246,18 @@ mod tests {
         assert_eq!(rom_root(&detail), None, "its files are the platform folder's own");
         assert_eq!(local_subdirectory(&detail), None);
         assert_eq!(base_path(&detail), "roms/snes");
-        assert_eq!(relative_path(&detail.files[0], "roms/snes"), "Chrono Trigger (USA).sfc");
+        assert_eq!(relative_path(&detail.files[0], "roms/snes"), "Golden Tactics (USA).sfc");
     }
 
     #[test]
     fn a_rom_with_its_own_folder_keeps_it_and_nothing_above_it() {
         let detail = multi_disc();
-        assert_eq!(rom_root(&detail).as_deref(), Some("roms/psx/Driver 2 (USA)"));
-        assert_eq!(local_subdirectory(&detail).as_deref(), Some("Driver 2 (USA)"));
+        assert_eq!(rom_root(&detail).as_deref(), Some("roms/psx/Drifter 2 (USA)"));
+        assert_eq!(local_subdirectory(&detail).as_deref(), Some("Drifter 2 (USA)"));
         let base = base_path(&detail);
         // The library path above the rom's own folder is gone: this is what rebuilt
         // `roms/psx/roms_psx/roms/psx/…` when `file_path` was read as a subpath.
-        assert_eq!(relative_path(&detail.files[0], &base), "Driver 2 (USA) (Disc 1).cue");
+        assert_eq!(relative_path(&detail.files[0], &base), "Drifter 2 (USA) (Disc 1).cue");
     }
 
     #[test]
@@ -278,9 +278,9 @@ mod tests {
     fn a_nested_file_keeps_its_tree_under_the_rom_folder() {
         let detail = RomDetail {
             id: 3,
-            fs_name: Some("Demons Souls".into()),
+            fs_name: Some("Shrouded Keep".into()),
             fs_path: Some("roms/ps3".into()),
-            files: vec![file(30, "roms/ps3/Demons Souls/PS3_GAME/USRDIR", "EBOOT.BIN")],
+            files: vec![file(30, "roms/ps3/Shrouded Keep/PS3_GAME/USRDIR", "EBOOT.BIN")],
             ..Default::default()
         };
         let base = base_path(&detail);
@@ -317,21 +317,21 @@ mod tests {
         let discs: Vec<String> = multi_disc()
             .files
             .iter()
-            .map(|f| relative_path(f, "roms/psx/Driver 2 (USA)"))
+            .map(|f| relative_path(f, "roms/psx/Drifter 2 (USA)"))
             .collect();
         assert_eq!(
             m3u_content(&discs).as_deref(),
-            Some("Driver 2 (USA) (Disc 1).cue\nDriver 2 (USA) (Disc 2).cue\n"),
+            Some("Drifter 2 (USA) (Disc 1).cue\nDrifter 2 (USA) (Disc 2).cue\n"),
             "the raw .bin tracks belong to their .cue, not to the playlist"
         );
-        assert_eq!(m3u_content(&["Chrono Trigger (USA).sfc".to_string()]), None);
+        assert_eq!(m3u_content(&["Golden Tactics (USA).sfc".to_string()]), None);
         // One disc plus its own track is still one disc.
         assert_eq!(m3u_content(&["a.cue".to_string(), "a.bin".to_string()]), None);
     }
 
     #[test]
     fn names_that_cannot_travel_are_replaced_rather_than_dropped() {
-        assert_eq!(safe_name("Final Fantasy VII: Disc 1.cue"), "Final Fantasy VII_ Disc 1.cue");
+        assert_eq!(safe_name("Lantern Legend VII: Disc 1.cue"), "Lantern Legend VII_ Disc 1.cue");
         assert_eq!(safe_name(".."), "_");
         assert_eq!(safe_name("a/b"), "a_b");
         assert_eq!(safe_name("  spaced  "), "spaced");

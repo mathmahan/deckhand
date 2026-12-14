@@ -177,8 +177,16 @@ fn hints(ctx: &SavesContext<'_>) -> Vec<(&'static str, String)> {
     let mut hints = Vec::new();
     match ctx.focus.level {
         Level::Channels => {
-            if ctx.loaded().is_some_and(|c| !c.channels.is_empty()) {
+            if let Some(saves) = ctx.loaded().filter(|c| !c.channels.is_empty()) {
                 hints.push(("A", "Open it".to_string()));
+                // Only on a playthrough this device could move to, and is not on already.
+                let cursor = ctx.focus.channel(saves.channels.len());
+                if let Some(channel) = saves.get(cursor)
+                    && crate::sync::channels::takeable(channel)
+                    && saves.on_this_device.as_deref() != Some(channel.id.as_str())
+                {
+                    hints.push(("X", "Play on in it".to_string()));
+                }
             }
         }
         Level::History => {

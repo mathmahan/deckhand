@@ -21,7 +21,7 @@ use crate::fake_romm::FakeRomm;
 use crate::romm::RommClient;
 use crate::romm::models::ChannelKey;
 
-const GAME: &str = "Chrono Trigger (USA)";
+const GAME: &str = "Golden Tactics (USA)";
 const ROM_ID: i64 = 1;
 
 /// One device: a flat RetroArch install with the game on it, and the app's own store.
@@ -89,6 +89,64 @@ impl Device {
         self.launch_at().await.unwrap()
     }
 
+    /// Start a playthrough called `label`, as the game page's button does — see
+    /// [`super::channels::begin`].
+    async fn begin(&self, label: &str, from: super::channels::Start) -> Report {
+        super::channels::begin(&RommClient::new().unwrap(), &self.conn, &self.store(), &self.job(), label, from).await.unwrap()
+    }
+
+    /// Play on in the playthrough called `label`, as the Saves page's X does: its newest moment
+    /// comes down here and it becomes the one this device syncs — see [`super::channels::restore`].
+    async fn join(&self, label: &str) -> Report {
+        let client = RommClient::new().unwrap();
+        let channels = client.fetch_channels(&self.conn, ChannelKey::RomFile(ROM_ID)).await.unwrap();
+        let channel = channels.into_iter().find(|c| c.label == label).expect("a playthrough of that name");
+        let current = channel.current.clone().expect("a moment in it to come to");
+        super::channels::restore(&client, &self.conn, &self.store(), &self.job(), &channel.id, &current).await.unwrap()
+    }
+
+    /// This game as a playthrough verb takes it: the one save, with the states beside it only
+    /// where this device has a states folder at all, so a story about saves is weighed on saves.
+    fn job(&self) -> super::channels::Job {
+        super::channels::Job {
+            thread: Thread {
+                rom_id: ROM_ID,
+                stamp: None,
+                name: format!("{GAME}.srm"),
+                emulator: "snes9x".into(),
+                place: super::Place::File(self.save_path()),
+            },
+            key: ChannelKey::RomFile(ROM_ID),
+            states: self.states_dir().is_dir().then(|| super::channels::Here {
+                dir: self.states_dir(),
+                stem: GAME.into(),
+                core: "snes9x".into(),
+            }),
+        }
+    }
+
+    fn states_dir(&self) -> PathBuf {
+        self.root.join("ra/states")
+    }
+
+    /// The emulator writes a save state in slot `slot`.
+    fn put_state(&self, slot: u32, moment: &str) {
+        fs::create_dir_all(self.states_dir()).unwrap();
+        fs::write(self.states_dir().join(format!("{GAME}.state{slot}")), moment).unwrap();
+    }
+
+    /// The state files on this device now, by name.
+    fn states_here(&self) -> Vec<String> {
+        let mut found: Vec<String> = fs::read_dir(self.states_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        found.sort();
+        found
+    }
+
     /// The same, with the failure left for the caller.
     async fn launch_at(&self) -> Result<Report, String> {
         let install = retroarch::read(&self.root.join("ra/retroarch.cfg")).unwrap();
@@ -101,6 +159,138 @@ impl Drop for Device {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+#[tokio::test]
+async fn a_second_playthrough_starts_from_this_devices_save_and_is_the_one_it_syncs() {
+    let server = FakeRomm::start().await;
+    let deck = Device::new("branching", &server);
+    deck.play("chapter 1", server.now());
+    deck.launch().await;
+    let first = server.channels(ROM_ID)[0].id.clone();
+
+    // Starting one makes a second playthrough, with the save here as its first moment. Nothing on
+    // disk moves: this is the same save, now the start of two lines rather than one.
+    let report = deck.begin("speedrun", super::channels::Start::Here).await;
+    assert_eq!(report.pushed.len(), 1, "{report:?}");
+    assert_eq!(deck.save().as_deref(), Some("chapter 1"), "the save here is left where it is");
+    let channels = server.channels(ROM_ID);
+    assert_eq!(channels.len(), 2, "the playthrough it was on is left as it is");
+    let second = channels.iter().find(|c| c.label == "speedrun").expect("named as asked").id.clone();
+    assert_ne!(second, first);
+
+    // And this device is on it: playing on sends the next save there, while the playthrough it
+    // came from keeps the moment it had.
+    deck.play("chapter 2", server.now());
+    deck.launch().await;
+    assert_eq!(server.saves_in(&second), vec!["chapter 1", "chapter 2"], "both moments are the new line's");
+    assert_eq!(server.saves_in(&first), vec!["chapter 1"], "the first playthrough did not move");
+}
+
+/// The second device, which is the half of a playthrough that one device cannot test. A line
+/// started on one is nothing to another until it is joined: a device already on the first line
+/// stays on it and keeps playing there, and joining the new one is a thing the player does, once,
+/// on purpose.
+#[tokio::test]
+async fn a_playthrough_started_on_one_device_reaches_another_only_when_it_joins() {
+    let server = FakeRomm::start().await;
+    let (deck, pc) = (Device::new("joining-deck", &server), Device::new("joining-pc", &server));
+
+    // Both on the game's first playthrough, which is where a game that has only ever had one is.
+    deck.play("chapter 1", server.now());
+    deck.launch().await;
+    pc.launch().await;
+    assert_eq!(pc.save().as_deref(), Some("chapter 1"), "the pc took up where the deck was");
+    let first = server.channels(ROM_ID)[0].id.clone();
+
+    // The deck starts a second one and plays on in it.
+    deck.begin("speedrun", super::channels::Start::Here).await;
+    deck.play("a different route", server.now());
+    deck.launch().await;
+    let second = server.channels(ROM_ID).into_iter().find(|c| c.label == "speedrun").expect("named as asked").id.clone();
+
+    // The pc is not carried along. It is still on the first playthrough and its own progress goes
+    // there: a branch is a line of its own, not a move every device follows.
+    pc.play("chapter 2", server.now());
+    pc.launch().await;
+    assert_eq!(pc.save().as_deref(), Some("chapter 2"), "nothing of the deck's new line reached it");
+    assert_eq!(server.saves_in(&first), vec!["chapter 1", "chapter 2"], "the pc played on where it was");
+    assert_eq!(server.saves_in(&second), vec!["chapter 1", "a different route"], "and the deck's line is its own");
+
+    // Joining is deliberate, and it is a restore: the playthrough's newest moment comes down here,
+    // what was here is kept, and from then on this device plays on in that line.
+    pc.join("speedrun").await;
+    assert_eq!(pc.save().as_deref(), Some("a different route"), "the deck's newest moment is here now");
+    assert_eq!(pc.backups(), vec!["chapter 2"], "and what the pc had is beside it, not lost");
+
+    pc.play("further along that route", server.now());
+    pc.launch().await;
+    assert_eq!(
+        server.saves_in(&second),
+        vec!["chapter 1", "a different route", "further along that route"],
+        "both devices now play the same line"
+    );
+    assert_eq!(server.saves_in(&first), vec!["chapter 1", "chapter 2"], "and the first line did not move");
+}
+
+/// A device that has never synced this game has no memory to go by, so it joins the playthrough
+/// RomM itself calls the game's — the one labelled `default` — and not the newest.
+///
+/// This is what [`super::channels::pick`]'s middle rule is for, and the reason nothing in Deckhand
+/// moves that label about: it is RomM's word for the line a game's single save became, and a
+/// device arriving with nothing is right to take it.
+#[tokio::test]
+async fn a_device_that_has_never_synced_the_game_joins_the_playthrough_romm_calls_its_own() {
+    let server = FakeRomm::start().await;
+    let deck = Device::new("arriving-deck", &server);
+    deck.play("chapter 1", server.now());
+    deck.launch().await;
+    let first = server.channels(ROM_ID)[0].id.clone();
+
+    // A second line, left newer than the first, so which one arrives says which was picked.
+    deck.begin("speedrun", super::channels::Start::Here).await;
+    deck.play("a different route", server.now());
+    deck.launch().await;
+
+    let arriving = Device::new("arriving-pc", &server);
+    arriving.launch().await;
+    assert_eq!(arriving.save().as_deref(), Some("chapter 1"), "the first playthrough, not the newest");
+
+    // And it is on it, not merely holding its save: what it plays goes back to the same line.
+    arriving.play("chapter 2", server.now());
+    arriving.launch().await;
+    assert_eq!(server.saves_in(&first), vec!["chapter 1", "chapter 2"]);
+}
+
+/// Starting one clean: this device's save and its states go to the backups and come off the disk,
+/// so the game opens where a game never played opens. The playthrough it was on keeps every moment
+/// it had, and the first save of the new run is the new playthrough's first moment.
+#[tokio::test]
+async fn a_clean_playthrough_sets_this_devices_save_aside_and_takes_the_next_save_as_its_first_moment() {
+    let server = FakeRomm::start().await;
+    let deck = Device::new("clean", &server);
+    deck.play("chapter 1", server.now());
+    deck.launch().await;
+    let first = server.channels(ROM_ID)[0].id.clone();
+    deck.put_state(1, "a moment of chapter 1");
+
+    let report = deck.begin("second time through", super::channels::Start::Clean).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.pushed.len(), 0, "a clean start sends nothing: the playthrough begins empty");
+    assert_eq!(deck.save(), None, "the save is off the disk, so the game starts over");
+    assert!(deck.states_here().is_empty(), "and so are the states that went with it");
+    assert_eq!(deck.backups(), vec!["a moment of chapter 1", "chapter 1"], "both are kept, and nothing is lost");
+    assert_eq!(server.saves_in(&first), vec!["chapter 1"], "the playthrough it was on keeps what it held");
+
+    // And this device is on the new one: the first save of the new run goes there, not into the
+    // playthrough the save that was here belonged to.
+    let channels = server.channels(ROM_ID);
+    assert_eq!(channels.len(), 2, "the new playthrough is there, holding nothing yet");
+    let second = channels.iter().find(|c| c.label == "second time through").expect("named as asked").id.clone();
+    deck.play("a fresh start", server.now());
+    deck.launch().await;
+    assert_eq!(server.saves_in(&second), vec!["a fresh start"], "the new run's first save is its first moment");
+    assert_eq!(server.saves_in(&first), vec!["chapter 1"], "and the first playthrough still did not move");
 }
 
 /// The channel engine over `threads`, as a sync of this game runs it: one job each, keyed to the
@@ -324,7 +514,7 @@ async fn a_set_travels_as_one_zip_hashed_as_romm_hashes_it() {
     let server = FakeRomm::start().await;
     let (deck, pc) = (Device::new("set-deck", &server), Device::new("set-pc", &server));
     let card = |device: &Device| device.root.join("memcards/Mcd001.ps2");
-    let folder = "BASLUS-20946GTA5";
+    let folder = "BASLUS-29464EMBR";
     let write = |device: &Device, contents: &str| {
         let dir = card(device).join(folder);
         fs::create_dir_all(&dir).unwrap();
@@ -392,7 +582,7 @@ async fn a_game_with_several_separate_saves_is_left_alone_and_told_why() {
             }),
         }
     };
-    let threads = vec![set("BASLUS-20946GTA5", "slot 1"), set("BASLUS-20946GTA5-2", "slot 2")];
+    let threads = vec![set("BASLUS-29464EMBR", "slot 1"), set("BASLUS-29464EMBR-2", "slot 2")];
     let report = through_channels(&deck, threads).await;
 
     assert!(report.pushed.is_empty() && report.pulled.is_empty() && report.conflicts.is_empty(), "{report:?}");
@@ -461,21 +651,21 @@ async fn the_same_save_already_on_both_sides_is_agreed_without_moving_it() {
 async fn the_settings_sweep_syncs_every_game_through_its_own_channel() {
     let server = FakeRomm::start().await;
     let deck = Device::new("sweep", &server);
-    deck.play("chrono progress", server.now());
-    fs::write(deck.root.join("ra/saves/Secret of Mana (USA).srm"), "mana progress").unwrap();
+    deck.play("golden progress", server.now());
+    fs::write(deck.root.join("ra/saves/Sunken Harbour (USA).srm"), "harbour progress").unwrap();
     fs::write(deck.root.join("ra/saves/Homebrew Thing.srm"), "homebrew").unwrap();
     let builds = vec![
         super::Build { rom_id: ROM_ID, stem: GAME.into(), system_id: "snes".into(), born: None },
-        super::Build { rom_id: 2, stem: "Secret of Mana (USA)".into(), system_id: "snes".into(), born: None },
+        super::Build { rom_id: 2, stem: "Sunken Harbour (USA)".into(), system_id: "snes".into(), born: None },
     ];
     let install = retroarch::read(&deck.root.join("ra/retroarch.cfg")).unwrap();
     let report = super::run(&RommClient::new().unwrap(), &deck.conn, &install, &builds, &deck.store(), &[], None).await.unwrap();
 
     let mut pushed = report.pushed.clone();
     pushed.sort();
-    assert_eq!(pushed, [format!("{GAME}.srm"), "Secret of Mana (USA).srm".to_string()], "{report:?}");
+    assert_eq!(pushed, [format!("{GAME}.srm"), "Sunken Harbour (USA).srm".to_string()], "{report:?}");
     assert_eq!(report.unmatched, ["Homebrew Thing.srm"]);
-    assert_eq!(server.current_save(2).as_deref(), Some(b"mana progress".as_slice()));
+    assert_eq!(server.current_save(2).as_deref(), Some(b"harbour progress".as_slice()));
     assert_eq!(server.channels(ROM_ID).len() + server.channels(2).len(), 2, "one playthrough each, not one between them");
 }
 
@@ -483,19 +673,19 @@ async fn the_settings_sweep_syncs_every_game_through_its_own_channel() {
 async fn a_sync_for_one_changed_save_sends_only_that_game() {
     let server = FakeRomm::start().await;
     let deck = Device::new("narrow", &server);
-    deck.play("chrono progress", server.now());
-    let mana = deck.root.join("ra/saves/Secret of Mana (USA).srm");
-    fs::write(&mana, "mana progress").unwrap();
+    deck.play("golden progress", server.now());
+    let harbour = deck.root.join("ra/saves/Sunken Harbour (USA).srm");
+    fs::write(&harbour, "harbour progress").unwrap();
     let builds = vec![
         super::Build { rom_id: ROM_ID, stem: GAME.into(), system_id: "snes".into(), born: None },
-        super::Build { rom_id: 2, stem: "Secret of Mana (USA)".into(), system_id: "snes".into(), born: None },
+        super::Build { rom_id: 2, stem: "Sunken Harbour (USA)".into(), system_id: "snes".into(), born: None },
     ];
     let install = retroarch::read(&deck.root.join("ra/retroarch.cfg")).unwrap();
     let report =
-        super::run(&RommClient::new().unwrap(), &deck.conn, &install, &builds, &deck.store(), &[], Some(&[mana])).await.unwrap();
-    assert_eq!(report.pushed, ["Secret of Mana (USA).srm"], "{report:?}");
+        super::run(&RommClient::new().unwrap(), &deck.conn, &install, &builds, &deck.store(), &[], Some(&[harbour])).await.unwrap();
+    assert_eq!(report.pushed, ["Sunken Harbour (USA).srm"], "{report:?}");
     assert!(server.rows(ROM_ID).is_empty(), "the save that did not change was not sent");
-    assert_eq!(server.current_save(2).as_deref(), Some(b"mana progress".as_slice()));
+    assert_eq!(server.current_save(2).as_deref(), Some(b"harbour progress".as_slice()));
 }
 
 #[tokio::test]

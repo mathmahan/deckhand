@@ -370,7 +370,7 @@ pub fn test_sort_title(title: &str) -> String {
     sort_title(title)
 }
 
-/// Lowercase and drop a leading article, so "The Legend of Zelda" sorts under L.
+/// Lowercase and drop a leading article, so "The Lost City" sorts under L.
 fn sort_title(title: &str) -> String {
     let lower = title.trim().to_lowercase();
     for article in ["the ", "a ", "an "] {
@@ -692,9 +692,9 @@ mod tests {
     #[test]
     fn what_romm_says_of_a_game_beyond_its_metadata_is_carried() {
         let json = serde_json::json!({
-            "id": 37, "name": "Chrono Trigger", "fs_name": "Chrono Trigger (USA) (Rev 1).sfc",
+            "id": 37, "name": "Golden Tactics", "fs_name": "Golden Tactics (USA) (Rev 1).sfc",
             "regions": ["USA"], "revision": "1", "tags": ["Beta"],
-            "alternative_names": ["CT", "Chrono Trigger"],
+            "alternative_names": ["GT", "Golden Tactics"],
             "missing_from_fs": false, "has_file_on_disk": false,
             "merged_ra_metadata": { "achievements": [{ "title": "One" }, { "title": "Two" }] },
             "rom_user": { "status": "completed_100", "backlogged": true, "now_playing": false, "hidden": true }
@@ -703,7 +703,7 @@ mod tests {
         assert!(rom.hidden(), "hidden is the loader's to leave out");
         let game = Game::from_rom(&rom, "snes", "https://romm.local", &HashMap::new());
         assert_eq!(game.build.as_deref(), Some("USA · Rev 1 · Beta"));
-        assert_eq!(game.alt_names, ["CT"], "the title itself is not another name");
+        assert_eq!(game.alt_names, ["GT"], "the title itself is not another name");
         assert!(game.unavailable, "RomM holds no file for it");
         assert_eq!(game.achievements, 2);
         assert_eq!(game.status, Some(PlayStatus::Completed100));
@@ -779,34 +779,34 @@ mod tests {
     #[test]
     fn a_rom_is_the_same_by_its_row_in_romm_or_its_file_and_its_history_only_by_its_row() {
         let stamp = |stem: &str, born: Option<&str>| Stamp { stem: stem.into(), born: born.map(str::to_string) };
-        let mana = stamp("Secret of Mana (USA)", Some("2026-08-01"));
-        assert!(mana.same_rom(&stamp("Secret of Mana (USA) (Rev 1)", Some("2026-08-01"))), "renamed in RomM");
-        assert!(mana.same_rom(&stamp("secret of mana (usa)", Some("2026-10-12"))), "scanned into a rebuilt RomM");
-        assert!(!mana.same_rom(&stamp("Zipang (Japan)", Some("2026-10-12"))));
-        assert!(mana.same_rom(&stamp("Secret of Mana (USA)", None)), "a sibling build, listed without a date");
-        assert!(mana.same_row(&stamp("Secret of Mana (USA) (Rev 1)", Some("2026-08-01"))));
-        assert!(!mana.same_row(&stamp("Secret of Mana (USA)", Some("2026-10-12"))), "a rebuilt RomM's row is a new one");
-        assert!(mana.same_row(&stamp("Secret of Mana (USA)", None)));
+        let harbour = stamp("Sunken Harbour (USA)", Some("2026-08-01"));
+        assert!(harbour.same_rom(&stamp("Sunken Harbour (USA) (Rev 1)", Some("2026-08-01"))), "renamed in RomM");
+        assert!(harbour.same_rom(&stamp("sunken harbour (usa)", Some("2026-10-12"))), "scanned into a rebuilt RomM");
+        assert!(!harbour.same_rom(&stamp("Zephyr (Japan)", Some("2026-10-12"))));
+        assert!(harbour.same_rom(&stamp("Sunken Harbour (USA)", None)), "a sibling build, listed without a date");
+        assert!(harbour.same_row(&stamp("Sunken Harbour (USA) (Rev 1)", Some("2026-08-01"))));
+        assert!(!harbour.same_row(&stamp("Sunken Harbour (USA)", Some("2026-10-12"))), "a rebuilt RomM's row is a new one");
+        assert!(harbour.same_row(&stamp("Sunken Harbour (USA)", None)));
     }
 
     #[test]
     fn a_build_s_stamp_and_where_a_file_name_is_now_come_from_the_library() {
-        let mut zelda = game(10, "Zelda", None, Some("2026-08-01"));
-        zelda.sibling_ids = vec![11];
-        zelda.file_stems = vec![(10, "Zelda (USA)".into()), (11, "Zelda (Europe)".into())];
-        let library = library(vec![zelda]);
-        assert_eq!(library.stamp(10), Some(Stamp { stem: "Zelda (USA)".into(), born: Some("2026-08-01".into()) }));
-        assert_eq!(library.stamp(11), Some(Stamp { stem: "Zelda (Europe)".into(), born: None }), "RomM lists a sibling without its date");
+        let mut embers = game(10, "Embers", None, Some("2026-08-01"));
+        embers.sibling_ids = vec![11];
+        embers.file_stems = vec![(10, "Embers (USA)".into()), (11, "Embers (Europe)".into())];
+        let library = library(vec![embers]);
+        assert_eq!(library.stamp(10), Some(Stamp { stem: "Embers (USA)".into(), born: Some("2026-08-01".into()) }));
+        assert_eq!(library.stamp(11), Some(Stamp { stem: "Embers (Europe)".into(), born: None }), "RomM lists a sibling without its date");
         assert_eq!(library.stamp(12), None);
-        assert_eq!(library.builds_named("snes", &["zelda (europe)".into()]), [11]);
-        assert!(library.builds_named("gba", &["Zelda (Europe)".into()]).is_empty(), "only on the game's own system");
+        assert_eq!(library.builds_named("snes", &["embers (europe)".into()]), [11]);
+        assert!(library.builds_named("gba", &["Embers (Europe)".into()]).is_empty(), "only on the game's own system");
     }
 
     #[test]
     fn leading_articles_do_not_bunch_games_under_t() {
-        assert_eq!(sort_title("The Legend of Zelda"), "legend of zelda");
-        assert_eq!(sort_title("A Link to the Past"), "link to the past");
-        assert_eq!(sort_title("Chrono Trigger"), "chrono trigger");
+        assert_eq!(sort_title("The Chronicle of Embers"), "chronicle of embers");
+        assert_eq!(sort_title("A Whisper in the Dark"), "whisper in the dark");
+        assert_eq!(sort_title("Golden Tactics"), "golden tactics");
     }
 
     #[test]
@@ -852,18 +852,18 @@ mod tests {
         assert_eq!(shelves[1].games.len(), 1);
     }
 
-    /// Zelda's USA build, with its Europe build grouped under it.
-    fn zelda() -> Rom {
+    /// Embers's USA build, with its Europe build grouped under it.
+    fn embers() -> Rom {
         Rom {
             id: 10,
-            name: Some("Zelda".into()),
-            fs_name: Some("Zelda (USA).sfc".into()), fs_name_no_ext: None, fs_extension: Some("sfc".into()),
+            name: Some("Embers".into()),
+            fs_name: Some("Embers (USA).sfc".into()), fs_name_no_ext: None, fs_extension: Some("sfc".into()),
             file_name: None, platform_id: None, platform_slug: None, summary: None,
             path_cover_small: None, path_cover_s: None, path_cover_large: None, path_cover_l: None,
             rom_user: None, metadatum: None, created_at: None, updated_at: None,
             sibling_roms: vec![crate::romm::models::SiblingRom {
                 id: 11,
-                fs_name_no_ext: Some("Zelda (Europe)".into()),
+                fs_name_no_ext: Some("Embers (Europe)".into()),
             }],
             ss_metadata: None,
             fs_size_bytes: None,
@@ -876,7 +876,7 @@ mod tests {
             regions: vec!["USA".into()],
             revision: Some("1".into()),
             tags: Vec::new(),
-            alternative_names: vec!["LttP".into()],
+            alternative_names: vec!["WitD".into()],
             merged_ra_metadata: None,
             ra_id: None,
         }
@@ -885,14 +885,14 @@ mod tests {
     #[test]
     fn a_sibling_build_s_play_counts_as_the_game_being_played() {
         let played = HashMap::from([(11, "2026-05-05T00:00:00".to_string())]);
-        let g = Game::from_rom(&zelda(), "snes", "https://romm.local", &played);
+        let g = Game::from_rom(&embers(), "snes", "https://romm.local", &played);
         assert_eq!(g.last_played.as_deref(), Some("2026-05-05T00:00:00"));
     }
 
     #[test]
     fn every_build_s_file_stem_is_kept_the_tile_s_own_first() {
         // Without the extension — a save is named after the file, not the file name.
-        let g = Game::from_rom(&zelda(), "snes", "https://romm.local", &HashMap::new());
-        assert_eq!(g.file_stems, vec![(10, "Zelda (USA)".to_string()), (11, "Zelda (Europe)".to_string())]);
+        let g = Game::from_rom(&embers(), "snes", "https://romm.local", &HashMap::new());
+        assert_eq!(g.file_stems, vec![(10, "Embers (USA)".to_string()), (11, "Embers (Europe)".to_string())]);
     }
 }

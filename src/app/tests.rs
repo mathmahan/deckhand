@@ -561,7 +561,12 @@ mod render {
         history.extend(snapshots[1..].iter().cloned());
         app.game_saves.insert(
             game.rom_id,
-            Ok(Arc::new(GameChannels { channels, device_id: Some("deck".into()), without: Vec::new() })),
+            Ok(Arc::new(GameChannels {
+                channels,
+                device_id: Some("deck".into()),
+                on_this_device: Some(CHANNEL.to_string()),
+                ..Default::default()
+            })),
         );
         app.channel_history.insert(CHANNEL.to_string(), Ok(Arc::new(History { snapshots: history, more: false })));
         (app, game)
@@ -600,10 +605,32 @@ mod render {
         app.saves_focus = SavesFocus::opening();
         // Both levels: the game's playthroughs, then one playthrough's history.
         snapshot(&app, "saves-channels");
+        // On the other playthrough, where X means move to it — it is hidden on the one this device
+        // is on, which is where the cursor starts.
+        let _ = app.update(Message::Nav(Direction::Down));
+        snapshot(&app, "saves-channel-to-move-to");
+        app.saves_focus = SavesFocus::opening();
         app.saves_focus.enter();
         assert_eq!(app.saves_focus.level, Level::History);
         let _ = app.update(Message::Nav(Direction::Down));
         snapshot(&app, "saves-history");
+
+        // And the question every new playthrough is asked, over the game page it is started from —
+        // which only a game on this device has.
+        app.downloads.enqueue(QueueItem {
+            rom_id: game.rom_id,
+            title: game.title.clone(),
+            system_id: game.system_id.clone(),
+            ..Default::default()
+        });
+        app.downloads.start_next();
+        app.downloads.finish(game.rom_id, Ok(installed(game.rom_id, &game.title, 1024)));
+        app.screen = Screen::Browsing(Route::Detail { rom_id: game.rom_id, from: Box::new(Route::Home) });
+        let _ = app.update(Message::DetailAction(crate::ui::detail::Action::NewPlaythrough));
+        snapshot(&app, "saves-name-playthrough");
+        app.entry.as_mut().expect("asks what to call it").entry.text = "Second time through".into();
+        let _ = app.finish_entry();
+        snapshot(&app, "saves-how-it-starts");
     }
 
     #[test]
@@ -657,7 +684,7 @@ mod render {
         app.library = Arc::new(Library::new(app.library.systems.clone(), games));
         app.collection_sources = Some(Ok((
             Vec::new(),
-            vec![VirtualCollection { id: "f-1".into(), name: Some("Ace Combat".into()), kind: "franchise".into(), rom_ids: ids }],
+            vec![VirtualCollection { id: "f-1".into(), name: Some("Sky Duel".into()), kind: "franchise".into(), rom_ids: ids }],
         )));
         app.rebuild_collections();
         let _ = app.update(Message::OpenCollection("virtual:f-1".into()));
@@ -907,11 +934,11 @@ mod render {
         let mut games: Vec<Game> = app.library.all_games().to_vec();
         let tile = games[1].rom_id;
         games[1].sibling_ids = vec![9001];
-        games[1].file_stems = vec![(tile, "Final Fantasy VII (USA)".into()), (9001, "Final Fantasy VII (Europe) (Rev 1)".into())];
+        games[1].file_stems = vec![(tile, "Lantern Legend VII (USA)".into()), (9001, "Lantern Legend VII (Europe) (Rev 1)".into())];
         app.library = Arc::new(Library::new(app.library.systems.clone(), games));
         let disc = |id: i64, n: u32| RomFile {
             id,
-            file_name: format!("Final Fantasy VII (USA) (Disc {n}).chd"),
+            file_name: format!("Lantern Legend VII (USA) (Disc {n}).chd"),
             file_size_bytes: 700 * 1024 * 1024,
             file_path: "roms/psx".into(),
             category: Some("game".into()),
@@ -1083,12 +1110,12 @@ mod render {
         snapshot(&app, "picks-browse");
 
         let badge = format!("{}/assets/romm/resources/roms/1/37/retroachievements/badges/60274.png", app.host());
-        let list: Vec<Achievement> = ["Don't Spend It All in One Place", "The Fair", "End of Time"]
+        let list: Vec<Achievement> = ["Don't Spend It All in One Place", "The Fair", "The Last Hour"]
             .iter()
             .enumerate()
             .map(|(i, title)| Achievement {
                 title: (*title).into(),
-                description: Some("Get your allowance from Mom".into()),
+                description: Some("Collect your first coin purse".into()),
                 points: Some(2 + i as i64 * 5),
                 num_awarded: Some(19_293 / (i as i64 + 1)),
                 badge_path: Some("/assets/romm/resources/roms/1/37/retroachievements/badges/60274.png".into()),
@@ -1233,7 +1260,7 @@ mod render {
         snapshot(&app, "handover-saving");
         // A game with no cover on hand, its name long enough to wrap.
         let mut long = games[1].clone();
-        long.title = "The Legend of Zelda: Ocarina of Time — Master Quest (Europe) (En,Fr,De)".into();
+        long.title = "The Chronicle of Embers: Song of the Deep — Master Quest (Europe) (En,Fr,De)".into();
         games[1] = long;
         app.library = Arc::new(Library::new(app.library.systems.clone(), games.clone()));
         app.handover = Some(Handover { rom_id: games[1].rom_id, closing: false, since });
@@ -1908,7 +1935,12 @@ fn a_games_channels(rom_id: i64, channel_id: &str, moments: &[i64]) -> (crate::g
     .unwrap();
     channel.current = snapshots.first().cloned();
     (
-        crate::game_saves::GameChannels { channels: vec![channel], device_id: Some("deck".into()), without: Vec::new() },
+        crate::game_saves::GameChannels {
+            on_this_device: Some(channel.id.clone()),
+            channels: vec![channel],
+            device_id: Some("deck".into()),
+            ..Default::default()
+        },
         crate::game_saves::History { snapshots, more: false },
     )
 }
@@ -1952,6 +1984,223 @@ fn a_games_playthroughs_are_counted_on_its_page_and_its_history_is_walked_inside
     assert!(matches!(&app.screen, Screen::Browsing(Route::Detail { rom_id, .. }) if *rom_id == game.rom_id));
 }
 
+/// A second playthrough of the same game, with a moment of its own — or none, for one nothing has
+/// been pushed into yet.
+#[cfg(test)]
+fn another_playthrough(id: &str, label: &str, rom_id: i64, current: Option<i64>) -> crate::romm::models::Channel {
+    let mut channel: crate::romm::models::Channel = serde_json::from_value(serde_json::json!({
+        "id": id, "label": label, "is_own": true, "updated_at": "2026-09-20T12:00:00Z",
+        "snapshot_count": i64::from(current.is_some()), "current_snapshot_id": current,
+    }))
+    .unwrap();
+    channel.current = current.map(|snapshot| {
+        serde_json::from_value(serde_json::json!({
+            "id": snapshot, "kind": "channel", "channel_id": id, "rom_id": rom_id,
+            "created_at": "2026-09-20T12:00:00Z", "device": { "id": "pc", "name": "Living room PC" },
+            "save": { "id": snapshot, "content_hash": "b".repeat(32), "file_size_bytes": 4096 },
+        }))
+        .unwrap()
+    });
+    channel
+}
+
+/// The saves page of a game with two playthroughs, the device on the first, and the game here so a
+/// restore has somewhere to put a save.
+#[cfg(test)]
+fn on_a_game_with_two_playthroughs(
+    others: impl FnOnce(i64) -> Vec<crate::romm::models::Channel>,
+) -> (App, crate::library::Game) {
+    let mut app = paired_fixtures(12);
+    let game = app.library.all_games()[2].clone();
+    let channel = "01a26600-0000-7000-8000-00000000000f";
+    let (mut channels, _) = a_games_channels(game.rom_id, channel, &[1, 2]);
+    channels.channels.extend(others(game.rom_id));
+    app.downloads.enqueue(QueueItem {
+        rom_id: game.rom_id,
+        title: game.title.clone(),
+        system_id: game.system_id.clone(),
+        ..Default::default()
+    });
+    app.downloads.start_next();
+    app.downloads.finish(game.rom_id, Ok(installed(game.rom_id, &game.title, 1024)));
+    let _ = app.update(Message::OpenDetail(game.rom_id));
+    let _ = app.update(Message::SavesLoaded(game.rom_id, Ok(Arc::new(channels))));
+    let _ = app.update(Message::DetailAction(crate::ui::detail::Action::Saves));
+    (app, game)
+}
+
+#[test]
+fn moving_to_another_playthrough_asks_first_and_brings_its_newest_moment_down() {
+    let (mut app, game) =
+        on_a_game_with_two_playthroughs(|rom| vec![another_playthrough("01a26600-0000-7000-8000-000000000010", "Second run", rom, Some(9))]);
+
+    // The cursor starts on the one this device is on, which is not a move.
+    let _ = app.update(Message::PinSnapshot(game.rom_id));
+    assert!(app.banner.as_deref().unwrap().contains("is on already"), "{:?}", app.banner);
+    assert!(app.pick.is_none(), "and nothing is asked");
+
+    // The other one asks first, on the safe answer, and staying changes nothing.
+    let _ = app.update(Message::Nav(Direction::Down));
+    let _ = app.update(Message::PinSnapshot(game.rom_id));
+    let picker = &app.pick.as_ref().expect("asks first").picker;
+    assert_eq!((picker.title.as_str(), picker.cursor), ("Play on in \"Second run\"?", 1));
+    let _ = app.view();
+    assert_eq!(app.update(Message::Picked(1)).units(), 0, "stayed: nothing happens");
+
+    // Taken, it brings that playthrough's newest moment down — the same path a moment of history
+    // is restored by, which is what points this device at the playthrough it came from.
+    let _ = app.update(Message::PinSnapshot(game.rom_id));
+    assert!(app.update(Message::Picked(0)).units() > 0, "under way");
+    assert!(app.banner.as_deref().unwrap().starts_with("Moving to that playthrough"), "{:?}", app.banner);
+}
+
+#[test]
+fn a_new_playthrough_is_named_first_and_will_not_take_a_name_the_game_already_has() {
+    let (mut app, _) = on_a_game_with_two_playthroughs(|rom| {
+        vec![another_playthrough("01a26600-0000-7000-8000-000000000014", "Second run", rom, Some(9))]
+    });
+    // Back to the game page, where a playthrough is started.
+    let _ = app.update(Message::Dismiss);
+    let _ = app.update(Message::DetailAction(crate::ui::detail::Action::NewPlaythrough));
+    let entry = app.entry.as_ref().expect("asks what to call it");
+    assert_eq!(entry.entry.title, "Name the new playthrough");
+
+    // Nameless, and then a name the game already uses — in any case — are refused under the field,
+    // with the field still open to correct.
+    for (typed, expected) in [("   ", "give the playthrough a name"), ("DEFAULT", "already has a playthrough called")] {
+        app.entry.as_mut().unwrap().entry.text = typed.to_string();
+        let _ = app.finish_entry();
+        let error = app.entry.as_ref().expect("still open").entry.error.clone().unwrap_or_default();
+        assert!(error.contains(expected), "typed {typed:?}, said {error:?}");
+    }
+
+    // A name of its own gets as far as the question every new playthrough is asked.
+    app.entry.as_mut().unwrap().entry.text = "Speedrun".into();
+    let _ = app.finish_entry();
+    assert!(app.entry.is_none(), "the field is done with");
+    let picker = &app.pick.as_ref().expect("asks how it starts").picker;
+    assert!(picker.title.contains("Speedrun"), "named in the question: {:?}", picker.title);
+    let rows: Vec<&str> = picker.rows.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(rows, ["From the save here", "With nothing", "Not now"]);
+
+    // Backing out of that question starts nothing.
+    assert_eq!(app.update(Message::Picked(2)).units(), 0, "stayed: nothing happens");
+    assert!(app.pick.is_none(), "the question is done with");
+    assert!(!app.banner.as_deref().unwrap_or_default().contains("Starting"), "{:?}", app.banner);
+}
+
+/// Both answers to that question start the playthrough — what differs is what the engine is asked
+/// for, which [`what_is_said_of_a_playthrough_that_was_asked_for`] covers.
+#[test]
+fn either_way_a_named_playthrough_is_under_way_once_the_question_is_answered() {
+    for row in [0, 1] {
+        let (mut app, _) = on_a_game_with_two_playthroughs(|rom| {
+            vec![another_playthrough("01a26600-0000-7000-8000-000000000014", "Second run", rom, Some(9))]
+        });
+        let _ = app.update(Message::Dismiss);
+        let _ = app.update(Message::DetailAction(crate::ui::detail::Action::NewPlaythrough));
+        app.entry.as_mut().unwrap().entry.text = "Speedrun".into();
+        let _ = app.finish_entry();
+        assert!(app.update(Message::Picked(row)).units() > 0, "row {row}: under way");
+        assert!(app.banner.as_deref().unwrap().contains("Starting \"Speedrun\""), "row {row}: {:?}", app.banner);
+    }
+}
+
+/// What the player is told once the engine has answered, which is the only place the two kinds of
+/// start are told apart.
+#[test]
+fn what_is_said_of_a_playthrough_that_was_asked_for() {
+    use crate::app::browse::started;
+    use crate::sync::channels::Start;
+    use crate::sync::{Event, Happened, Report};
+    let report = |fill: fn(&mut Report)| {
+        let mut report = Report::default();
+        fill(&mut report);
+        Ok(report)
+    };
+    let said = |from, result: &Result<Report, String>| started(from, result);
+
+    assert!(said(Start::Here, &Err("not paired".into())).contains("Couldn't start it: not paired"));
+    assert!(
+        said(Start::Clean, &report(|r| r.failed.push("a.srm: RomM refused it".into()))).contains("RomM refused it"),
+        "a failure is said whichever kind it was"
+    );
+
+    let pushed = report(|r| r.pushed.push("a.srm".into()));
+    assert!(said(Start::Here, &pushed).contains("first moment"), "{}", said(Start::Here, &pushed));
+
+    // Nothing failed and nothing went up: there was nothing here to carry on from, and the engine
+    // said so in its own words rather than the banner guessing.
+    let empty_handed = report(|r| {
+        r.events.push(Event {
+            rom_id: Some(1),
+            name: "a.srm".into(),
+            state: false,
+            happened: Happened::LeftAlone("there is no save on this device to start a playthrough from".into()),
+        });
+    });
+    assert!(said(Start::Here, &empty_handed).contains("no save on this device"), "{}", said(Start::Here, &empty_handed));
+
+    let set_aside = report(|r| r.removed.push("a.srm: set aside in /tmp".into()));
+    assert!(said(Start::Clean, &set_aside).contains("save-backups"), "{}", said(Start::Clean, &set_aside));
+    assert!(
+        said(Start::Clean, &report(|_| {})).contains("no save here to set aside"),
+        "a clean start with nothing to set aside does not claim it kept one"
+    );
+}
+
+#[test]
+fn a_playthrough_this_device_cannot_play_on_in_says_why_and_asks_nothing() {
+    let (mut app, game) = on_a_game_with_two_playthroughs(|rom| {
+        vec![
+            another_playthrough("01a26600-0000-7000-8000-000000000011", "Fresh run", rom, None),
+            crate::romm::models::Channel {
+                is_own: false,
+                owner_username: "ada".into(),
+                ..another_playthrough("01a26600-0000-7000-8000-000000000012", "Ada's run", rom, Some(8))
+            },
+            crate::romm::models::Channel {
+                is_hardcore: true,
+                ..another_playthrough("01a26600-0000-7000-8000-000000000013", "Hardcore", rom, Some(7))
+            },
+        ]
+    });
+
+    for expected in ["nothing in it yet", "ada's", "hardcore run"] {
+        let _ = app.update(Message::Nav(Direction::Down));
+        let _ = app.update(Message::PinSnapshot(game.rom_id));
+        let said = app.banner.as_deref().unwrap_or_default().to_lowercase();
+        assert!(said.contains(expected), "expected {expected:?}, said {said:?}");
+        assert!(app.pick.is_none(), "nothing is asked about a playthrough it cannot move to");
+    }
+}
+
+/// Going back to a moment inside a playthrough this device cannot play on in would record that
+/// playthrough as this device's — and a sync passes over exactly those, leaving the device pointed
+/// at one nothing would sync it with. So it says why instead.
+#[test]
+fn going_back_to_a_moment_of_a_playthrough_this_device_cannot_play_on_in_says_why() {
+    let theirs = "01a26600-0000-7000-8000-000000000021";
+    let (mut app, game) = on_a_game_with_two_playthroughs(|rom| {
+        vec![crate::romm::models::Channel {
+            is_own: false,
+            owner_username: "ada".into(),
+            ..another_playthrough(theirs, "Ada's run", rom, Some(8))
+        }]
+    });
+    // Down to theirs, and into its history — reading it is allowed; it is putting it back here
+    // that is not.
+    let _ = app.update(Message::Nav(Direction::Down));
+    let _ = app.update(Message::Activate);
+    let (_, history) = a_games_channels(game.rom_id, theirs, &[5, 6]);
+    let _ = app.update(Message::HistoryLoaded(theirs.to_string(), Ok(Arc::new(history))));
+
+    let _ = app.update(Message::Activate);
+    let said = app.banner.as_deref().unwrap_or_default().to_lowercase();
+    assert!(said.contains("ada's"), "{said:?}");
+    assert!(app.pick.is_none(), "and nothing is asked");
+}
+
 #[test]
 fn going_back_to_a_moment_asks_first_and_only_for_a_game_that_is_here() {
     let mut app = paired_fixtures(12);
@@ -1993,7 +2242,7 @@ fn going_back_to_a_moment_asks_first_and_only_for_a_game_that_is_here() {
 }
 
 #[test]
-fn a_moment_is_pinned_only_from_inside_a_playthrough_and_the_row_keeps_its_place() {
+fn a_moment_is_pinned_from_inside_a_playthrough_and_the_row_keeps_its_place() {
     let mut app = paired_fixtures(12);
     let game = app.library.all_games()[2].clone();
     let channel = "01a26600-0000-7000-8000-00000000000e";
@@ -2002,9 +2251,10 @@ fn a_moment_is_pinned_only_from_inside_a_playthrough_and_the_row_keeps_its_place
     let _ = app.update(Message::SavesLoaded(game.rom_id, Ok(Arc::new(channels))));
     let _ = app.update(Message::DetailAction(crate::ui::detail::Action::Saves));
 
-    // On the playthroughs there is no moment to pin, and it says which level does.
+    // On the playthroughs X means the other thing it means there — move to that playthrough — and
+    // this is the one the device is on.
     let _ = app.update(Message::PinSnapshot(game.rom_id));
-    assert!(app.banner.as_deref().unwrap().contains("Open a playthrough first"), "{:?}", app.banner);
+    assert!(app.banner.as_deref().unwrap().contains("is the playthrough this device is on already"), "{:?}", app.banner);
 
     let _ = app.update(Message::Activate);
     let _ = app.update(Message::HistoryLoaded(channel.to_string(), Ok(Arc::new(history))));
@@ -2031,7 +2281,7 @@ fn a_game_a_rebuilt_romm_keeps_under_a_new_id_takes_its_steam_shortcut_along_and
     use crate::library::Stamp;
     let mut app = paired_fixtures(4);
     let stamp = |stem: &str| Some(Stamp { stem: stem.into(), born: Some("2026-08-01T22:26:48+00:00".into()) });
-    for (rom_id, title, stem) in [(1, "Secret of Mana", "Secret of Mana (USA)"), (2, "Banjo-Kazooie", "Banjo-Kazooie (USA)")] {
+    for (rom_id, title, stem) in [(1, "Sunken Harbour", "Sunken Harbour (USA)"), (2, "Bramble Kingdom", "Bramble Kingdom (USA)")] {
         app.downloads.enqueue(QueueItem { rom_id, title: title.into(), system_id: "snes".into(), ..Default::default() });
         app.downloads.start_next();
         app.downloads.finish(rom_id, Ok(crate::downloads::Installed { stamp: stamp(stem), ..installed(rom_id, title, 1024) }));
@@ -2039,8 +2289,8 @@ fn a_game_a_rebuilt_romm_keeps_under_a_new_id_takes_its_steam_shortcut_along_and
     let host = app.host().to_string();
     app.steam_bindings.bind(&host, 1, 0x8000_0001);
 
-    // Rebuilt: Zipang was scanned into Secret of Mana's place, Secret of Mana is 900 now, and
-    // Banjo-Kazooie is not in RomM at all.
+    // Rebuilt: Zephyr was scanned into Sunken Harbour's place, Sunken Harbour is 900 now, and
+    // Bramble Kingdom is not in RomM at all.
     let game = |rom_id: i64, title: &str, stem: &str| Game {
         rom_id,
         title: title.into(),
@@ -2049,15 +2299,15 @@ fn a_game_a_rebuilt_romm_keeps_under_a_new_id_takes_its_steam_shortcut_along_and
         created_at: Some("2026-10-12T19:00:00+00:00".into()),
         ..Default::default()
     };
-    let games = vec![game(1, "Zipang", "Zipang (Japan)"), game(2, "Pilotwings", "Pilotwings (USA)"), game(900, "Secret of Mana", "Secret of Mana (USA)")];
+    let games = vec![game(1, "Zephyr", "Zephyr (Japan)"), game(2, "Skyward Drift", "Skyward Drift (USA)"), game(900, "Sunken Harbour", "Sunken Harbour (USA)")];
     app.library = Arc::new(Library::new(app.library.systems.clone(), games));
     app.match_downloads();
 
     assert!(app.downloads.installed(900).is_some() && app.downloads.installed(1).is_none() && app.downloads.installed(2).is_none());
     assert_eq!(app.steam_bindings.get(&host, 900), Some(0x8000_0001), "its shortcut goes with it");
-    assert_eq!(app.steam_bindings.get(&host, 1), None, "and is not Zipang's");
+    assert_eq!(app.steam_bindings.get(&host, 1), None, "and is not Zephyr's");
     let banner = app.banner.clone().unwrap_or_default();
-    assert!(banner.contains("under a new id") && banner.contains("\"Banjo-Kazooie\""), "{banner}");
+    assert!(banner.contains("under a new id") && banner.contains("\"Bramble Kingdom\""), "{banner}");
 }
 
 #[test]
@@ -2652,7 +2902,7 @@ fn the_settings_page_builds_whatever_it_has_to_report() {
     }
     let report = crate::sync::Report {
         in_sync: 4,
-        failed: vec!["Chrono Trigger (USA).srm: RomM refused it (HTTP 404)".into()],
+        failed: vec!["Golden Tactics (USA).srm: RomM refused it (HTTP 404)".into()],
         ..Default::default()
     };
     for state in [
@@ -3924,9 +4174,9 @@ fn the_state_pictures_row_turns_them_on_or_names_the_override_that_turns_them_of
     let _ = app.view();
     assert!(app.update(Message::SettingsClicked(settings_row(SettingRow::StatePictures))).units() > 0, "turning them on is under way");
 
-    let override_file = std::path::PathBuf::from("/ra/config/Snes9x/Chrono Trigger (USA).cfg");
+    let override_file = std::path::PathBuf::from("/ra/config/Snes9x/Golden Tactics (USA).cfg");
     let _ = app.update(Message::StatePicturesChanged(Ok(()), Ok(StatePictures { on: true, off_in: vec![override_file.clone()] })));
-    assert!(app.banner.as_deref().is_some_and(|b| b.contains("Chrono Trigger (USA).cfg")), "{:?}", app.banner);
+    assert!(app.banner.as_deref().is_some_and(|b| b.contains("Golden Tactics (USA).cfg")), "{:?}", app.banner);
     let _ = app.view();
 
     // Refused while RetroArch runs: said, and still off.

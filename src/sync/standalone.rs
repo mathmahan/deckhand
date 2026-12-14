@@ -120,7 +120,7 @@ impl Emulator {
 /// One game's save set, as one RomM save.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct Bundle {
-    /// The server file name, `GALE01.gci.zip`.
+    /// The server file name, `GQQZ01.gci.zip`.
     pub(super) asset: String,
     /// What the index is keyed by: a path no file has, unique to the set.
     pub(super) key: PathBuf,
@@ -252,13 +252,13 @@ pub(super) fn thread(emulator: Emulator, rom_id: i64, stamp: Option<&Stamp>, bun
 /// `.backup` sibling does not fit.
 fn is_state_of(emulator: Emulator, name: &str) -> bool {
     match emulator {
-        // `SLUS-20946 (2C6BE434).01.p2s`
+        // `SLUS-29464 (2C6BE434).01.p2s`
         Emulator::Pcsx2 => {
             ps2_serial(name).is_some()
                 && name.ends_with(".p2s")
                 && name.split_once(" (").is_some_and(|(_, rest)| rest.contains(")."))
         }
-        // `ULUS10538_2.00_0.ppst`
+        // `ULUS01234_2.00_0.ppst`
         Emulator::Ppsspp => {
             let parts: Vec<&str> = name.strip_suffix(".ppst").map(|s| s.split('_').collect()).unwrap_or_default();
             parts.len() == 3
@@ -268,7 +268,7 @@ fn is_state_of(emulator: Emulator, name: &str) -> bool {
                 && !parts[2].is_empty()
                 && parts[2].chars().all(|c| c.is_ascii_digit())
         }
-        // `GALE01.s01`: the game's id, then the slot. Dolphin numbers its slots from 01.
+        // `GQQZ01.s01`: the game's id, then the slot. Dolphin numbers its slots from 01.
         Emulator::Dolphin | Emulator::DolphinWii => name.split_once(".s").is_some_and(|(id, slot)| {
             id.len() == 6
                 && id.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
@@ -276,7 +276,7 @@ fn is_state_of(emulator: Emulator, name: &str) -> bool {
                 && slot.bytes().all(|b| b.is_ascii_digit())
                 && slot != "00"
         }),
-        // `SLUS-00594_1.sav`, and `SLUS-00594_resume.sav` — what "save state on exit" writes.
+        // `SLUS-09152_1.sav`, and `SLUS-09152_resume.sav` — what "save state on exit" writes.
         Emulator::DuckStation => name.strip_suffix(".sav").and_then(|stem| stem.rsplit_once('_')).is_some_and(|(serial, slot)| {
             serial.len() == 10
                 && ps2_serial(serial).is_some()
@@ -323,8 +323,8 @@ fn state_files(emulator: Emulator, rom: &Path) -> Option<Result<StateFiles, Stri
     }))
 }
 
-/// The serials on the game's discs — `SLUS-20946` for PCSX2's names, `ULUS10538` for PPSSPP's,
-/// `SLUS-00594` for DuckStation's — read out of each disc by sigil: every disc an `.m3u` lists, else
+/// The serials on the game's discs — `SLUS-29464` for PCSX2's names, `ULUS01234` for PPSSPP's,
+/// `SLUS-09152` for DuckStation's — read out of each disc by sigil: every disc an `.m3u` lists, else
 /// the file itself.
 fn disc_serials(emulator: Emulator, rom: &Path) -> Result<Vec<String>, String> {
     let platform = match emulator {
@@ -355,7 +355,7 @@ fn disc_serials(emulator: Emulator, rom: &Path) -> Result<Vec<String>, String> {
 /// starts with.
 fn of_serials(emulator: Emulator, name: &str, serials: &[String]) -> bool {
     match emulator {
-        // A PS1 disc's serial has a PS2 one's shape, `SLUS-00594`.
+        // A PS1 disc's serial has a PS2 one's shape, `SLUS-09152`.
         Emulator::Pcsx2 | Emulator::DuckStation => ps2_serial(name).is_some_and(|s| serials.contains(&s)),
         Emulator::Ppsspp => psp_serial(name).is_some_and(|s| serials.iter().any(|id| id.replace('-', "") == s.replace('-', ""))),
         _ => false,
@@ -742,7 +742,7 @@ fn gamecube_region(id: &str) -> &'static str {
 /// The prefixes PCSX2 gives a folder card's save folders, by region.
 const MEMCARD_PREFIXES: [&str; 3] = ["BA", "BE", "BI"];
 
-/// `SLUS-20946` from `SLUS-20946…`, or from a folder card's `BASLUS-20946GTA50000`.
+/// `SLUS-29464` from `SLUS-29464…`, or from a folder card's `BASLUS-29464EMBR0000`.
 fn ps2_serial(name: &str) -> Option<String> {
     let serial = |s: &str| {
         let b = s.as_bytes();
@@ -922,7 +922,7 @@ fn saves_on_card(card: &Path) -> Vec<String> {
 
 // ---- PPSSPP -------------------------------------------------------------------------------------
 
-/// `ULUS-10041` from a `SAVEDATA` folder `ULUS10041DATA00`.
+/// `ULUS-01235` from a `SAVEDATA` folder `ULUS01235DATA00`.
 fn psp_serial(name: &str) -> Option<String> {
     let b = name.as_bytes();
     (b.len() >= 9 && b[..4].iter().all(u8::is_ascii_uppercase) && b[4..9].iter().all(u8::is_ascii_digit))
@@ -1427,27 +1427,27 @@ mod tests {
     fn a_gamecube_id_comes_out_of_every_disc_shape() {
         let dir = temp("discs");
         let mut iso = vec![0u8; 0x100];
-        iso[..6].copy_from_slice(b"GALE01");
+        iso[..6].copy_from_slice(b"GQQZ01");
         iso[0x1C..0x20].copy_from_slice(&[0xC2, 0x33, 0x9F, 0x3D]);
         fs::write(dir.join("melee.iso"), &iso).unwrap();
-        assert_eq!(gamecube_id(&dir.join("melee.iso")).as_deref(), Some("GALE01"));
+        assert_eq!(gamecube_id(&dir.join("melee.iso")).as_deref(), Some("GQQZ01"));
 
         let mut rvz = vec![0u8; 0x100];
         rvz[..4].copy_from_slice(b"RVZ\x01");
-        rvz[0x58..0x5E].copy_from_slice(b"GZLP01");
-        fs::write(dir.join("zelda.rvz"), &rvz).unwrap();
-        assert_eq!(gamecube_id(&dir.join("zelda.rvz")).as_deref(), Some("GZLP01"));
+        rvz[0x58..0x5E].copy_from_slice(b"GWBP01");
+        fs::write(dir.join("embers.rvz"), &rvz).unwrap();
+        assert_eq!(gamecube_id(&dir.join("embers.rvz")).as_deref(), Some("GWBP01"));
 
         let mut ciso = vec![0u8; 0x8100];
         ciso[..4].copy_from_slice(b"CISO");
-        ciso[0x8000..0x8006].copy_from_slice(b"G8ME01");
+        ciso[0x8000..0x8006].copy_from_slice(b"G7XE01");
         ciso[0x801C..0x8020].copy_from_slice(&[0xC2, 0x33, 0x9F, 0x3D]);
-        fs::write(dir.join("ttyd.ciso"), &ciso).unwrap();
-        assert_eq!(gamecube_id(&dir.join("ttyd.ciso")).as_deref(), Some("G8ME01"));
+        fs::write(dir.join("keep.ciso"), &ciso).unwrap();
+        assert_eq!(gamecube_id(&dir.join("keep.ciso")).as_deref(), Some("G7XE01"));
 
         fs::write(dir.join("not.iso"), vec![0u8; 0x100]).unwrap();
         assert_eq!(gamecube_id(&dir.join("not.iso")), None, "no disc magic, no id");
-        assert_eq!(gamecube_region("GZLP01"), "EUR");
+        assert_eq!(gamecube_region("GWBP01"), "EUR");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1461,21 +1461,21 @@ mod tests {
             bytes[offset + 0x18..offset + 0x1C].copy_from_slice(&[0x5D, 0x1C, 0x9E, 0xA3]);
             bytes
         };
-        fs::write(dir.join("a.iso"), wii(0, b"", b"RMGE01")).unwrap();
-        fs::write(dir.join("b.rvz"), wii(0x58, b"RVZ\x01", b"SMNP01")).unwrap();
-        fs::write(dir.join("c.wbfs"), wii(0x200, b"WBFS", b"RSBE01")).unwrap();
-        assert_eq!(wii_id(&dir.join("a.iso")).as_deref(), Some("RMGE01"));
-        assert_eq!(wii_id(&dir.join("b.rvz")).as_deref(), Some("SMNP01"));
-        assert_eq!(wii_id(&dir.join("c.wbfs")).as_deref(), Some("RSBE01"));
+        fs::write(dir.join("a.iso"), wii(0, b"", b"RWXE01")).unwrap();
+        fs::write(dir.join("b.rvz"), wii(0x58, b"RVZ\x01", b"SWNP01")).unwrap();
+        fs::write(dir.join("c.wbfs"), wii(0x200, b"WBFS", b"RZBE01")).unwrap();
+        assert_eq!(wii_id(&dir.join("a.iso")).as_deref(), Some("RWXE01"));
+        assert_eq!(wii_id(&dir.join("b.rvz")).as_deref(), Some("SWNP01"));
+        assert_eq!(wii_id(&dir.join("c.wbfs")).as_deref(), Some("RZBE01"));
 
         let mut gc = vec![0u8; 0x100];
-        gc[..6].copy_from_slice(b"GALE01");
+        gc[..6].copy_from_slice(b"GQQZ01");
         gc[0x1C..0x20].copy_from_slice(&[0xC2, 0x33, 0x9F, 0x3D]);
-        fs::write(dir.join("melee.iso"), &gc).unwrap();
-        assert_eq!(wii_id(&dir.join("melee.iso")), None);
-        // Mario Galaxy's save folder is its game code in hex.
-        let title: String = "RMGE"[..4].bytes().map(|b| format!("{b:02x}")).collect();
-        assert_eq!(title, "524d4745");
+        fs::write(dir.join("disc.iso"), &gc).unwrap();
+        assert_eq!(wii_id(&dir.join("disc.iso")), None);
+        // A Wii game's save folder is its game code in hex.
+        let title: String = "RWXE"[..4].bytes().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(title, "52575845");
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1504,7 +1504,7 @@ mod tests {
         assert_eq!(normalize(&title), "ufc undisputed 3", "the marks fold away like any punctuation");
         fs::write(dir.join("bad.SFO"), b"\0PSFshort").unwrap();
         assert_eq!(sfo_title(&dir.join("bad.SFO")), None);
-        assert_eq!(title_id("BLUS30738HLRQUE_01"), Some("BLUS30738"));
+        assert_eq!(title_id("BLUS31024HLRQUE_01"), Some("BLUS31024"));
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -1550,35 +1550,35 @@ mod tests {
 
     #[test]
     fn serials_come_out_of_folder_names_in_both_spellings() {
-        assert_eq!(ps2_serial("BASLUS-20946GTA50000").as_deref(), Some("SLUS-20946"));
-        assert_eq!(ps2_serial("BESLES-50330KH").as_deref(), Some("SLES-50330"));
+        assert_eq!(ps2_serial("BASLUS-29464EMBR0000").as_deref(), Some("SLUS-29464"));
+        assert_eq!(ps2_serial("BESLES-59330HRT").as_deref(), Some("SLES-59330"));
         assert_eq!(ps2_serial("_pcsx2_superblock"), None);
-        assert_eq!(psp_serial("ULUS10041DATA00").as_deref(), Some("ULUS-10041"));
+        assert_eq!(psp_serial("ULUS01235DATA00").as_deref(), Some("ULUS-01235"));
         assert_eq!(psp_serial("SYSTEM"), None);
     }
 
     #[test]
     fn titles_compare_without_tags_or_punctuation() {
-        assert_eq!(normalize("Grand Theft Auto: San Andreas (USA) (v1.03)"), "grand theft auto san andreas");
-        assert_eq!(normalize("Grand Theft Auto - San Andreas"), "grand theft auto san andreas");
+        assert_eq!(normalize("Concrete Horizon: Sunfall (USA) (v1.03)"), "concrete horizon sunfall");
+        assert_eq!(normalize("Concrete Horizon - Sunfall"), "concrete horizon sunfall");
     }
 
     #[test]
     fn a_save_folder_or_state_is_a_games_by_the_serial_on_its_disc() {
-        let san_andreas = ["SLUS-20946".to_string()];
-        assert!(of_serials(Emulator::Pcsx2, "BASLUS-20946GTA50000", &san_andreas));
-        assert!(of_serials(Emulator::Pcsx2, "BESLUS-20946GTA50000", &san_andreas), "whatever region prefix the card gave it");
-        assert!(of_serials(Emulator::Pcsx2, "SLUS-20946 (2C6BE434).01.p2s", &san_andreas), "a state");
-        assert!(!of_serials(Emulator::Pcsx2, "BASLUS-20947GTA50000", &san_andreas));
-        let dj_max = ["ULUS10538".to_string()];
-        assert!(of_serials(Emulator::Ppsspp, "ULUS10538", &dj_max));
-        assert!(of_serials(Emulator::Ppsspp, "ULUS10538DATA00", &dj_max));
-        assert!(of_serials(Emulator::Ppsspp, "ULUS10538_2.00_0.ppst", &dj_max));
-        assert!(!of_serials(Emulator::Ppsspp, "ULUS10539", &dj_max));
-        let ape_escape = ["SCUS-94423".to_string()];
-        assert!(of_serials(Emulator::DuckStation, "SCUS-94423_1.sav", &ape_escape));
-        assert!(of_serials(Emulator::DuckStation, "SCUS-94423_resume.sav", &ape_escape));
-        assert!(!of_serials(Emulator::DuckStation, "SCUS-94424_1.sav", &ape_escape));
+        let sunfall = ["SLUS-29464".to_string()];
+        assert!(of_serials(Emulator::Pcsx2, "BASLUS-29464EMBR0000", &sunfall));
+        assert!(of_serials(Emulator::Pcsx2, "BESLUS-29464EMBR0000", &sunfall), "whatever region prefix the card gave it");
+        assert!(of_serials(Emulator::Pcsx2, "SLUS-29464 (2C6BE434).01.p2s", &sunfall), "a state");
+        assert!(!of_serials(Emulator::Pcsx2, "BASLUS-20947EMBR0000", &sunfall));
+        let beat_runner = ["ULUS01234".to_string()];
+        assert!(of_serials(Emulator::Ppsspp, "ULUS01234", &beat_runner));
+        assert!(of_serials(Emulator::Ppsspp, "ULUS01234DATA00", &beat_runner));
+        assert!(of_serials(Emulator::Ppsspp, "ULUS01234_2.00_0.ppst", &beat_runner));
+        assert!(!of_serials(Emulator::Ppsspp, "ULUS01236", &beat_runner));
+        let one_game = ["SCUS-91284".to_string()];
+        assert!(of_serials(Emulator::DuckStation, "SCUS-91284_1.sav", &one_game));
+        assert!(of_serials(Emulator::DuckStation, "SCUS-91284_resume.sav", &one_game));
+        assert!(!of_serials(Emulator::DuckStation, "SCUS-94424_1.sav", &one_game));
     }
 
     #[test]
@@ -1596,7 +1596,7 @@ mod tests {
         let dir = temp("zip");
         let set = vec![("a/ICON0.PNG".to_string(), b"icon".to_vec()), ("PARAM.SFO".to_string(), b"sfo".to_vec())];
         let zipped = pack(&set).unwrap();
-        let target = dir.join("ULUS10041DATA00");
+        let target = dir.join("ULUS01235DATA00");
         fs::create_dir_all(&target).unwrap();
         fs::write(target.join("stale"), "old").unwrap();
         let back = unpack(&zipped, &target, true, &[]).unwrap();
@@ -1640,7 +1640,7 @@ mod tests {
     #[test]
     fn this_apps_own_working_files_are_not_part_of_a_set() {
         let dir = temp("walk");
-        let target = dir.join("ULUS10041DATA00");
+        let target = dir.join("ULUS01235DATA00");
         fs::create_dir_all(&target).unwrap();
         fs::write(target.join("DATA.BIN"), "save").unwrap();
         // A write that failed part way, and a copy a file syncer left beside the save.
@@ -1654,15 +1654,15 @@ mod tests {
     #[test]
     fn a_dolphin_state_folder_gives_up_only_the_games_own_slots() {
         let dir = temp("dolphin-states");
-        for name in ["GALE01.s01", "GALE01.s07", "GALE01.s01.dtm", "GALJ01.s01", "GMSE01.s02", "lastState.sav"] {
+        for name in ["GQQZ01.s01", "GQQZ01.s07", "GQQZ01.s01.dtm", "GXLJ01.s01", "GXSE01.s02", "lastState.sav"] {
             fs::write(dir.join(name), b"state").unwrap();
         }
-        let (folder, ours, id) = states_named(Emulator::Dolphin, dir.clone(), "GALE01");
+        let (folder, ours, id) = states_named(Emulator::Dolphin, dir.clone(), "GQQZ01");
         assert_eq!(folder, dir);
-        assert_eq!(ours, ["GALE01.s01", "GALE01.s07"], "this disc's slots, not another region's or another game's");
-        assert_eq!(id.as_deref(), Some("GALE01"));
+        assert_eq!(ours, ["GQQZ01.s01", "GQQZ01.s07"], "this disc's slots, not another region's or another game's");
+        assert_eq!(id.as_deref(), Some("GQQZ01"));
         // Dolphin makes the folder only when it first saves a state: none yet is no states yet.
-        let (_, none, _) = states_named(Emulator::Dolphin, dir.join("StateSaves"), "GALE01");
+        let (_, none, _) = states_named(Emulator::Dolphin, dir.join("StateSaves"), "GQQZ01");
         assert!(none.is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1670,16 +1670,16 @@ mod tests {
     #[tokio::test]
     async fn a_dolphin_state_goes_up_under_its_own_name_as_dolphins() {
         let dir = temp("dolphin-push");
-        fs::write(dir.join("GALE01.s03"), b"a dolphin state").unwrap();
+        fs::write(dir.join("GQQZ01.s03"), b"a dolphin state").unwrap();
         let created = serde_json::json!({
-            "id": 77, "rom_id": 1, "file_name": "GALE01.s03", "emulator": "dolphin",
+            "id": 77, "rom_id": 1, "file_name": "GQQZ01.s03", "emulator": "dolphin",
             "updated_at": "2026-07-01T10:00:00Z", "download_path": "/api/raw/assets/states/77.s03",
         });
         let (host, requests) = crate::stub_server::start_recording(vec![("POST /api/states", 201, created.to_string())]).await;
         let conn = Connection { host, token: "t".into(), insecure: false, token_id: None, token_name: None, device_id: None };
         let client = RommClient::new().unwrap();
         let mut run = Run::with_index(&client, &conn, &dir.join("store"), dir.clone(), "state-index.json");
-        run.state_file(dir.join("GALE01.s03"), None, 1, Emulator::Dolphin.tag()).await;
+        run.state_file(dir.join("GQQZ01.s03"), None, 1, Emulator::Dolphin.tag()).await;
         assert_eq!(run.report.pushed.len(), 1, "{:?}", run.report);
         let upload = requests.lock().unwrap().iter().find(|l| l.starts_with("POST")).cloned().unwrap();
         assert!(upload.contains("emulator=dolphin") && upload.contains("rom_id=1"), "{upload}");
@@ -1688,26 +1688,26 @@ mod tests {
 
     #[test]
     fn a_state_is_known_by_its_exact_shape_and_a_backup_is_not_one() {
-        assert!(is_state_of(Emulator::Pcsx2, "SLUS-20946 (2C6BE434).01.p2s"));
-        assert!(!is_state_of(Emulator::Pcsx2, "SLUS-20946 (399A49CA).01.p2s.backup"));
-        assert!(!is_state_of(Emulator::Pcsx2, "SLUS-20946.p2s"));
-        assert!(is_state_of(Emulator::Ppsspp, "ULUS10538_2.00_0.ppst"));
-        assert!(!is_state_of(Emulator::Ppsspp, "ULUS10538_2.00_0.jpg"));
-        assert!(!is_state_of(Emulator::Ppsspp, "ULUS10538_2.00_0.sync-conflict-x.ppst"));
-        assert!(is_state_of(Emulator::Dolphin, "GALE01.s01"));
-        assert!(is_state_of(Emulator::DolphinWii, "RMGE01.s10"));
-        assert!(!is_state_of(Emulator::Dolphin, "GALE01.s01.dtm"), "a recording beside a state is not one");
+        assert!(is_state_of(Emulator::Pcsx2, "SLUS-29464 (2C6BE434).01.p2s"));
+        assert!(!is_state_of(Emulator::Pcsx2, "SLUS-29464 (399A49CA).01.p2s.backup"));
+        assert!(!is_state_of(Emulator::Pcsx2, "SLUS-29464.p2s"));
+        assert!(is_state_of(Emulator::Ppsspp, "ULUS01234_2.00_0.ppst"));
+        assert!(!is_state_of(Emulator::Ppsspp, "ULUS01234_2.00_0.jpg"));
+        assert!(!is_state_of(Emulator::Ppsspp, "ULUS01234_2.00_0.sync-conflict-x.ppst"));
+        assert!(is_state_of(Emulator::Dolphin, "GQQZ01.s01"));
+        assert!(is_state_of(Emulator::DolphinWii, "RWXE01.s10"));
+        assert!(!is_state_of(Emulator::Dolphin, "GQQZ01.s01.dtm"), "a recording beside a state is not one");
         assert!(!is_state_of(Emulator::Dolphin, "lastState.sav"), "nor the state Dolphin keeps to undo a load");
-        assert!(!is_state_of(Emulator::Dolphin, "GALE01.s00"));
+        assert!(!is_state_of(Emulator::Dolphin, "GQQZ01.s00"));
         assert!(!is_state_of(Emulator::Dolphin, "gale01.s01"));
-        assert!(is_state_of(Emulator::DuckStation, "SCUS-94423_1.sav"));
-        assert!(is_state_of(Emulator::DuckStation, "SCUS-94423_10.sav"));
-        assert!(is_state_of(Emulator::DuckStation, "SCUS-94423_resume.sav"), "the state saved on exit");
-        assert!(!is_state_of(Emulator::DuckStation, "SCUS-94423_1.sav.backup"));
+        assert!(is_state_of(Emulator::DuckStation, "SCUS-91284_1.sav"));
+        assert!(is_state_of(Emulator::DuckStation, "SCUS-91284_10.sav"));
+        assert!(is_state_of(Emulator::DuckStation, "SCUS-91284_resume.sav"), "the state saved on exit");
+        assert!(!is_state_of(Emulator::DuckStation, "SCUS-91284_1.sav.backup"));
         assert!(!is_state_of(Emulator::DuckStation, "savestate_1.sav"), "a state of no game in particular");
         assert!(!is_state_of(Emulator::DuckStation, "resume.sav"));
         assert!(!is_state_of(Emulator::DuckStation, "Ape Escape (USA).state"), "RetroArch's, not DuckStation's");
-        assert!(!is_state_of(Emulator::DuckStation, "SCUS-94423_1.sync-conflict-x.sav"));
+        assert!(!is_state_of(Emulator::DuckStation, "SCUS-91284_1.sync-conflict-x.sav"));
     }
 
     #[test]
@@ -1798,33 +1798,33 @@ mod tests {
         let root = temp("two-cards");
         let memcards = root.join("memcards");
         let (new, old) = (memcards.join("PS2_1.ps2"), memcards.join("Mcd001.ps2"));
-        let san_andreas = || Some(vec!["SLUS-20946".to_string()]);
-        ps2_file_card(&root, "Mcd001.ps2", "BASLUS-20946GTA50000", b"before the move");
-        ps2_folder_card(&root, "PS2_1.ps2", "BASLUS-21590GTA40001", b"another game");
-        assert_eq!(on_two_cards(&[new.clone(), old.clone()], san_andreas), None, "on one card each");
+        let sunfall = || Some(vec!["SLUS-29464".to_string()]);
+        ps2_file_card(&root, "Mcd001.ps2", "BASLUS-29464EMBR0000", b"before the move");
+        ps2_folder_card(&root, "PS2_1.ps2", "BASLUS-29158NGHT0001", b"another game");
+        assert_eq!(on_two_cards(&[new.clone(), old.clone()], sunfall), None, "on one card each");
 
-        ps2_folder_card(&root, "PS2_1.ps2", "BASLUS-20946GTA50000", b"played since, on the new card");
+        ps2_folder_card(&root, "PS2_1.ps2", "BASLUS-29464EMBR0000", b"played since, on the new card");
         let mut asked = false;
         let none = on_two_cards(&[new.clone(), old.clone()], || {
             asked = true;
-            Some(vec!["SLUS-21590".to_string()])
+            Some(vec!["SLUS-29158".to_string()])
         });
         assert!(asked, "the disc read once a save is on two cards");
         assert_eq!(none, None, "another game's save on two cards is that game's to settle");
 
-        let held = on_two_cards(&[new.clone(), old.clone()], san_andreas).expect("held back");
+        let held = on_two_cards(&[new.clone(), old.clone()], sunfall).expect("held back");
         assert_eq!(held.cards, [new.clone(), old.clone()], "in slot order");
         assert_eq!(
             held.why,
-            "BASLUS-20946GTA50000 is on both of PCSX2's memory cards, PS2_1.ps2 and Mcd001.ps2, and Deckhand can't tell \
+            "BASLUS-29464EMBR0000 is on both of PCSX2's memory cards, PS2_1.ps2 and Mcd001.ps2, and Deckhand can't tell \
              which copy is the one in play — keep it on one card. A single folder card in slot 1, with slot 2 ejected, \
              avoids this"
         );
 
         // Ejected to a card that isn't there, or the save taken off one of them: free to sync again.
-        assert_eq!(on_two_cards(&[new.clone(), memcards.join("Mcd002.ps2")], san_andreas), None);
-        fs::remove_dir_all(new.join("BASLUS-20946GTA50000")).unwrap();
-        assert_eq!(on_two_cards(&[new.clone(), old.clone()], san_andreas), None);
+        assert_eq!(on_two_cards(&[new.clone(), memcards.join("Mcd002.ps2")], sunfall), None);
+        fs::remove_dir_all(new.join("BASLUS-29464EMBR0000")).unwrap();
+        assert_eq!(on_two_cards(&[new.clone(), old.clone()], sunfall), None);
         let _ = fs::remove_dir_all(&root);
     }
 
@@ -1833,18 +1833,18 @@ mod tests {
         let root = temp("folder-cards");
         let (a, b) = (root.join("memcards/A.ps2"), root.join("memcards/B.ps2"));
         for card in [&a, &b] {
-            for folder in ["BASLUS-20946GTA50000", "BASLUS-20946GTA50001"] {
+            for folder in ["BASLUS-29464EMBR0000", "BASLUS-29464EMBR0001"] {
                 fs::create_dir_all(card.join(folder)).unwrap();
                 fs::write(card.join(folder).join("SAVE.DAT"), b"save").unwrap();
             }
             // Nothing in it is no save to sigil; a syncer's copy is no save at all.
-            fs::create_dir_all(card.join("BASLUS-20946GTA59999")).unwrap();
-            fs::create_dir_all(card.join("BASLUS-20946GTA50000.sync-conflict-1")).unwrap();
-            fs::write(card.join("BASLUS-20946GTA50000.sync-conflict-1/SAVE.DAT"), b"copy").unwrap();
+            fs::create_dir_all(card.join("BASLUS-29464EMBR9999")).unwrap();
+            fs::create_dir_all(card.join("BASLUS-29464EMBR0000.sync-conflict-1")).unwrap();
+            fs::write(card.join("BASLUS-29464EMBR0000.sync-conflict-1/SAVE.DAT"), b"copy").unwrap();
         }
-        let held = on_two_cards(&[a, b], || Some(vec!["SLUS-20946".to_string()])).expect("held back");
+        let held = on_two_cards(&[a, b], || Some(vec!["SLUS-29464".to_string()])).expect("held back");
         assert!(
-            held.why.starts_with("BASLUS-20946GTA50000 and BASLUS-20946GTA50001 are on both of PCSX2's memory cards, A.ps2 and B.ps2"),
+            held.why.starts_with("BASLUS-29464EMBR0000 and BASLUS-29464EMBR0001 are on both of PCSX2's memory cards, A.ps2 and B.ps2"),
             "{}",
             held.why
         );

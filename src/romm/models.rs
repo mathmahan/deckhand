@@ -161,7 +161,7 @@ pub struct RomMetadata {
     #[serde(default)]
     pub player_count: Option<String>,
     /// RomM sends this in **milliseconds**, where IGDB's own field is seconds — verified against a
-    /// live server (Legend of Mana is `931996800000`, i.e. 1999-07-15). Anything reading it must
+    /// live server (a game released on 1999-07-15 is `931996800000`). Anything reading it must
     /// check the magnitude rather than trusting either: taken as seconds regardless, every game
     /// renders as year 31501.
     #[serde(default)]
@@ -417,7 +417,7 @@ impl Rom {
     }
 
     /// The rom's file name without its extension, which is what RetroArch names a battery save
-    /// after: `Chrono Trigger (USA).sfc` saves as `Chrono Trigger (USA).srm`.
+    /// after: `Golden Tactics (USA).sfc` saves as `Golden Tactics (USA).srm`.
     pub fn file_stem(&self) -> Option<String> {
         file_stem(self.fs_name_no_ext.as_deref(), self.fs_name.as_deref(), self.fs_extension.as_deref())
     }
@@ -475,7 +475,7 @@ pub struct RomFile {
     #[serde(default)]
     pub file_size_bytes: i64,
     /// The directory holding this file, **from RomM's library root** — `roms/psx` for a rom that
-    /// sits directly in the platform folder, `roms/psx/Driver 2 (USA)` for one with its own
+    /// sits directly in the platform folder, `roms/psx/Drifter 2 (USA)` for one with its own
     /// directory. It is *not* a subpath within the rom's own folder; see
     /// [`crate::downloads::layout`] for how the two are told apart, and what reading it the other
     /// way cost.

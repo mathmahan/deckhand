@@ -228,7 +228,7 @@ pub const DEFAULT_LABEL: &str = "default";
 /// A hardcore channel is a run recorded under RetroAchievements' rules, and an ordinary save pushed
 /// into it is the downgrade RomM refuses, so a sync that chose one would fail every time it ran.
 pub fn pick<'a>(channels: &'a [Channel], last: Option<&str>) -> Option<&'a Channel> {
-    let ours: Vec<&Channel> = channels.iter().filter(|c| c.is_own && !c.is_hardcore).collect();
+    let ours: Vec<&Channel> = channels.iter().filter(|c| takeable(c)).collect();
     if let Some(last) = last
         && let Some(found) = ours.iter().copied().find(|c| c.id == last)
     {
@@ -241,11 +241,40 @@ pub fn pick<'a>(channels: &'a [Channel], last: Option<&str>) -> Option<&'a Chann
         .or_else(|| ours.iter().copied().max_by_key(|c| (c.updated_at.clone(), c.created_at.clone(), c.id.clone())))
 }
 
+/// Whether a sync could take this channel at all: ours, and not a hardcore run.
+///
+/// The two [`pick`] skips, named so that a page offering a playthrough to switch to refuses exactly
+/// what a sync would pass over. A page that offered one of these would point the device at a
+/// channel the next sync walks away from again.
+pub fn takeable(channel: &Channel) -> bool {
+    channel.is_own && !channel.is_hardcore
+}
+
+/// Why this channel is not one to take, in words for the person — None when it is.
+pub fn untakeable_because(channel: &Channel) -> Option<String> {
+    if !channel.is_own {
+        let whose = match channel.owner_username.trim() {
+            "" => "someone else's".to_string(),
+            who => format!("{who}'s"),
+        };
+        return Some(format!("That playthrough is {whose}, so this device can read it but not play on in it."));
+    }
+    if channel.is_hardcore {
+        return Some(
+            "That playthrough is a hardcore run, recorded under RetroAchievements' rules. An ordinary save sent \
+             into one is the downgrade RomM refuses, so this device cannot play on in it."
+                .to_string(),
+        );
+    }
+    None
+}
+
 /// What this device last agreed with one channel — the memory that says which side moved since.
 ///
-/// The slot engine's [`super::index::Entry`] cannot answer this: it remembers a save id, and a
-/// channel's history is a line of snapshots whose content is identified by a digest. Both are kept
-/// while the two engines run side by side.
+/// [`super::index::Entry`], which the engine before this one kept, cannot answer it: that remembers
+/// a save id, where a channel's history is a line of snapshots whose content is named by a digest.
+/// Those entries are still read, to count what this device sent before playthroughs — see
+/// [`super::leftovers`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Agreed {
     pub rom_id: i64,
@@ -390,6 +419,28 @@ impl Memory {
         }
         self.entries.insert(memory_key(save), agreed);
         self.write()
+    }
+
+    /// The channel a game's saves were last agreed with here, where they agree on one.
+    ///
+    /// What [`pick`] is given for a game someone is only looking at. A sync reaches an agreement
+    /// through a save's own path and has the path in hand; a page has the game and nothing else, so
+    /// the agreements are read by the rom they name.
+    ///
+    /// A game with several saves has an agreement each, and they name one channel, since a
+    /// playthrough holds one save. Two that disagree are a game caught mid-move between
+    /// playthroughs: that names nothing rather than one of them, and [`pick`] falls back to the
+    /// order it would use for a game this device has never synced.
+    pub fn channel_of(&self, rom_id: i64, device: Option<&str>) -> Option<&str> {
+        let mut found: Option<&str> = None;
+        for agreed in self.entries.values() {
+            let Some(channel) = agreed.channel_for(rom_id, None, device) else { continue };
+            match found {
+                Some(seen) if seen != channel => return None,
+                _ => found = Some(channel),
+            }
+        }
+        found
     }
 
     fn write(&self) -> std::io::Result<()> {
@@ -718,6 +769,51 @@ pub const SEVERAL_SAVES: &str = "This game keeps several separate saves here and
 /// restored snapshot becomes the one this device holds and agrees with. So nothing is pushed here:
 /// the next sync carries on *from* that snapshot, and if the channel has moved on meanwhile that
 /// push is a branch — which is RomM's own answer to going back, and keeps both lines.
+/// Start a playthrough of this game and move this device to it: a branch of the save here, or a
+/// clean run — see [`Start`].
+///
+/// Either way, what was on RomM is left exactly as it is. The playthrough this device was on keeps
+/// every moment it had, which is what makes starting another safe to offer: nothing of the old run
+/// is at stake, on RomM or on this device, where the save is kept in `save-backups/` either way.
+///
+/// The channel is made outright rather than left to the first push, which would have RomM name it
+/// `default` — and a second `default` is what makes [`pick`] arbitrary for every device that has
+/// not chosen.
+pub async fn begin(
+    client: &RommClient,
+    conn: &Connection,
+    store: &Path,
+    job: &Job,
+    label: &str,
+    from: Start,
+) -> Result<Report, String> {
+    let _one_at_a_time = super::threads::exclusive(store).await?;
+    let mut engine = Engine {
+        client,
+        conn,
+        device: conn.device_id.clone(),
+        memory: Memory::load(store.join(MEMORY_FILE)),
+        backups: store.join("save-backups"),
+        report: Report::default(),
+        sharing: None,
+        bank: None,
+    };
+    engine.begin(&job.thread, job.key, job.states.as_ref(), label, from).await;
+    Ok(engine.report)
+}
+
+/// What a new playthrough starts from — see [`begin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// The save on this device, which becomes the playthrough's first moment. The playthrough it
+    /// was part of keeps everything it holds on RomM; this is a branch of it, not a move away.
+    Here,
+    /// Nothing. This device's save and states are kept in `save-backups/` and taken off the disk,
+    /// so the game starts where one never played starts and the next save made here is the
+    /// playthrough's first moment.
+    Clean,
+}
+
 pub async fn restore(
     client: &RommClient,
     conn: &Connection,
@@ -1314,6 +1410,132 @@ impl Engine<'_> {
     }
 
     /// Put `snapshot` back on this device — see [`restore`].
+    /// See [`begin`].
+    async fn begin(&mut self, thread: &Thread, key: ChannelKey, states: Option<&Here>, label: &str, from: Start) {
+        self.bank = None;
+        self.sharing = None;
+        match from {
+            Start::Here => self.branch_here(thread, key, states, label).await,
+            Start::Clean => self.start_clean(thread, key, states, label).await,
+        }
+    }
+
+    /// A playthrough that carries on from the save here: its first moment is what this device holds.
+    async fn branch_here(&mut self, thread: &Thread, key: ChannelKey, states: Option<&Here>, label: &str) {
+        let (rom_id, name) = (thread.rom_id, thread.name.clone());
+        let local = match thread.local() {
+            Ok(local) => local,
+            Err(e) => return self.report.fail(Some(rom_id), &name, false, e),
+        };
+        let Some(packed) = &local else {
+            return self.report.left(
+                Some(rom_id),
+                &name,
+                false,
+                "there is no save on this device to start a playthrough from".into(),
+            );
+        };
+        let channel = match self.client.create_channel(self.conn, key, label, None).await {
+            Ok(channel) => channel,
+            Err(e) => return self.report.fail(Some(rom_id), &name, false, describe(&e)),
+        };
+        // Against nothing, as a game's first push is: there is no snapshot to read a bank from and
+        // no agreement to read slots from, so every state here is new and goes up with the save.
+        if let Some(here) = states {
+            self.bank = self.plan_bank(here, &name, None, None).await;
+        }
+        // Expecting no current, which is what a channel made a moment ago has. A 409 here would
+        // mean something else pushed into it in between, and is worth the refusal.
+        self.push(thread, key, Aim::Channel { id: &channel.id, expecting: None }, packed, false).await;
+    }
+
+    /// A playthrough that begins with nothing: this device's save and its states are kept in
+    /// `save-backups/` and taken off the disk, so the game starts where one never played starts
+    /// and the next save made here is the playthrough's first moment.
+    ///
+    /// The order is what makes it safe to stop anywhere. Nothing is taken off this device before a
+    /// copy of it is beside it. The channel is made only once the disk is clear, so a clearing
+    /// that fails leaves no playthrough nobody is on. And the agreement is written last, because
+    /// it is the only thing here that moves the device: until it is written this device is still
+    /// on the playthrough it was, and a sync from then would bring that save back down.
+    async fn start_clean(&mut self, thread: &Thread, key: ChannelKey, states: Option<&Here>, label: &str) {
+        let (rom_id, name) = (thread.rom_id, thread.name.clone());
+        let mut taking = match thread.own_files() {
+            Ok(files) => files,
+            Err(why) => return self.report.fail(Some(rom_id), &name, false, why),
+        };
+        let held = match thread.held() {
+            Ok(held) => held,
+            Err(e) => return self.report.fail(Some(rom_id), &name, false, format!("could not read this device's copy to keep it ({e})")),
+        };
+        // `back_up` has already said why where it could not make the copy, and without one nothing
+        // is taken off.
+        let kept = match held {
+            Some(_) => match self.back_up(thread, &name) {
+                Some(kept) => Some(kept),
+                None => return,
+            },
+            None => None,
+        };
+        let slots = states.map(|here| states::bank_here(&here.dir, &here.stem)).unwrap_or_default();
+        for (slot, held) in &slots {
+            let words = states::slot_named(slot).map_or_else(|| format!("slot {slot}"), states::Slot::in_words);
+            let bytes = match fs::read(&held.path) {
+                Ok(bytes) => bytes,
+                Err(e) => return self.report.fail(Some(rom_id), &name, true, format!("could not read {words} to keep it ({e})")),
+            };
+            if let Err(e) = super::threads::back_up(&self.backups, &format!("{name} {words}"), &bytes) {
+                return self.report.fail(Some(rom_id), &name, true, format!("could not keep a copy of {words} ({e})"));
+            }
+            taking.push(held.path.clone());
+        }
+        let (gone, stuck) = super::threads::take_off(&taking);
+        // The pictures go with the states they are of: a thumbnail of a moment no longer here
+        // would be shown against an empty slot. None is kept — a picture of a state is not
+        // progress, and the state itself is in the backups.
+        for held in slots.values() {
+            let _ = fs::remove_file(states::thumbnail(&held.path));
+        }
+        self.report.written.extend(gone);
+        if let Some(why) = stuck.first() {
+            let aside = kept.map_or_else(String::new, |k| format!(", and a copy of it is in {}", k.display()));
+            return self.report.fail(
+                Some(rom_id),
+                &name,
+                false,
+                format!("this device's save could not be taken off, so the playthrough was not started ({why}){aside}"),
+            );
+        }
+        let channel = match self.client.create_channel(self.conn, key, label, None).await {
+            Ok(channel) => channel,
+            Err(e) => return self.report.fail(Some(rom_id), &name, false, describe(&e)),
+        };
+        // Asked once a game, not once a playthrough: what this device does with slots the channel
+        // has not is the player's standing answer, and starting over is no reason to ask again.
+        let asked_before = self.memory.get(&thread.key()).and_then(|a| a.shares_new_slots);
+        let agreed = Agreed {
+            rom_id,
+            channel_id: channel.id.clone(),
+            // Zero, and no digest: this device agrees with a playthrough that holds no moment yet.
+            // The next save made here is weighed against nothing and goes up as the first.
+            snapshot_id: 0,
+            digest: String::new(),
+            hash: String::new(),
+            bank: BTreeMap::new(),
+            shares_new_slots: asked_before,
+            key: Some(key),
+            stamp: thread.stamp.clone(),
+            device: self.device.clone(),
+        };
+        self.write(thread, agreed);
+        if let Some(kept) = kept {
+            self.report.removed.push(format!("{name}: set aside in {}", kept.display()));
+        }
+        self.report.notes.push(format!(
+            "{name}: \"{label}\" starts with nothing on this device, and the next save made here is its first moment"
+        ));
+    }
+
     async fn restore(&mut self, thread: &Thread, key: ChannelKey, channel_id: &str, snapshot: &Snapshot, states: Option<&Here>) {
         let (rom_id, name) = (thread.rom_id, thread.name.clone());
         // Every slot the snapshot holds is taken: a restore is the whole moment, not the difference
@@ -1770,6 +1992,57 @@ mod tests {
             pick(&[someone_elses, hardcore], Some("c-hardcore")).is_none(),
             "nor is one picked by having been agreed with before"
         );
+    }
+
+    #[test]
+    fn a_playthrough_a_sync_would_pass_over_says_why_rather_than_being_offered() {
+        let ours = channel("c-1", "default", "2026-01-01");
+        assert!(takeable(&ours) && untakeable_because(&ours).is_none());
+
+        let theirs = Channel { is_own: false, owner_username: "ada".into(), ..ours.clone() };
+        assert!(!takeable(&theirs));
+        assert!(untakeable_because(&theirs).unwrap().contains("ada's"), "whose it is, where RomM says");
+        let unnamed = Channel { owner_username: String::new(), ..theirs.clone() };
+        assert!(untakeable_because(&unnamed).unwrap().contains("someone else's"));
+
+        let hardcore = Channel { is_hardcore: true, ..ours.clone() };
+        assert!(!takeable(&hardcore));
+        assert!(untakeable_because(&hardcore).unwrap().contains("hardcore"));
+    }
+
+    /// A memory with no file behind it: these read the entries, and writing one is not the point.
+    fn remembering(entries: &[(&str, Agreed)]) -> Memory {
+        Memory {
+            file: PathBuf::new(),
+            entries: entries.iter().map(|(save, agreed)| ((*save).to_string(), agreed.clone())).collect(),
+        }
+    }
+
+    fn agreed_with(rom_id: i64, channel_id: &str) -> Agreed {
+        Agreed { rom_id, channel_id: channel_id.into(), device: Some("deck".into()), ..Default::default() }
+    }
+
+    #[test]
+    fn a_games_saves_name_the_playthrough_they_agreed_with_and_disagreeing_ones_name_none() {
+        let two_saves = remembering(&[
+            ("card1.mcd", agreed_with(7, "c-run")),
+            ("card2.mcd", agreed_with(7, "c-run")),
+            ("other.srm", agreed_with(9, "c-other")),
+        ]);
+        assert_eq!(two_saves.channel_of(7, Some("deck")), Some("c-run"), "both of the game's saves agreed with it");
+        assert_eq!(two_saves.channel_of(9, Some("deck")), Some("c-other"), "another game's agreement is its own");
+        assert_eq!(two_saves.channel_of(11, Some("deck")), None, "a game with no agreement here names none");
+
+        // Mid-move between playthroughs: naming either would be a guess, and `pick` has an order of
+        // its own for a game that has not settled on one.
+        let halfway = remembering(&[("card1.mcd", agreed_with(7, "c-run")), ("card2.mcd", agreed_with(7, "c-second"))]);
+        assert_eq!(halfway.channel_of(7, Some("deck")), None);
+
+        // Another device's agreement is not this one's. An agreement from before device ids were
+        // kept is not held against it, as `is_about` has it.
+        assert_eq!(two_saves.channel_of(7, Some("other-deck")), None);
+        let old = remembering(&[("card1.mcd", Agreed { device: None, ..agreed_with(7, "c-run") })]);
+        assert_eq!(old.channel_of(7, Some("deck")), Some("c-run"));
     }
 
     fn agreed(hash: &str, snapshot_id: i64) -> Agreed {

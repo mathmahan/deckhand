@@ -158,7 +158,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("deckhand-index-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let file = dir.join("save-index.json");
-        let save = dir.join("saves").join("Chrono Trigger (USA).srm");
+        let save = dir.join("saves").join("Golden Tactics (USA).srm");
         let entry = Entry { rom_id: 7, hash: "abc".into(), save_id: 42, ..Default::default() };
 
         Index::load(file.clone()).set(&save, entry.clone()).expect("written");
@@ -177,16 +177,16 @@ mod tests {
     #[test]
     fn a_history_is_the_save_s_only_with_the_rom_it_was_made_with() {
         let stamp = |stem: &str, born: &str| Stamp { stem: stem.into(), born: Some(born.into()) };
-        let mana = stamp("Secret of Mana (USA)", "2026-08-01T22:26:48+00:00");
-        let entry = Entry { rom_id: 7, hash: "abc".into(), save_id: 42, stamp: Some(mana.clone()), ..Default::default() };
-        assert!(entry.follows(7, Some(&mana)));
-        assert!(!entry.follows(9, Some(&mana)), "the save goes with another id now");
+        let harbour = stamp("Sunken Harbour (USA)", "2026-08-01T22:26:48+00:00");
+        let entry = Entry { rom_id: 7, hash: "abc".into(), save_id: 42, stamp: Some(harbour.clone()), ..Default::default() };
+        assert!(entry.follows(7, Some(&harbour)));
+        assert!(!entry.follows(9, Some(&harbour)), "the save goes with another id now");
         assert!(
-            !entry.follows(7, Some(&stamp("Secret of Mana (USA)", "2026-10-12T19:00:00+00:00"))),
+            !entry.follows(7, Some(&stamp("Sunken Harbour (USA)", "2026-10-12T19:00:00+00:00"))),
             "the same file in a rebuilt RomM, whose save 42 is some other save"
         );
         assert!(entry.follows(7, None), "nothing to say otherwise");
-        assert!(Entry { stamp: None, ..entry }.follows(7, Some(&mana)), "an entry from before stamps");
+        assert!(Entry { stamp: None, ..entry }.follows(7, Some(&harbour)), "an entry from before stamps");
     }
 
     #[test]

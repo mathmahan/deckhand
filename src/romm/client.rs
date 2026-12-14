@@ -1107,7 +1107,7 @@ fn urlencode(s: &str) -> String {
 /// Where a download is written while it is in flight: the destination's name plus `.part`.
 ///
 /// Appended rather than substituted — `Path::with_extension` would replace `.chd` instead of
-/// following it, and two discs of one game would then share a single `Driver 2 (Disc 1).part`.
+/// following it, and two discs of one game would then share a single `Drifter 2 (Disc 1).part`.
 fn part_path(dest: &Path) -> PathBuf {
     let mut name = dest.file_name().unwrap_or_default().to_os_string();
     name.push(".part");
@@ -1538,11 +1538,11 @@ mod tests {
 
     #[test]
     fn a_partial_download_sits_beside_its_destination_rather_than_replacing_its_extension() {
-        // `with_extension` would turn both discs of a set into one `Driver 2 (Disc 1).part`, and
+        // `with_extension` would turn both discs of a set into one `Drifter 2 (Disc 1).part`, and
         // the second would overwrite the first mid-flight.
         assert_eq!(
-            part_path(Path::new("/roms/psx/Driver 2 (Disc 1).chd")),
-            Path::new("/roms/psx/Driver 2 (Disc 1).chd.part")
+            part_path(Path::new("/roms/psx/Drifter 2 (Disc 1).chd")),
+            Path::new("/roms/psx/Drifter 2 (Disc 1).chd.part")
         );
         assert_eq!(part_path(Path::new("/roms/ps3/EBOOT")), Path::new("/roms/ps3/EBOOT.part"));
     }
