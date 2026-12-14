@@ -129,6 +129,11 @@ impl App {
                 0 => self.restore_save(tile, *snapshot),
                 _ => Task::none(),
             },
+            Then::StartPlaythrough { tile, label } => match chosen {
+                0 => self.start_playthrough(tile, label, crate::sync::channels::Start::Here),
+                1 => self.start_playthrough(tile, label, crate::sync::channels::Start::Clean),
+                _ => Task::none(),
+            },
             Then::OldRecords => {
                 self.settings.old_records_explained = true;
                 self.write_settings();
@@ -623,7 +628,7 @@ impl App {
                         self.entry = Some(pending);
                         Task::none()
                     }
-                    None => self.start_playthrough(rom_id, text),
+                    None => self.ask_how_it_starts(rom_id, text),
                 }
             }
             Typing::LaunchCommand => match crate::launch::split_command(&text) {

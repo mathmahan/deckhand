@@ -89,9 +89,12 @@ impl Device {
         self.launch_at().await.unwrap()
     }
 
-    /// Start a playthrough called `label` from the save this device holds, as the game page's
-    /// button does — see [`super::channels::branch`].
-    async fn branch(&self, label: &str) -> Report {
+    /// Start a playthrough called `label`, as the game page's button does — see
+    /// [`super::channels::begin`].
+    ///
+    /// The states go with it only where this device has a states folder at all, so a story that is
+    /// about saves is weighed on saves alone.
+    async fn begin(&self, label: &str, from: super::channels::Start) -> Report {
         let job = super::channels::Job {
             thread: Thread {
                 rom_id: ROM_ID,
@@ -101,9 +104,35 @@ impl Device {
                 place: super::Place::File(self.save_path()),
             },
             key: ChannelKey::RomFile(ROM_ID),
-            states: None,
+            states: self.states_dir().is_dir().then(|| super::channels::Here {
+                dir: self.states_dir(),
+                stem: GAME.into(),
+                core: "snes9x".into(),
+            }),
         };
-        super::channels::branch(&RommClient::new().unwrap(), &self.conn, &self.store(), &job, label).await.unwrap()
+        super::channels::begin(&RommClient::new().unwrap(), &self.conn, &self.store(), &job, label, from).await.unwrap()
+    }
+
+    fn states_dir(&self) -> PathBuf {
+        self.root.join("ra/states")
+    }
+
+    /// The emulator writes a save state in slot `slot`.
+    fn put_state(&self, slot: u32, moment: &str) {
+        fs::create_dir_all(self.states_dir()).unwrap();
+        fs::write(self.states_dir().join(format!("{GAME}.state{slot}")), moment).unwrap();
+    }
+
+    /// The state files on this device now, by name.
+    fn states_here(&self) -> Vec<String> {
+        let mut found: Vec<String> = fs::read_dir(self.states_dir())
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        found.sort();
+        found
     }
 
     /// The same, with the failure left for the caller.
@@ -130,7 +159,7 @@ async fn a_second_playthrough_starts_from_this_devices_save_and_is_the_one_it_sy
 
     // Starting one makes a second playthrough, with the save here as its first moment. Nothing on
     // disk moves: this is the same save, now the start of two lines rather than one.
-    let report = deck.branch("speedrun").await;
+    let report = deck.begin("speedrun", super::channels::Start::Here).await;
     assert_eq!(report.pushed.len(), 1, "{report:?}");
     assert_eq!(deck.save().as_deref(), Some("chapter 1"), "the save here is left where it is");
     let channels = server.channels(ROM_ID);
@@ -144,6 +173,37 @@ async fn a_second_playthrough_starts_from_this_devices_save_and_is_the_one_it_sy
     deck.launch().await;
     assert_eq!(server.saves_in(&second), vec!["chapter 1", "chapter 2"], "both moments are the new line's");
     assert_eq!(server.saves_in(&first), vec!["chapter 1"], "the first playthrough did not move");
+}
+
+/// Starting one clean: this device's save and its states go to the backups and come off the disk,
+/// so the game opens where a game never played opens. The playthrough it was on keeps every moment
+/// it had, and the first save of the new run is the new playthrough's first moment.
+#[tokio::test]
+async fn a_clean_playthrough_sets_this_devices_save_aside_and_takes_the_next_save_as_its_first_moment() {
+    let server = FakeRomm::start().await;
+    let deck = Device::new("clean", &server);
+    deck.play("chapter 1", server.now());
+    deck.launch().await;
+    let first = server.channels(ROM_ID)[0].id.clone();
+    deck.put_state(1, "a moment of chapter 1");
+
+    let report = deck.begin("second time through", super::channels::Start::Clean).await;
+    assert!(report.failed.is_empty(), "{:?}", report.failed);
+    assert_eq!(report.pushed.len(), 0, "a clean start sends nothing: the playthrough begins empty");
+    assert_eq!(deck.save(), None, "the save is off the disk, so the game starts over");
+    assert!(deck.states_here().is_empty(), "and so are the states that went with it");
+    assert_eq!(deck.backups(), vec!["a moment of chapter 1", "chapter 1"], "both are kept, and nothing is lost");
+    assert_eq!(server.saves_in(&first), vec!["chapter 1"], "the playthrough it was on keeps what it held");
+
+    // And this device is on the new one: the first save of the new run goes there, not into the
+    // playthrough the save that was here belonged to.
+    let channels = server.channels(ROM_ID);
+    assert_eq!(channels.len(), 2, "the new playthrough is there, holding nothing yet");
+    let second = channels.iter().find(|c| c.label == "second time through").expect("named as asked").id.clone();
+    deck.play("a fresh start", server.now());
+    deck.launch().await;
+    assert_eq!(server.saves_in(&second), vec!["a fresh start"], "the new run's first save is its first moment");
+    assert_eq!(server.saves_in(&first), vec!["chapter 1"], "and the first playthrough still did not move");
 }
 
 /// The channel engine over `threads`, as a sync of this game runs it: one job each, keyed to the

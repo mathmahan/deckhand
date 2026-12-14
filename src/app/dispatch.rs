@@ -281,26 +281,12 @@ impl App {
                 Task::none()
             }
             Message::SteamChanged { add, games, restarted, result } => self.steam_changed(add, games, restarted, result),
-            Message::PlaythroughStarted(tile, result) => {
+            Message::PlaythroughStarted(tile, from, result) => {
                 match &result {
                     Ok(report) => self.watcher.wrote(&report.written),
                     Err(_) => self.watcher.rebase(),
                 }
-                // The engine reports a push it could not make as a failure of the save, so what it
-                // says is worth more than a flat "started".
-                self.say(match &result {
-                    // The save went up, so the playthrough has its first moment and this device is
-                    // on it. Anything else and the engine said why in its own words.
-                    Ok(report) if !report.pushed.is_empty() => {
-                        "Started. The save on this device is its first moment, and this device plays on in it from now on."
-                            .into()
-                    }
-                    Ok(report) => format!(
-                        "Couldn't start it: {}",
-                        report.failed.first().or_else(|| report.notes.first()).map_or("RomM did not take the save", String::as_str)
-                    ),
-                    Err(why) => format!("Couldn't start it: {why}"),
-                });
+                self.say(super::browse::started(from, &result));
                 // The page reads RomM again: there is a playthrough that was not there before.
                 self.load_saves(tile)
             }

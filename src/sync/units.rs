@@ -114,6 +114,18 @@ impl Unit {
         self.members.iter().chain(&self.shared).cloned().collect()
     }
 
+    /// The game's own files here, for taking its saves off this device.
+    ///
+    /// Err naming the volume where any of them is one other games are on too — a memory card, a
+    /// backup RAM file. This game's saves cannot be taken off one of those without taking theirs
+    /// with them, so the caller says so rather than removing anything.
+    pub fn own_files(&self) -> Result<Vec<PathBuf>, &Path> {
+        match self.shared.first() {
+            Some(volume) => Err(volume),
+            None => Ok(self.members.clone()),
+        }
+    }
+
     /// Whether any of `changed` is this save's: one of its files, a card it is on, or anything in
     /// one of its save folders.
     pub fn covers(&self, changed: &[PathBuf]) -> bool {

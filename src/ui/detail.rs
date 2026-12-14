@@ -123,8 +123,8 @@ pub enum Action {
     /// Put it in Steam's library, or take it out — see [`crate::steam`].
     Steam,
     Remove,
-    /// Start a playthrough of this game from the save on this device — see
-    /// [`crate::sync::channels::branch`].
+    /// Start a playthrough of this game, from the save on this device or with nothing — see
+    /// [`crate::sync::channels::begin`].
     NewPlaythrough,
 }
 
@@ -201,10 +201,11 @@ impl Action {
             (Action::Pin, _) => Some("isn't on this device, so there's nothing to keep"),
             (Action::Remove, SyncState::Installed | SyncState::UpdateAvailable | SyncState::Failed(_)) => None,
             (Action::Remove, _) => Some("isn't on this device, so there's nothing to remove"),
-            // A playthrough starts from the save this device holds, so the game has to be here to
-            // have one. What is on RomM is not enough: the save goes up from this device's disk.
+            // A playthrough is this device's: which one it is on is recorded against the save
+            // here, whether that save goes up as the first moment or is set aside for a clean
+            // start. So the game has to be on this device; what is on RomM is not enough.
             (Action::NewPlaythrough, s) if s.is_here() => None,
-            (Action::NewPlaythrough, _) => Some("isn't on this device, so there's no save here to start a playthrough from"),
+            (Action::NewPlaythrough, _) => Some("isn't on this device, so there's nothing here to start a playthrough on"),
         }
     }
 }

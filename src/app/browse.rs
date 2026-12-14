@@ -525,9 +525,9 @@ impl App {
             entry: crate::ui::entry::Entry::new(
                 "Name the new playthrough",
                 format!(
-                    "The save \"{title}\" has on this device becomes its first moment, with the save states that go with \
-                     it, and this device plays on in it from now on. The playthrough it is on now keeps everything it \
-                     holds on RomM."
+                    "Name it, then say whether it carries on from the save \"{title}\" has here or starts with nothing. \
+                     Either way, this device plays on in it from now on, and the playthrough it is on now keeps \
+                     everything it holds on RomM."
                 ),
                 "",
             ),
@@ -536,14 +536,41 @@ impl App {
         Task::none()
     }
 
-    /// Make the playthrough and send this device's save up as its first moment.
-    pub(super) fn start_playthrough(&mut self, tile: i64, label: String) -> Task<Message> {
+    /// Named, and now asked how it starts: carrying on from the save here, or with nothing.
+    ///
+    /// Asked rather than guessed, because the two are opposite answers to the same wish. Carrying
+    /// on is a second line from where the player is — a different route through a game they are in
+    /// the middle of. Starting with nothing is playing it again from the beginning. Nothing on
+    /// either side says which was meant.
+    pub(super) fn ask_how_it_starts(&mut self, tile: i64, label: String) -> Task<Message> {
+        let title = self.title_of(tile);
+        self.pick = Some(PendingPick {
+            picker: crate::ui::picker::Picker {
+                title: format!("How does \"{label}\" start?"),
+                note: format!("Either way, \"{title}\" keeps every moment of the playthrough it is on now."),
+                rows: vec![
+                    crate::ui::picker::Row::new("From the save here", "Its first moment is the save this device has now"),
+                    crate::ui::picker::Row::new(
+                        "With nothing",
+                        "This device's save and save states are set aside, so the game starts over",
+                    ),
+                    crate::ui::picker::Row::new("Not now", "Start no playthrough"),
+                ],
+                cursor: 0,
+            },
+            then: Then::StartPlaythrough { tile, label },
+        });
+        Task::none()
+    }
+
+    /// Make the playthrough and move this device to it — see [`crate::sync::channels::begin`].
+    pub(super) fn start_playthrough(&mut self, tile: i64, label: String, from: crate::sync::channels::Start) -> Task<Message> {
         let Some(connection) = self.settings.connection.clone() else {
             self.say("Not paired with a RomM server.".into());
             return Task::none();
         };
         let Some(installed) = self.builds_of(tile).into_iter().find_map(|id| self.downloads.installed(id)).cloned() else {
-            self.say(format!("\"{}\" isn't on this device, so there's no save here to start a playthrough from.", self.title_of(tile)));
+            self.say(format!("\"{}\" isn't on this device, so there's nothing here to start a playthrough on.", self.title_of(tile)));
             return Task::none();
         };
         let (client, settings, store) = (self.client.clone(), self.settings.clone(), Settings::config_dir());
@@ -555,9 +582,9 @@ impl App {
                     (crate::sync::retroarch::locate(settings.retroarch_config.as_deref()), crate::launch::Plan::new(&settings, &installed))
                 })
                 .await?;
-                crate::sync::branch_playthrough(&client, &connection, install.as_ref().map_err(String::as_str), &store, &plan, &label).await
+                crate::sync::start_playthrough(&client, &connection, install.as_ref().map_err(String::as_str), &store, &plan, &label, from).await
             },
-            move |result| Message::PlaythroughStarted(tile, result),
+            move |result| Message::PlaythroughStarted(tile, from, result),
         )
     }
 
@@ -977,5 +1004,44 @@ impl App {
             },
             |(found, seen)| Message::WatchScanned(found, seen),
         )
+    }
+}
+
+/// What to say about a playthrough that was asked for — see [`App::start_playthrough`].
+///
+/// The engine reports a push it could not make as a failure of the save, so what it says is worth
+/// more than a flat "couldn't": every refusal here is one the player can do something about.
+pub(super) fn started(from: crate::sync::channels::Start, result: &Result<crate::sync::Report, String>) -> String {
+    use crate::sync::channels::Start;
+    use crate::sync::Happened;
+    let report = match result {
+        Ok(report) => report,
+        Err(why) => return format!("Couldn't start it: {why}"),
+    };
+    if let Some(failed) = report.failed.first() {
+        return format!("Couldn't start it: {failed}");
+    }
+    match from {
+        // The save went up, so the playthrough has its first moment and this device is on it.
+        Start::Here if !report.pushed.is_empty() => {
+            "Started. The save on this device is its first moment, and this device plays on in it from now on.".into()
+        }
+        // Nothing failed and nothing went up: there was no save here to carry on from, which the
+        // engine left alone in its own words.
+        Start::Here => {
+            let why = report.events.iter().find_map(|e| match &e.happened {
+                Happened::LeftAlone(why) => Some(why.as_str()),
+                _ => None,
+            });
+            format!("Couldn't start it: {}", why.unwrap_or("RomM did not take the save"))
+        }
+        Start::Clean if report.removed.is_empty() => {
+            "Started. There was no save here to set aside, so the next save made here is its first moment.".into()
+        }
+        Start::Clean => {
+            "Started. This device's save and save states are in save-backups, and the next save made here is its \
+             first moment."
+                .into()
+        }
     }
 }

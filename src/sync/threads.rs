@@ -213,6 +213,22 @@ impl Thread {
         }
     }
 
+    /// The files this device's copy is held in, for taking it off the disk.
+    ///
+    /// Only the game's own. A save kept on a volume other games are on too — a memory card, a
+    /// backup RAM file — cannot be taken off without taking theirs with it, so one of those is
+    /// refused in words rather than half removed.
+    pub(crate) fn own_files(&self) -> Result<Vec<PathBuf>, String> {
+        match &self.place {
+            Place::File(path) => Ok(vec![path.clone()]),
+            Place::Set(bundle) => Ok(bundle.files.iter().map(|(_, path)| path.clone()).collect()),
+            Place::Sigil(unit) => unit.own_files().map_err(|volume| {
+                let named = volume.file_name().map_or_else(|| volume.display().to_string(), |n| n.to_string_lossy().into_owned());
+                format!("its saves are kept on {named}, which other games are on too, so they cannot be set aside on their own")
+            }),
+        }
+    }
+
     /// The local copy as one blob, for `save-backups/`: the file, or the set zipped.
     pub(crate) fn snapshot(&self) -> Result<Vec<u8>, String> {
         match &self.place {
@@ -229,6 +245,24 @@ impl Thread {
 
 fn modified(path: &Path) -> Option<SystemTime> {
     fs::metadata(path).and_then(|m| m.modified()).ok()
+}
+
+/// Take `paths` off the disk: every file that went, and why each that did not.
+///
+/// A file already gone is no failure — what is wanted is that none is left, not that this is what
+/// removed it — and one that will not go does not stop the rest. Going on past a failure is
+/// deliberate: a save left half here reads to the next sync as progress and goes up, where one
+/// left wholly gone reads as nothing and comes back down from the playthrough it was in.
+pub(super) fn take_off(paths: &[PathBuf]) -> (Vec<PathBuf>, Vec<String>) {
+    let (mut gone, mut stuck) = (Vec::new(), Vec::new());
+    for path in paths {
+        match fs::remove_file(path) {
+            Ok(()) => gone.push(path.clone()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => stuck.push(format!("{} ({e})", path.display())),
+        }
+    }
+    (gone, stuck)
 }
 
 /// Write `bytes` into `dir` as `<milliseconds> <name>`, so the copies sort by when they were made.

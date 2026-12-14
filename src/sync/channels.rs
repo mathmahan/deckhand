@@ -769,21 +769,23 @@ pub const SEVERAL_SAVES: &str = "This game keeps several separate saves here and
 /// restored snapshot becomes the one this device holds and agrees with. So nothing is pushed here:
 /// the next sync carries on *from* that snapshot, and if the channel has moved on meanwhile that
 /// push is a branch — which is RomM's own answer to going back, and keeps both lines.
-/// Start a playthrough from the save on this device, and move to it.
+/// Start a playthrough of this game and move this device to it: a branch of the save here, or a
+/// clean run — see [`Start`].
 ///
-/// The save here becomes the new playthrough's first moment, with the states that go with it, and
-/// the push records the playthrough as this device's — so the move needs no step of its own. What
-/// was on RomM is left exactly as it is: the playthrough this device was on keeps every moment it
-/// had, which is what makes this safe to offer.
+/// Either way, what was on RomM is left exactly as it is. The playthrough this device was on keeps
+/// every moment it had, which is what makes starting another safe to offer: nothing of the old run
+/// is at stake, on RomM or on this device, where the save is kept in `save-backups/` either way.
 ///
-/// The channel is made before the push rather than left to RomM, which would name it `default` —
-/// and a second `default` is what makes [`pick`] arbitrary for every device that has not chosen.
-pub async fn branch(
+/// The channel is made outright rather than left to the first push, which would have RomM name it
+/// `default` — and a second `default` is what makes [`pick`] arbitrary for every device that has
+/// not chosen.
+pub async fn begin(
     client: &RommClient,
     conn: &Connection,
     store: &Path,
     job: &Job,
     label: &str,
+    from: Start,
 ) -> Result<Report, String> {
     let _one_at_a_time = super::threads::exclusive(store).await?;
     let mut engine = Engine {
@@ -796,8 +798,20 @@ pub async fn branch(
         sharing: None,
         bank: None,
     };
-    engine.branch(&job.thread, job.key, job.states.as_ref(), label).await;
+    engine.begin(&job.thread, job.key, job.states.as_ref(), label, from).await;
     Ok(engine.report)
+}
+
+/// What a new playthrough starts from — see [`begin`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Start {
+    /// The save on this device, which becomes the playthrough's first moment. The playthrough it
+    /// was part of keeps everything it holds on RomM; this is a branch of it, not a move away.
+    Here,
+    /// Nothing. This device's save and states are kept in `save-backups/` and taken off the disk,
+    /// so the game starts where one never played starts and the next save made here is the
+    /// playthrough's first moment.
+    Clean,
 }
 
 pub async fn restore(
@@ -1396,11 +1410,19 @@ impl Engine<'_> {
     }
 
     /// Put `snapshot` back on this device — see [`restore`].
-    /// See [`branch`].
-    async fn branch(&mut self, thread: &Thread, key: ChannelKey, states: Option<&Here>, label: &str) {
-        let (rom_id, name) = (thread.rom_id, thread.name.clone());
+    /// See [`begin`].
+    async fn begin(&mut self, thread: &Thread, key: ChannelKey, states: Option<&Here>, label: &str, from: Start) {
         self.bank = None;
         self.sharing = None;
+        match from {
+            Start::Here => self.branch_here(thread, key, states, label).await,
+            Start::Clean => self.start_clean(thread, key, states, label).await,
+        }
+    }
+
+    /// A playthrough that carries on from the save here: its first moment is what this device holds.
+    async fn branch_here(&mut self, thread: &Thread, key: ChannelKey, states: Option<&Here>, label: &str) {
+        let (rom_id, name) = (thread.rom_id, thread.name.clone());
         let local = match thread.local() {
             Ok(local) => local,
             Err(e) => return self.report.fail(Some(rom_id), &name, false, e),
@@ -1425,6 +1447,93 @@ impl Engine<'_> {
         // Expecting no current, which is what a channel made a moment ago has. A 409 here would
         // mean something else pushed into it in between, and is worth the refusal.
         self.push(thread, key, Aim::Channel { id: &channel.id, expecting: None }, packed, false).await;
+    }
+
+    /// A playthrough that begins with nothing: this device's save and its states are kept in
+    /// `save-backups/` and taken off the disk, so the game starts where one never played starts
+    /// and the next save made here is the playthrough's first moment.
+    ///
+    /// The order is what makes it safe to stop anywhere. Nothing is taken off this device before a
+    /// copy of it is beside it. The channel is made only once the disk is clear, so a clearing
+    /// that fails leaves no playthrough nobody is on. And the agreement is written last, because
+    /// it is the only thing here that moves the device: until it is written this device is still
+    /// on the playthrough it was, and a sync from then would bring that save back down.
+    async fn start_clean(&mut self, thread: &Thread, key: ChannelKey, states: Option<&Here>, label: &str) {
+        let (rom_id, name) = (thread.rom_id, thread.name.clone());
+        let mut taking = match thread.own_files() {
+            Ok(files) => files,
+            Err(why) => return self.report.fail(Some(rom_id), &name, false, why),
+        };
+        let held = match thread.held() {
+            Ok(held) => held,
+            Err(e) => return self.report.fail(Some(rom_id), &name, false, format!("could not read this device's copy to keep it ({e})")),
+        };
+        // `back_up` has already said why where it could not make the copy, and without one nothing
+        // is taken off.
+        let kept = match held {
+            Some(_) => match self.back_up(thread, &name) {
+                Some(kept) => Some(kept),
+                None => return,
+            },
+            None => None,
+        };
+        let slots = states.map(|here| states::bank_here(&here.dir, &here.stem)).unwrap_or_default();
+        for (slot, held) in &slots {
+            let words = states::slot_named(slot).map_or_else(|| format!("slot {slot}"), states::Slot::in_words);
+            let bytes = match fs::read(&held.path) {
+                Ok(bytes) => bytes,
+                Err(e) => return self.report.fail(Some(rom_id), &name, true, format!("could not read {words} to keep it ({e})")),
+            };
+            if let Err(e) = super::threads::back_up(&self.backups, &format!("{name} {words}"), &bytes) {
+                return self.report.fail(Some(rom_id), &name, true, format!("could not keep a copy of {words} ({e})"));
+            }
+            taking.push(held.path.clone());
+        }
+        let (gone, stuck) = super::threads::take_off(&taking);
+        // The pictures go with the states they are of: a thumbnail of a moment no longer here
+        // would be shown against an empty slot. None is kept — a picture of a state is not
+        // progress, and the state itself is in the backups.
+        for held in slots.values() {
+            let _ = fs::remove_file(states::thumbnail(&held.path));
+        }
+        self.report.written.extend(gone);
+        if let Some(why) = stuck.first() {
+            let aside = kept.map_or_else(String::new, |k| format!(", and a copy of it is in {}", k.display()));
+            return self.report.fail(
+                Some(rom_id),
+                &name,
+                false,
+                format!("this device's save could not be taken off, so the playthrough was not started ({why}){aside}"),
+            );
+        }
+        let channel = match self.client.create_channel(self.conn, key, label, None).await {
+            Ok(channel) => channel,
+            Err(e) => return self.report.fail(Some(rom_id), &name, false, describe(&e)),
+        };
+        // Asked once a game, not once a playthrough: what this device does with slots the channel
+        // has not is the player's standing answer, and starting over is no reason to ask again.
+        let asked_before = self.memory.get(&thread.key()).and_then(|a| a.shares_new_slots);
+        let agreed = Agreed {
+            rom_id,
+            channel_id: channel.id.clone(),
+            // Zero, and no digest: this device agrees with a playthrough that holds no moment yet.
+            // The next save made here is weighed against nothing and goes up as the first.
+            snapshot_id: 0,
+            digest: String::new(),
+            hash: String::new(),
+            bank: BTreeMap::new(),
+            shares_new_slots: asked_before,
+            key: Some(key),
+            stamp: thread.stamp.clone(),
+            device: self.device.clone(),
+        };
+        self.write(thread, agreed);
+        if let Some(kept) = kept {
+            self.report.removed.push(format!("{name}: set aside in {}", kept.display()));
+        }
+        self.report.notes.push(format!(
+            "{name}: \"{label}\" starts with nothing on this device, and the next save made here is its first moment"
+        ));
     }
 
     async fn restore(&mut self, thread: &Thread, key: ChannelKey, channel_id: &str, snapshot: &Snapshot, states: Option<&Here>) {

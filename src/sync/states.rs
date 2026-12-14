@@ -110,7 +110,7 @@ impl Slot {
 }
 
 /// Where RetroArch keeps a state file's thumbnail: beside it, `.png` appended.
-fn thumbnail(state: &Path) -> PathBuf {
+pub(super) fn thumbnail(state: &Path) -> PathBuf {
     let mut name = state.file_name().unwrap_or_default().to_os_string();
     name.push(".png");
     state.with_file_name(name)

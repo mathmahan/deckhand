@@ -614,6 +614,23 @@ mod render {
         assert_eq!(app.saves_focus.level, Level::History);
         let _ = app.update(Message::Nav(Direction::Down));
         snapshot(&app, "saves-history");
+
+        // And the question every new playthrough is asked, over the game page it is started from —
+        // which only a game on this device has.
+        app.downloads.enqueue(QueueItem {
+            rom_id: game.rom_id,
+            title: game.title.clone(),
+            system_id: game.system_id.clone(),
+            ..Default::default()
+        });
+        app.downloads.start_next();
+        app.downloads.finish(game.rom_id, Ok(installed(game.rom_id, &game.title, 1024)));
+        app.screen = Screen::Browsing(Route::Detail { rom_id: game.rom_id, from: Box::new(Route::Home) });
+        let _ = app.update(Message::DetailAction(crate::ui::detail::Action::NewPlaythrough));
+        snapshot(&app, "saves-name-playthrough");
+        app.entry.as_mut().expect("asks what to call it").entry.text = "Second time through".into();
+        let _ = app.finish_entry();
+        snapshot(&app, "saves-how-it-starts");
     }
 
     #[test]
@@ -2057,11 +2074,79 @@ fn a_new_playthrough_is_named_first_and_will_not_take_a_name_the_game_already_ha
         assert!(error.contains(expected), "typed {typed:?}, said {error:?}");
     }
 
-    // A name of its own starts it.
+    // A name of its own gets as far as the question every new playthrough is asked.
     app.entry.as_mut().unwrap().entry.text = "Speedrun".into();
-    assert!(app.finish_entry().units() > 0, "under way");
+    let _ = app.finish_entry();
     assert!(app.entry.is_none(), "the field is done with");
-    assert!(app.banner.as_deref().unwrap().contains("Starting \"Speedrun\""), "{:?}", app.banner);
+    let picker = &app.pick.as_ref().expect("asks how it starts").picker;
+    assert!(picker.title.contains("Speedrun"), "named in the question: {:?}", picker.title);
+    let rows: Vec<&str> = picker.rows.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(rows, ["From the save here", "With nothing", "Not now"]);
+
+    // Backing out of that question starts nothing.
+    assert_eq!(app.update(Message::Picked(2)).units(), 0, "stayed: nothing happens");
+    assert!(app.pick.is_none(), "the question is done with");
+    assert!(!app.banner.as_deref().unwrap_or_default().contains("Starting"), "{:?}", app.banner);
+}
+
+/// Both answers to that question start the playthrough — what differs is what the engine is asked
+/// for, which [`what_is_said_of_a_playthrough_that_was_asked_for`] covers.
+#[test]
+fn either_way_a_named_playthrough_is_under_way_once_the_question_is_answered() {
+    for row in [0, 1] {
+        let (mut app, _) = on_a_game_with_two_playthroughs(|rom| {
+            vec![another_playthrough("01a26600-0000-7000-8000-000000000014", "Second run", rom, Some(9))]
+        });
+        let _ = app.update(Message::Dismiss);
+        let _ = app.update(Message::DetailAction(crate::ui::detail::Action::NewPlaythrough));
+        app.entry.as_mut().unwrap().entry.text = "Speedrun".into();
+        let _ = app.finish_entry();
+        assert!(app.update(Message::Picked(row)).units() > 0, "row {row}: under way");
+        assert!(app.banner.as_deref().unwrap().contains("Starting \"Speedrun\""), "row {row}: {:?}", app.banner);
+    }
+}
+
+/// What the player is told once the engine has answered, which is the only place the two kinds of
+/// start are told apart.
+#[test]
+fn what_is_said_of_a_playthrough_that_was_asked_for() {
+    use crate::app::browse::started;
+    use crate::sync::channels::Start;
+    use crate::sync::{Event, Happened, Report};
+    let report = |fill: fn(&mut Report)| {
+        let mut report = Report::default();
+        fill(&mut report);
+        Ok(report)
+    };
+    let said = |from, result: &Result<Report, String>| started(from, result);
+
+    assert!(said(Start::Here, &Err("not paired".into())).contains("Couldn't start it: not paired"));
+    assert!(
+        said(Start::Clean, &report(|r| r.failed.push("a.srm: RomM refused it".into()))).contains("RomM refused it"),
+        "a failure is said whichever kind it was"
+    );
+
+    let pushed = report(|r| r.pushed.push("a.srm".into()));
+    assert!(said(Start::Here, &pushed).contains("first moment"), "{}", said(Start::Here, &pushed));
+
+    // Nothing failed and nothing went up: there was nothing here to carry on from, and the engine
+    // said so in its own words rather than the banner guessing.
+    let empty_handed = report(|r| {
+        r.events.push(Event {
+            rom_id: Some(1),
+            name: "a.srm".into(),
+            state: false,
+            happened: Happened::LeftAlone("there is no save on this device to start a playthrough from".into()),
+        });
+    });
+    assert!(said(Start::Here, &empty_handed).contains("no save on this device"), "{}", said(Start::Here, &empty_handed));
+
+    let set_aside = report(|r| r.removed.push("a.srm: set aside in /tmp".into()));
+    assert!(said(Start::Clean, &set_aside).contains("save-backups"), "{}", said(Start::Clean, &set_aside));
+    assert!(
+        said(Start::Clean, &report(|_| {})).contains("no save here to set aside"),
+        "a clean start with nothing to set aside does not claim it kept one"
+    );
 }
 
 #[test]

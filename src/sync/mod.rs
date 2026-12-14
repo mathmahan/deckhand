@@ -596,17 +596,19 @@ pub async fn restore_snapshot(
     channels::restore(client, connection, store, &job, channel_id, snapshot).await
 }
 
-/// Start a playthrough of this game from the save on this device — see [`channels::branch`].
-pub async fn branch_playthrough(
+/// Start a playthrough of this game, from the save on this device or from nothing — see
+/// [`channels::begin`].
+pub async fn start_playthrough(
     client: &RommClient,
     connection: &Connection,
     install: Result<&Install, &str>,
     store: &Path,
     game: &crate::launch::Plan,
     label: &str,
+    from: channels::Start,
 ) -> Result<Report, String> {
     let job = one_job(client, connection, install, game).await?;
-    channels::branch(client, connection, store, &job, label).await
+    channels::begin(client, connection, store, &job, label, from).await
 }
 
 /// The one job a page's action works on: this game's own save, the channel key it hangs off, and
