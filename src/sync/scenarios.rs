@@ -91,11 +91,24 @@ impl Device {
 
     /// Start a playthrough called `label`, as the game page's button does — see
     /// [`super::channels::begin`].
-    ///
-    /// The states go with it only where this device has a states folder at all, so a story that is
-    /// about saves is weighed on saves alone.
     async fn begin(&self, label: &str, from: super::channels::Start) -> Report {
-        let job = super::channels::Job {
+        super::channels::begin(&RommClient::new().unwrap(), &self.conn, &self.store(), &self.job(), label, from).await.unwrap()
+    }
+
+    /// Play on in the playthrough called `label`, as the Saves page's X does: its newest moment
+    /// comes down here and it becomes the one this device syncs — see [`super::channels::restore`].
+    async fn join(&self, label: &str) -> Report {
+        let client = RommClient::new().unwrap();
+        let channels = client.fetch_channels(&self.conn, ChannelKey::RomFile(ROM_ID)).await.unwrap();
+        let channel = channels.into_iter().find(|c| c.label == label).expect("a playthrough of that name");
+        let current = channel.current.clone().expect("a moment in it to come to");
+        super::channels::restore(&client, &self.conn, &self.store(), &self.job(), &channel.id, &current).await.unwrap()
+    }
+
+    /// This game as a playthrough verb takes it: the one save, with the states beside it only
+    /// where this device has a states folder at all, so a story about saves is weighed on saves.
+    fn job(&self) -> super::channels::Job {
+        super::channels::Job {
             thread: Thread {
                 rom_id: ROM_ID,
                 stamp: None,
@@ -109,8 +122,7 @@ impl Device {
                 stem: GAME.into(),
                 core: "snes9x".into(),
             }),
-        };
-        super::channels::begin(&RommClient::new().unwrap(), &self.conn, &self.store(), &job, label, from).await.unwrap()
+        }
     }
 
     fn states_dir(&self) -> PathBuf {
@@ -173,6 +185,81 @@ async fn a_second_playthrough_starts_from_this_devices_save_and_is_the_one_it_sy
     deck.launch().await;
     assert_eq!(server.saves_in(&second), vec!["chapter 1", "chapter 2"], "both moments are the new line's");
     assert_eq!(server.saves_in(&first), vec!["chapter 1"], "the first playthrough did not move");
+}
+
+/// The second device, which is the half of a playthrough that one device cannot test. A line
+/// started on one is nothing to another until it is joined: a device already on the first line
+/// stays on it and keeps playing there, and joining the new one is a thing the player does, once,
+/// on purpose.
+#[tokio::test]
+async fn a_playthrough_started_on_one_device_reaches_another_only_when_it_joins() {
+    let server = FakeRomm::start().await;
+    let (deck, pc) = (Device::new("joining-deck", &server), Device::new("joining-pc", &server));
+
+    // Both on the game's first playthrough, which is where a game that has only ever had one is.
+    deck.play("chapter 1", server.now());
+    deck.launch().await;
+    pc.launch().await;
+    assert_eq!(pc.save().as_deref(), Some("chapter 1"), "the pc took up where the deck was");
+    let first = server.channels(ROM_ID)[0].id.clone();
+
+    // The deck starts a second one and plays on in it.
+    deck.begin("speedrun", super::channels::Start::Here).await;
+    deck.play("a different route", server.now());
+    deck.launch().await;
+    let second = server.channels(ROM_ID).into_iter().find(|c| c.label == "speedrun").expect("named as asked").id.clone();
+
+    // The pc is not carried along. It is still on the first playthrough and its own progress goes
+    // there: a branch is a line of its own, not a move every device follows.
+    pc.play("chapter 2", server.now());
+    pc.launch().await;
+    assert_eq!(pc.save().as_deref(), Some("chapter 2"), "nothing of the deck's new line reached it");
+    assert_eq!(server.saves_in(&first), vec!["chapter 1", "chapter 2"], "the pc played on where it was");
+    assert_eq!(server.saves_in(&second), vec!["chapter 1", "a different route"], "and the deck's line is its own");
+
+    // Joining is deliberate, and it is a restore: the playthrough's newest moment comes down here,
+    // what was here is kept, and from then on this device plays on in that line.
+    pc.join("speedrun").await;
+    assert_eq!(pc.save().as_deref(), Some("a different route"), "the deck's newest moment is here now");
+    assert_eq!(pc.backups(), vec!["chapter 2"], "and what the pc had is beside it, not lost");
+
+    pc.play("further along that route", server.now());
+    pc.launch().await;
+    assert_eq!(
+        server.saves_in(&second),
+        vec!["chapter 1", "a different route", "further along that route"],
+        "both devices now play the same line"
+    );
+    assert_eq!(server.saves_in(&first), vec!["chapter 1", "chapter 2"], "and the first line did not move");
+}
+
+/// A device that has never synced this game has no memory to go by, so it joins the playthrough
+/// RomM itself calls the game's — the one labelled `default` — and not the newest.
+///
+/// This is what [`super::channels::pick`]'s middle rule is for, and the reason nothing in Deckhand
+/// moves that label about: it is RomM's word for the line a game's single save became, and a
+/// device arriving with nothing is right to take it.
+#[tokio::test]
+async fn a_device_that_has_never_synced_the_game_joins_the_playthrough_romm_calls_its_own() {
+    let server = FakeRomm::start().await;
+    let deck = Device::new("arriving-deck", &server);
+    deck.play("chapter 1", server.now());
+    deck.launch().await;
+    let first = server.channels(ROM_ID)[0].id.clone();
+
+    // A second line, left newer than the first, so which one arrives says which was picked.
+    deck.begin("speedrun", super::channels::Start::Here).await;
+    deck.play("a different route", server.now());
+    deck.launch().await;
+
+    let arriving = Device::new("arriving-pc", &server);
+    arriving.launch().await;
+    assert_eq!(arriving.save().as_deref(), Some("chapter 1"), "the first playthrough, not the newest");
+
+    // And it is on it, not merely holding its save: what it plays goes back to the same line.
+    arriving.play("chapter 2", server.now());
+    arriving.launch().await;
+    assert_eq!(server.saves_in(&first), vec!["chapter 1", "chapter 2"]);
 }
 
 /// Starting one clean: this device's save and its states go to the backups and come off the disk,
