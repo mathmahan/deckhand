@@ -613,6 +613,28 @@ pub async fn start_playthrough(
 
 /// The one job a page's action works on: this game's own save, the channel key it hangs off, and
 /// where its states live.
+/// The one save a playthrough verb works on, out of what this game keeps on this device.
+///
+/// A playthrough holds one save. A game that keeps several separate ones — a memory card with a
+/// folder per slot, say — has no single save to carry into a playthrough, and taking the first of
+/// them would put one slot's progress in the playthrough and leave the rest behind. A sweep leaves
+/// such a game alone and says so (`channels::one_save_each`); so does this, before anything is
+/// made on RomM.
+///
+/// A game's saves as sigil reads them are one thread, however many files they are, which is the
+/// whole point of a unit — so one is taken where it is there, and several only ever means the
+/// separate saves a sweep would leave too.
+fn one_thread(threads: &[Thread]) -> Result<&Thread, String> {
+    match threads {
+        [] => Err("there is no save on this device for this game".to_string()),
+        [only] => Ok(only),
+        several => several
+            .iter()
+            .find(|t| matches!(t.place, Place::Sigil(_)))
+            .ok_or_else(|| channels::SEVERAL_SAVES.to_string()),
+    }
+}
+
 async fn one_job(
     client: &RommClient,
     connection: &Connection,
@@ -620,16 +642,11 @@ async fn one_job(
     game: &crate::launch::Plan,
 ) -> Result<channels::Job, String> {
     let threads = threads_of(install, game)?;
-    // The game's own save, not a sibling's: a snapshot is one file's playthrough, and the thread
-    // that carries the unit is the one the channel engine syncs.
-    let thread = threads
-        .iter()
-        .find(|t| matches!(t.place, Place::Sigil(_)))
-        .or_else(|| threads.first())
-        .ok_or_else(|| "there is no save on this device for this game".to_string())?;
-    let key = channel_key_of(client, connection, thread.rom_id)
-        .await?
-        .ok_or_else(|| "RomM has no file for this game to hang a channel off".to_string())?;
+    let thread = one_thread(&threads)?;
+    // `save_route` rather than the key alone: it is also the gate that says this RomM has save
+    // channels at all, so a server too old to have them is told apart from one that answered 404
+    // for a reason of its own.
+    let key = save_route(client, connection, thread.rom_id).await?;
     // Where this game's states live here, when it keeps them in slots at all. Keyed by the core's
     // `tag`, exactly as a push keys the bank it sends — a bank read under another name would be a
     // different core's as far as the channel is concerned.
@@ -1088,6 +1105,24 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 mod tests {
     use super::*;
     use crate::stub_server;
+
+    /// A playthrough holds one save, so a game that keeps several separate ones has none to carry
+    /// into one — the same refusal a sweep gives it, before anything is made on RomM.
+    #[test]
+    fn a_playthrough_verb_takes_one_save_and_refuses_a_game_that_keeps_several() {
+        let thread = |name: &str, place: Place| Thread {
+            rom_id: 1,
+            stamp: None,
+            name: name.to_string(),
+            emulator: "pcsx2".into(),
+            place,
+        };
+        let file = |name: &str| thread(name, Place::File(PathBuf::from(name)));
+
+        assert!(one_thread(&[]).unwrap_err().contains("no save on this device"));
+        assert_eq!(one_thread(std::slice::from_ref(&file("a.srm"))).unwrap().name, "a.srm");
+        assert_eq!(one_thread(&[file("a.srm"), file("b.srm")]).unwrap_err(), channels::SEVERAL_SAVES);
+    }
 
     #[test]
     fn a_save_only_named_finds_its_game_by_the_librarys_stems() {

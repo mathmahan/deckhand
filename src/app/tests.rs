@@ -2175,6 +2175,32 @@ fn a_playthrough_this_device_cannot_play_on_in_says_why_and_asks_nothing() {
     }
 }
 
+/// Going back to a moment inside a playthrough this device cannot play on in would record that
+/// playthrough as this device's — and a sync passes over exactly those, leaving the device pointed
+/// at one nothing would sync it with. So it says why instead.
+#[test]
+fn going_back_to_a_moment_of_a_playthrough_this_device_cannot_play_on_in_says_why() {
+    let theirs = "01a26600-0000-7000-8000-000000000021";
+    let (mut app, game) = on_a_game_with_two_playthroughs(|rom| {
+        vec![crate::romm::models::Channel {
+            is_own: false,
+            owner_username: "ada".into(),
+            ..another_playthrough(theirs, "Ada's run", rom, Some(8))
+        }]
+    });
+    // Down to theirs, and into its history — reading it is allowed; it is putting it back here
+    // that is not.
+    let _ = app.update(Message::Nav(Direction::Down));
+    let _ = app.update(Message::Activate);
+    let (_, history) = a_games_channels(game.rom_id, theirs, &[5, 6]);
+    let _ = app.update(Message::HistoryLoaded(theirs.to_string(), Ok(Arc::new(history))));
+
+    let _ = app.update(Message::Activate);
+    let said = app.banner.as_deref().unwrap_or_default().to_lowercase();
+    assert!(said.contains("ada's"), "{said:?}");
+    assert!(app.pick.is_none(), "and nothing is asked");
+}
+
 #[test]
 fn going_back_to_a_moment_asks_first_and_only_for_a_game_that_is_here() {
     let mut app = paired_fixtures(12);

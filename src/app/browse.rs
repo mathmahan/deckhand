@@ -485,7 +485,7 @@ impl App {
             self.say("This is the moment this device is playing from already.".into());
             return Task::none();
         }
-        if let Some(why) = self.restore_refused(tile, &snapshot) {
+        if let Some(why) = self.restore_refused(tile, channel, &snapshot) {
             self.say(why);
             return Task::none();
         }
@@ -621,7 +621,7 @@ impl App {
         };
         let (label, when) = (channel.label.clone(), crate::ui::saves::when(current.created_at.as_deref()));
         let holds = crate::ui::saves::holds(&current);
-        if let Some(why) = self.restore_refused(tile, &current) {
+        if let Some(why) = self.restore_refused(tile, channel, &current) {
             self.say(why);
             return Task::none();
         }
@@ -650,9 +650,15 @@ impl App {
     /// Shared by going back to a moment and moving to another playthrough, which land in the same
     /// place: [`Self::restore_save`] writes a save where the game's emulator reads it, so there has
     /// to be something to write and somewhere to write it.
-    fn restore_refused(&self, tile: i64, snapshot: &crate::romm::models::Snapshot) -> Option<String> {
+    fn restore_refused(&self, tile: i64, channel: &crate::romm::models::Channel, snapshot: &crate::romm::models::Snapshot) -> Option<String> {
         if snapshot.save.is_none() && snapshot.states.is_empty() {
             return Some("There is nothing in this snapshot to put back.".into());
+        }
+        // Putting a moment of it back here records it as the playthrough this device is on, and a
+        // sync passes over exactly these — so the device would be left pointing at a playthrough
+        // nothing would sync it with, and its next save would have nowhere to go.
+        if let Some(why) = crate::sync::channels::untakeable_because(channel) {
+            return Some(why);
         }
         let build = snapshot.rom_id.unwrap_or(tile);
         self.downloads.installed(build).is_none().then(|| {

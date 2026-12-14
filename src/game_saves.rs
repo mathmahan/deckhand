@@ -114,6 +114,13 @@ pub async fn load(client: RommClient, connection: Connection, store: PathBuf, ro
         }
     }
     if channels.is_empty() && let Some(why) = failed {
+        // A RomM too old for save channels answers 404 for every one of them, which tells the
+        // player nothing they can act on. One question settles which kind of failure it is, and it
+        // is asked only on the way to an error: a page that read its playthroughs asks nothing
+        // extra.
+        if matches!(client.save_sync(&connection).await, Ok(None)) {
+            return Err(crate::sync::NEEDS_5_5.to_string());
+        }
         return Err(why);
     }
     // One channel cannot arrive twice, but two of a game's roms can key to the same file.
@@ -253,6 +260,25 @@ mod tests {
 
     fn game_on(channels: Vec<Channel>, on: Option<&str>) -> GameChannels {
         GameChannels { channels, on_this_device: on.map(str::to_string), ..Default::default() }
+    }
+
+    /// A RomM too old for save channels answers 404 for every one of them. The page says what the
+    /// server is missing rather than passing that on, which a player can do nothing with.
+    #[tokio::test]
+    async fn a_romm_without_save_channels_says_what_it_needs_rather_than_its_404() {
+        let server = crate::fake_romm::FakeRomm::start().await;
+        server.without_save_channels();
+        let conn = Connection {
+            host: server.host.clone(),
+            token: "rmm_test".into(),
+            insecure: false,
+            token_id: None,
+            token_name: None,
+            device_id: Some("deck".into()),
+        };
+        let store = std::env::temp_dir().join(format!("deckhand-saves-page-{}", std::process::id()));
+        let why = load(RommClient::new().unwrap(), conn, store, vec![1]).await.unwrap_err();
+        assert_eq!(why, crate::sync::NEEDS_5_5, "{why}");
     }
 
     #[test]
