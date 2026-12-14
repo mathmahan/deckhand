@@ -283,6 +283,8 @@ pub enum Message {
     /// Going back to a moment of a channel's history went — see [`crate::sync::restore_snapshot`].
     /// Keyed by the game's tile, whose Saves page reads it again.
     SaveRestored(i64, Result<crate::sync::Report, String>),
+    /// A playthrough was started from the save on this device, or could not be.
+    PlaythroughStarted(i64, Result<crate::sync::Report, String>),
     /// Games went into Steam's library (`add`) or came out, each with its shortcut's app id, and
     /// what art any went in without — or why not. See [`crate::steam`].
     SteamChanged { add: bool, games: Vec<(i64, u32)>, restarted: bool, result: Result<crate::steam::Gaps, String> },
@@ -1634,6 +1636,8 @@ enum Typing {
     /// The login screen's two fields, from the pad.
     LoginUrl,
     LoginCode,
+    /// What to call the playthrough being started of the game `rom_id`.
+    NewPlaythrough(i64),
 }
 
 /// A save that changed on both sides, waiting on the player.

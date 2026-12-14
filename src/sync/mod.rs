@@ -592,6 +592,31 @@ pub async fn restore_snapshot(
     channel_id: &str,
     snapshot: &crate::romm::models::Snapshot,
 ) -> Result<Report, String> {
+    let job = one_job(client, connection, install, game).await?;
+    channels::restore(client, connection, store, &job, channel_id, snapshot).await
+}
+
+/// Start a playthrough of this game from the save on this device — see [`channels::branch`].
+pub async fn branch_playthrough(
+    client: &RommClient,
+    connection: &Connection,
+    install: Result<&Install, &str>,
+    store: &Path,
+    game: &crate::launch::Plan,
+    label: &str,
+) -> Result<Report, String> {
+    let job = one_job(client, connection, install, game).await?;
+    channels::branch(client, connection, store, &job, label).await
+}
+
+/// The one job a page's action works on: this game's own save, the channel key it hangs off, and
+/// where its states live.
+async fn one_job(
+    client: &RommClient,
+    connection: &Connection,
+    install: Result<&Install, &str>,
+    game: &crate::launch::Plan,
+) -> Result<channels::Job, String> {
     let threads = threads_of(install, game)?;
     // The game's own save, not a sibling's: a snapshot is one file's playthrough, and the thread
     // that carries the unit is the one the channel engine syncs.
@@ -611,8 +636,7 @@ pub async fn restore_snapshot(
         let stem = game.rom.file_stem().and_then(|s| s.to_str())?.to_string();
         Some(channels::Here { dir, stem, core: states::Core::of(core, install).tag().to_string() })
     });
-    let job = channels::Job { thread: thread.clone(), key, states };
-    channels::restore(client, connection, store, &job, channel_id, snapshot).await
+    Ok(channels::Job { thread: thread.clone(), key, states })
 }
 
 /// A RetroArch battery save as a thread of its game's `autosave` slot — the engine before sigil.

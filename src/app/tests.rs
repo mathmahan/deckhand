@@ -2038,6 +2038,33 @@ fn moving_to_another_playthrough_asks_first_and_brings_its_newest_moment_down() 
 }
 
 #[test]
+fn a_new_playthrough_is_named_first_and_will_not_take_a_name_the_game_already_has() {
+    let (mut app, _) = on_a_game_with_two_playthroughs(|rom| {
+        vec![another_playthrough("01a26600-0000-7000-8000-000000000014", "Second run", rom, Some(9))]
+    });
+    // Back to the game page, where a playthrough is started.
+    let _ = app.update(Message::Dismiss);
+    let _ = app.update(Message::DetailAction(crate::ui::detail::Action::NewPlaythrough));
+    let entry = app.entry.as_ref().expect("asks what to call it");
+    assert_eq!(entry.entry.title, "Name the new playthrough");
+
+    // Nameless, and then a name the game already uses — in any case — are refused under the field,
+    // with the field still open to correct.
+    for (typed, expected) in [("   ", "give the playthrough a name"), ("DEFAULT", "already has a playthrough called")] {
+        app.entry.as_mut().unwrap().entry.text = typed.to_string();
+        let _ = app.finish_entry();
+        let error = app.entry.as_ref().expect("still open").entry.error.clone().unwrap_or_default();
+        assert!(error.contains(expected), "typed {typed:?}, said {error:?}");
+    }
+
+    // A name of its own starts it.
+    app.entry.as_mut().unwrap().entry.text = "Speedrun".into();
+    assert!(app.finish_entry().units() > 0, "under way");
+    assert!(app.entry.is_none(), "the field is done with");
+    assert!(app.banner.as_deref().unwrap().contains("Starting \"Speedrun\""), "{:?}", app.banner);
+}
+
+#[test]
 fn a_playthrough_this_device_cannot_play_on_in_says_why_and_asks_nothing() {
     let (mut app, game) = on_a_game_with_two_playthroughs(|rom| {
         vec![

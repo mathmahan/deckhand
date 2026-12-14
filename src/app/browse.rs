@@ -511,6 +511,56 @@ impl App {
         Task::none()
     }
 
+    /// Start a playthrough of this game, from the save on this device: ask what to call it.
+    ///
+    /// The save here becomes its first moment, and this device moves to it. The playthrough it is
+    /// on keeps every moment it had on RomM, so this adds a line rather than leaving one behind.
+    pub(super) fn ask_new_playthrough(&mut self, tile: i64) -> Task<Message> {
+        if self.settings.connection.is_none() {
+            self.say("Not paired with a RomM server.".into());
+            return Task::none();
+        }
+        let title = self.title_of(tile);
+        self.entry = Some(PendingEntry {
+            entry: crate::ui::entry::Entry::new(
+                "Name the new playthrough",
+                format!(
+                    "The save \"{title}\" has on this device becomes its first moment, with the save states that go with \
+                     it, and this device plays on in it from now on. The playthrough it is on now keeps everything it \
+                     holds on RomM."
+                ),
+                "",
+            ),
+            purpose: Typing::NewPlaythrough(tile),
+        });
+        Task::none()
+    }
+
+    /// Make the playthrough and send this device's save up as its first moment.
+    pub(super) fn start_playthrough(&mut self, tile: i64, label: String) -> Task<Message> {
+        let Some(connection) = self.settings.connection.clone() else {
+            self.say("Not paired with a RomM server.".into());
+            return Task::none();
+        };
+        let Some(installed) = self.builds_of(tile).into_iter().find_map(|id| self.downloads.installed(id)).cloned() else {
+            self.say(format!("\"{}\" isn't on this device, so there's no save here to start a playthrough from.", self.title_of(tile)));
+            return Task::none();
+        };
+        let (client, settings, store) = (self.client.clone(), self.settings.clone(), Settings::config_dir());
+        self.say(format!("Starting \"{label}\"…"));
+        Task::perform(
+            async move {
+                // Both read config files and ES-DE's tables: off the UI thread.
+                let (install, plan) = off_thread(move || {
+                    (crate::sync::retroarch::locate(settings.retroarch_config.as_deref()), crate::launch::Plan::new(&settings, &installed))
+                })
+                .await?;
+                crate::sync::branch_playthrough(&client, &connection, install.as_ref().map_err(String::as_str), &store, &plan, &label).await
+            },
+            move |result| Message::PlaythroughStarted(tile, result),
+        )
+    }
+
     /// X on a playthrough: play on in that one instead of the one this device is on.
     ///
     /// Switching is a restore of the playthrough's newest moment, not a note of which one is meant.

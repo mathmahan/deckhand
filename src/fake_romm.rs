@@ -301,6 +301,20 @@ impl FakeRomm {
         self.lock().channels.iter().filter(|c| c.rom_file_id == Some(rom_file_id)).cloned().collect()
     }
 
+    /// The saves one channel's snapshots hold, oldest first: the playthrough as a line.
+    pub fn saves_in(&self, channel_id: &str) -> Vec<String> {
+        let server = self.lock();
+        server
+            .snapshots
+            .iter()
+            .filter(|snap| snap.channel.as_deref() == Some(channel_id))
+            .filter_map(|snap| {
+                let (id, ..) = snap.save.as_ref()?;
+                server.versions.iter().find(|v| v.id == *id).map(|v| String::from_utf8_lossy(&v.bytes).into_owned())
+            })
+            .collect()
+    }
+
     /// One channel's snapshots, oldest first.
     pub fn snapshots(&self, channel_id: &str) -> Vec<Snap> {
         self.lock().snapshots.iter().filter(|s| s.channel.as_deref() == Some(channel_id)).cloned().collect()

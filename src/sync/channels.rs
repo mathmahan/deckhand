@@ -769,6 +769,37 @@ pub const SEVERAL_SAVES: &str = "This game keeps several separate saves here and
 /// restored snapshot becomes the one this device holds and agrees with. So nothing is pushed here:
 /// the next sync carries on *from* that snapshot, and if the channel has moved on meanwhile that
 /// push is a branch — which is RomM's own answer to going back, and keeps both lines.
+/// Start a playthrough from the save on this device, and move to it.
+///
+/// The save here becomes the new playthrough's first moment, with the states that go with it, and
+/// the push records the playthrough as this device's — so the move needs no step of its own. What
+/// was on RomM is left exactly as it is: the playthrough this device was on keeps every moment it
+/// had, which is what makes this safe to offer.
+///
+/// The channel is made before the push rather than left to RomM, which would name it `default` —
+/// and a second `default` is what makes [`pick`] arbitrary for every device that has not chosen.
+pub async fn branch(
+    client: &RommClient,
+    conn: &Connection,
+    store: &Path,
+    job: &Job,
+    label: &str,
+) -> Result<Report, String> {
+    let _one_at_a_time = super::threads::exclusive(store).await?;
+    let mut engine = Engine {
+        client,
+        conn,
+        device: conn.device_id.clone(),
+        memory: Memory::load(store.join(MEMORY_FILE)),
+        backups: store.join("save-backups"),
+        report: Report::default(),
+        sharing: None,
+        bank: None,
+    };
+    engine.branch(&job.thread, job.key, job.states.as_ref(), label).await;
+    Ok(engine.report)
+}
+
 pub async fn restore(
     client: &RommClient,
     conn: &Connection,
@@ -1365,6 +1396,37 @@ impl Engine<'_> {
     }
 
     /// Put `snapshot` back on this device — see [`restore`].
+    /// See [`branch`].
+    async fn branch(&mut self, thread: &Thread, key: ChannelKey, states: Option<&Here>, label: &str) {
+        let (rom_id, name) = (thread.rom_id, thread.name.clone());
+        self.bank = None;
+        self.sharing = None;
+        let local = match thread.local() {
+            Ok(local) => local,
+            Err(e) => return self.report.fail(Some(rom_id), &name, false, e),
+        };
+        let Some(packed) = &local else {
+            return self.report.left(
+                Some(rom_id),
+                &name,
+                false,
+                "there is no save on this device to start a playthrough from".into(),
+            );
+        };
+        let channel = match self.client.create_channel(self.conn, key, label, None).await {
+            Ok(channel) => channel,
+            Err(e) => return self.report.fail(Some(rom_id), &name, false, describe(&e)),
+        };
+        // Against nothing, as a game's first push is: there is no snapshot to read a bank from and
+        // no agreement to read slots from, so every state here is new and goes up with the save.
+        if let Some(here) = states {
+            self.bank = self.plan_bank(here, &name, None, None).await;
+        }
+        // Expecting no current, which is what a channel made a moment ago has. A 409 here would
+        // mean something else pushed into it in between, and is worth the refusal.
+        self.push(thread, key, Aim::Channel { id: &channel.id, expecting: None }, packed, false).await;
+    }
+
     async fn restore(&mut self, thread: &Thread, key: ChannelKey, channel_id: &str, snapshot: &Snapshot, states: Option<&Here>) {
         let (rom_id, name) = (thread.rom_id, thread.name.clone());
         // Every slot the snapshot holds is taken: a restore is the whole moment, not the difference

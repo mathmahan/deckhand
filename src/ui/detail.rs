@@ -123,11 +123,24 @@ pub enum Action {
     /// Put it in Steam's library, or take it out — see [`crate::steam`].
     Steam,
     Remove,
+    /// Start a playthrough of this game from the save on this device — see
+    /// [`crate::sync::channels::branch`].
+    NewPlaythrough,
 }
 
 impl Action {
-    pub const ALL: [Action; 7] =
-        [Action::Download, Action::Saves, Action::Extras, Action::Favourite, Action::Pin, Action::Steam, Action::Remove];
+    pub const ALL: [Action; 8] = [
+        Action::Download,
+        Action::Saves,
+        // Beside the saves, which is what it is about, and before the actions about the game's
+        // files rather than its progress.
+        Action::NewPlaythrough,
+        Action::Extras,
+        Action::Favourite,
+        Action::Pin,
+        Action::Steam,
+        Action::Remove,
+    ];
 
     /// The actions the page draws, in order: all of them, but Extras only for a game with extras on
     /// this device to offer. Every other action is drawn either way and says why it can't, when it
@@ -159,6 +172,7 @@ impl Action {
             Action::Pin => if pinned { "Pinned".into() } else { "Pin".into() },
             Action::Steam => if in_steam { "In Steam".into() } else { "Add to Steam".into() },
             Action::Remove => "Remove".into(),
+            Action::NewPlaythrough => "New playthrough".into(),
         }
     }
 
@@ -187,6 +201,10 @@ impl Action {
             (Action::Pin, _) => Some("isn't on this device, so there's nothing to keep"),
             (Action::Remove, SyncState::Installed | SyncState::UpdateAvailable | SyncState::Failed(_)) => None,
             (Action::Remove, _) => Some("isn't on this device, so there's nothing to remove"),
+            // A playthrough starts from the save this device holds, so the game has to be here to
+            // have one. What is on RomM is not enough: the save goes up from this device's disk.
+            (Action::NewPlaythrough, s) if s.is_here() => None,
+            (Action::NewPlaythrough, _) => Some("isn't on this device, so there's no save here to start a playthrough from"),
         }
     }
 }

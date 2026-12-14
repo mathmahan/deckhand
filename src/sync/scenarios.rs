@@ -89,6 +89,23 @@ impl Device {
         self.launch_at().await.unwrap()
     }
 
+    /// Start a playthrough called `label` from the save this device holds, as the game page's
+    /// button does — see [`super::channels::branch`].
+    async fn branch(&self, label: &str) -> Report {
+        let job = super::channels::Job {
+            thread: Thread {
+                rom_id: ROM_ID,
+                stamp: None,
+                name: format!("{GAME}.srm"),
+                emulator: "snes9x".into(),
+                place: super::Place::File(self.save_path()),
+            },
+            key: ChannelKey::RomFile(ROM_ID),
+            states: None,
+        };
+        super::channels::branch(&RommClient::new().unwrap(), &self.conn, &self.store(), &job, label).await.unwrap()
+    }
+
     /// The same, with the failure left for the caller.
     async fn launch_at(&self) -> Result<Report, String> {
         let install = retroarch::read(&self.root.join("ra/retroarch.cfg")).unwrap();
@@ -101,6 +118,32 @@ impl Drop for Device {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+#[tokio::test]
+async fn a_second_playthrough_starts_from_this_devices_save_and_is_the_one_it_syncs() {
+    let server = FakeRomm::start().await;
+    let deck = Device::new("branching", &server);
+    deck.play("chapter 1", server.now());
+    deck.launch().await;
+    let first = server.channels(ROM_ID)[0].id.clone();
+
+    // Starting one makes a second playthrough, with the save here as its first moment. Nothing on
+    // disk moves: this is the same save, now the start of two lines rather than one.
+    let report = deck.branch("speedrun").await;
+    assert_eq!(report.pushed.len(), 1, "{report:?}");
+    assert_eq!(deck.save().as_deref(), Some("chapter 1"), "the save here is left where it is");
+    let channels = server.channels(ROM_ID);
+    assert_eq!(channels.len(), 2, "the playthrough it was on is left as it is");
+    let second = channels.iter().find(|c| c.label == "speedrun").expect("named as asked").id.clone();
+    assert_ne!(second, first);
+
+    // And this device is on it: playing on sends the next save there, while the playthrough it
+    // came from keeps the moment it had.
+    deck.play("chapter 2", server.now());
+    deck.launch().await;
+    assert_eq!(server.saves_in(&second), vec!["chapter 1", "chapter 2"], "both moments are the new line's");
+    assert_eq!(server.saves_in(&first), vec!["chapter 1"], "the first playthrough did not move");
 }
 
 /// The channel engine over `threads`, as a sync of this game runs it: one job each, keyed to the

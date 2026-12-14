@@ -601,6 +601,31 @@ impl App {
                 }
                 task
             }
+            Typing::NewPlaythrough(rom_id) => {
+                let taken = self
+                    .game_saves
+                    .get(&rom_id)
+                    .and_then(|loaded| loaded.as_ref().ok())
+                    .is_some_and(|loaded| loaded.channels.iter().any(|c| c.label.eq_ignore_ascii_case(&text)));
+                // Two playthroughs of one name are two this device cannot tell apart — and two
+                // called `default` are worse, since that is the label `pick` falls back to for
+                // every device that has not chosen one.
+                let refused = if text.is_empty() {
+                    Some("Not started: give the playthrough a name.".to_string())
+                } else if taken {
+                    Some(format!("Not started: this game already has a playthrough called \"{text}\"."))
+                } else {
+                    None
+                };
+                match refused {
+                    Some(why) => {
+                        pending.entry.error = Some(why);
+                        self.entry = Some(pending);
+                        Task::none()
+                    }
+                    None => self.start_playthrough(rom_id, text),
+                }
+            }
             Typing::LaunchCommand => match crate::launch::split_command(&text) {
                 Err(why) => {
                     pending.entry.error = Some(format!("Not saved: {why}."));
