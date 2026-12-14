@@ -684,7 +684,7 @@ mod render {
         app.library = Arc::new(Library::new(app.library.systems.clone(), games));
         app.collection_sources = Some(Ok((
             Vec::new(),
-            vec![VirtualCollection { id: "f-1".into(), name: Some("Ace Combat".into()), kind: "franchise".into(), rom_ids: ids }],
+            vec![VirtualCollection { id: "f-1".into(), name: Some("Sky Duel".into()), kind: "franchise".into(), rom_ids: ids }],
         )));
         app.rebuild_collections();
         let _ = app.update(Message::OpenCollection("virtual:f-1".into()));
@@ -934,11 +934,11 @@ mod render {
         let mut games: Vec<Game> = app.library.all_games().to_vec();
         let tile = games[1].rom_id;
         games[1].sibling_ids = vec![9001];
-        games[1].file_stems = vec![(tile, "Final Fantasy VII (USA)".into()), (9001, "Final Fantasy VII (Europe) (Rev 1)".into())];
+        games[1].file_stems = vec![(tile, "Lantern Legend VII (USA)".into()), (9001, "Lantern Legend VII (Europe) (Rev 1)".into())];
         app.library = Arc::new(Library::new(app.library.systems.clone(), games));
         let disc = |id: i64, n: u32| RomFile {
             id,
-            file_name: format!("Final Fantasy VII (USA) (Disc {n}).chd"),
+            file_name: format!("Lantern Legend VII (USA) (Disc {n}).chd"),
             file_size_bytes: 700 * 1024 * 1024,
             file_path: "roms/psx".into(),
             category: Some("game".into()),
@@ -1110,12 +1110,12 @@ mod render {
         snapshot(&app, "picks-browse");
 
         let badge = format!("{}/assets/romm/resources/roms/1/37/retroachievements/badges/60274.png", app.host());
-        let list: Vec<Achievement> = ["Don't Spend It All in One Place", "The Fair", "End of Time"]
+        let list: Vec<Achievement> = ["Don't Spend It All in One Place", "The Fair", "The Last Hour"]
             .iter()
             .enumerate()
             .map(|(i, title)| Achievement {
                 title: (*title).into(),
-                description: Some("Get your allowance from Mom".into()),
+                description: Some("Collect your first coin purse".into()),
                 points: Some(2 + i as i64 * 5),
                 num_awarded: Some(19_293 / (i as i64 + 1)),
                 badge_path: Some("/assets/romm/resources/roms/1/37/retroachievements/badges/60274.png".into()),
@@ -1260,7 +1260,7 @@ mod render {
         snapshot(&app, "handover-saving");
         // A game with no cover on hand, its name long enough to wrap.
         let mut long = games[1].clone();
-        long.title = "The Legend of Zelda: Ocarina of Time — Master Quest (Europe) (En,Fr,De)".into();
+        long.title = "The Chronicle of Embers: Song of the Deep — Master Quest (Europe) (En,Fr,De)".into();
         games[1] = long;
         app.library = Arc::new(Library::new(app.library.systems.clone(), games.clone()));
         app.handover = Some(Handover { rom_id: games[1].rom_id, closing: false, since });
@@ -2281,7 +2281,7 @@ fn a_game_a_rebuilt_romm_keeps_under_a_new_id_takes_its_steam_shortcut_along_and
     use crate::library::Stamp;
     let mut app = paired_fixtures(4);
     let stamp = |stem: &str| Some(Stamp { stem: stem.into(), born: Some("2026-08-01T22:26:48+00:00".into()) });
-    for (rom_id, title, stem) in [(1, "Secret of Mana", "Secret of Mana (USA)"), (2, "Banjo-Kazooie", "Banjo-Kazooie (USA)")] {
+    for (rom_id, title, stem) in [(1, "Sunken Harbour", "Sunken Harbour (USA)"), (2, "Bramble Kingdom", "Bramble Kingdom (USA)")] {
         app.downloads.enqueue(QueueItem { rom_id, title: title.into(), system_id: "snes".into(), ..Default::default() });
         app.downloads.start_next();
         app.downloads.finish(rom_id, Ok(crate::downloads::Installed { stamp: stamp(stem), ..installed(rom_id, title, 1024) }));
@@ -2289,8 +2289,8 @@ fn a_game_a_rebuilt_romm_keeps_under_a_new_id_takes_its_steam_shortcut_along_and
     let host = app.host().to_string();
     app.steam_bindings.bind(&host, 1, 0x8000_0001);
 
-    // Rebuilt: Zipang was scanned into Secret of Mana's place, Secret of Mana is 900 now, and
-    // Banjo-Kazooie is not in RomM at all.
+    // Rebuilt: Zephyr was scanned into Sunken Harbour's place, Sunken Harbour is 900 now, and
+    // Bramble Kingdom is not in RomM at all.
     let game = |rom_id: i64, title: &str, stem: &str| Game {
         rom_id,
         title: title.into(),
@@ -2299,15 +2299,15 @@ fn a_game_a_rebuilt_romm_keeps_under_a_new_id_takes_its_steam_shortcut_along_and
         created_at: Some("2026-10-12T19:00:00+00:00".into()),
         ..Default::default()
     };
-    let games = vec![game(1, "Zipang", "Zipang (Japan)"), game(2, "Pilotwings", "Pilotwings (USA)"), game(900, "Secret of Mana", "Secret of Mana (USA)")];
+    let games = vec![game(1, "Zephyr", "Zephyr (Japan)"), game(2, "Skyward Drift", "Skyward Drift (USA)"), game(900, "Sunken Harbour", "Sunken Harbour (USA)")];
     app.library = Arc::new(Library::new(app.library.systems.clone(), games));
     app.match_downloads();
 
     assert!(app.downloads.installed(900).is_some() && app.downloads.installed(1).is_none() && app.downloads.installed(2).is_none());
     assert_eq!(app.steam_bindings.get(&host, 900), Some(0x8000_0001), "its shortcut goes with it");
-    assert_eq!(app.steam_bindings.get(&host, 1), None, "and is not Zipang's");
+    assert_eq!(app.steam_bindings.get(&host, 1), None, "and is not Zephyr's");
     let banner = app.banner.clone().unwrap_or_default();
-    assert!(banner.contains("under a new id") && banner.contains("\"Banjo-Kazooie\""), "{banner}");
+    assert!(banner.contains("under a new id") && banner.contains("\"Bramble Kingdom\""), "{banner}");
 }
 
 #[test]
@@ -2902,7 +2902,7 @@ fn the_settings_page_builds_whatever_it_has_to_report() {
     }
     let report = crate::sync::Report {
         in_sync: 4,
-        failed: vec!["Chrono Trigger (USA).srm: RomM refused it (HTTP 404)".into()],
+        failed: vec!["Golden Tactics (USA).srm: RomM refused it (HTTP 404)".into()],
         ..Default::default()
     };
     for state in [
@@ -4174,9 +4174,9 @@ fn the_state_pictures_row_turns_them_on_or_names_the_override_that_turns_them_of
     let _ = app.view();
     assert!(app.update(Message::SettingsClicked(settings_row(SettingRow::StatePictures))).units() > 0, "turning them on is under way");
 
-    let override_file = std::path::PathBuf::from("/ra/config/Snes9x/Chrono Trigger (USA).cfg");
+    let override_file = std::path::PathBuf::from("/ra/config/Snes9x/Golden Tactics (USA).cfg");
     let _ = app.update(Message::StatePicturesChanged(Ok(()), Ok(StatePictures { on: true, off_in: vec![override_file.clone()] })));
-    assert!(app.banner.as_deref().is_some_and(|b| b.contains("Chrono Trigger (USA).cfg")), "{:?}", app.banner);
+    assert!(app.banner.as_deref().is_some_and(|b| b.contains("Golden Tactics (USA).cfg")), "{:?}", app.banner);
     let _ = app.view();
 
     // Refused while RetroArch runs: said, and still off.

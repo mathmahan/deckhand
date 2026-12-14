@@ -21,7 +21,7 @@ use crate::fake_romm::FakeRomm;
 use crate::romm::RommClient;
 use crate::romm::models::ChannelKey;
 
-const GAME: &str = "Chrono Trigger (USA)";
+const GAME: &str = "Golden Tactics (USA)";
 const ROM_ID: i64 = 1;
 
 /// One device: a flat RetroArch install with the game on it, and the app's own store.
@@ -514,7 +514,7 @@ async fn a_set_travels_as_one_zip_hashed_as_romm_hashes_it() {
     let server = FakeRomm::start().await;
     let (deck, pc) = (Device::new("set-deck", &server), Device::new("set-pc", &server));
     let card = |device: &Device| device.root.join("memcards/Mcd001.ps2");
-    let folder = "BASLUS-20946GTA5";
+    let folder = "BASLUS-29464EMBR";
     let write = |device: &Device, contents: &str| {
         let dir = card(device).join(folder);
         fs::create_dir_all(&dir).unwrap();
@@ -582,7 +582,7 @@ async fn a_game_with_several_separate_saves_is_left_alone_and_told_why() {
             }),
         }
     };
-    let threads = vec![set("BASLUS-20946GTA5", "slot 1"), set("BASLUS-20946GTA5-2", "slot 2")];
+    let threads = vec![set("BASLUS-29464EMBR", "slot 1"), set("BASLUS-29464EMBR-2", "slot 2")];
     let report = through_channels(&deck, threads).await;
 
     assert!(report.pushed.is_empty() && report.pulled.is_empty() && report.conflicts.is_empty(), "{report:?}");
@@ -651,21 +651,21 @@ async fn the_same_save_already_on_both_sides_is_agreed_without_moving_it() {
 async fn the_settings_sweep_syncs_every_game_through_its_own_channel() {
     let server = FakeRomm::start().await;
     let deck = Device::new("sweep", &server);
-    deck.play("chrono progress", server.now());
-    fs::write(deck.root.join("ra/saves/Secret of Mana (USA).srm"), "mana progress").unwrap();
+    deck.play("golden progress", server.now());
+    fs::write(deck.root.join("ra/saves/Sunken Harbour (USA).srm"), "harbour progress").unwrap();
     fs::write(deck.root.join("ra/saves/Homebrew Thing.srm"), "homebrew").unwrap();
     let builds = vec![
         super::Build { rom_id: ROM_ID, stem: GAME.into(), system_id: "snes".into(), born: None },
-        super::Build { rom_id: 2, stem: "Secret of Mana (USA)".into(), system_id: "snes".into(), born: None },
+        super::Build { rom_id: 2, stem: "Sunken Harbour (USA)".into(), system_id: "snes".into(), born: None },
     ];
     let install = retroarch::read(&deck.root.join("ra/retroarch.cfg")).unwrap();
     let report = super::run(&RommClient::new().unwrap(), &deck.conn, &install, &builds, &deck.store(), &[], None).await.unwrap();
 
     let mut pushed = report.pushed.clone();
     pushed.sort();
-    assert_eq!(pushed, [format!("{GAME}.srm"), "Secret of Mana (USA).srm".to_string()], "{report:?}");
+    assert_eq!(pushed, [format!("{GAME}.srm"), "Sunken Harbour (USA).srm".to_string()], "{report:?}");
     assert_eq!(report.unmatched, ["Homebrew Thing.srm"]);
-    assert_eq!(server.current_save(2).as_deref(), Some(b"mana progress".as_slice()));
+    assert_eq!(server.current_save(2).as_deref(), Some(b"harbour progress".as_slice()));
     assert_eq!(server.channels(ROM_ID).len() + server.channels(2).len(), 2, "one playthrough each, not one between them");
 }
 
@@ -673,19 +673,19 @@ async fn the_settings_sweep_syncs_every_game_through_its_own_channel() {
 async fn a_sync_for_one_changed_save_sends_only_that_game() {
     let server = FakeRomm::start().await;
     let deck = Device::new("narrow", &server);
-    deck.play("chrono progress", server.now());
-    let mana = deck.root.join("ra/saves/Secret of Mana (USA).srm");
-    fs::write(&mana, "mana progress").unwrap();
+    deck.play("golden progress", server.now());
+    let harbour = deck.root.join("ra/saves/Sunken Harbour (USA).srm");
+    fs::write(&harbour, "harbour progress").unwrap();
     let builds = vec![
         super::Build { rom_id: ROM_ID, stem: GAME.into(), system_id: "snes".into(), born: None },
-        super::Build { rom_id: 2, stem: "Secret of Mana (USA)".into(), system_id: "snes".into(), born: None },
+        super::Build { rom_id: 2, stem: "Sunken Harbour (USA)".into(), system_id: "snes".into(), born: None },
     ];
     let install = retroarch::read(&deck.root.join("ra/retroarch.cfg")).unwrap();
     let report =
-        super::run(&RommClient::new().unwrap(), &deck.conn, &install, &builds, &deck.store(), &[], Some(&[mana])).await.unwrap();
-    assert_eq!(report.pushed, ["Secret of Mana (USA).srm"], "{report:?}");
+        super::run(&RommClient::new().unwrap(), &deck.conn, &install, &builds, &deck.store(), &[], Some(&[harbour])).await.unwrap();
+    assert_eq!(report.pushed, ["Sunken Harbour (USA).srm"], "{report:?}");
     assert!(server.rows(ROM_ID).is_empty(), "the save that did not change was not sent");
-    assert_eq!(server.current_save(2).as_deref(), Some(b"mana progress".as_slice()));
+    assert_eq!(server.current_save(2).as_deref(), Some(b"harbour progress".as_slice()));
 }
 
 #[tokio::test]

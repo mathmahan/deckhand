@@ -31,7 +31,7 @@ pub struct Thread {
     /// Which rom that is, as the library has it now — see [`Stamp`]. What the save's history is held
     /// to, and recorded with. None where nothing said.
     pub stamp: Option<Stamp>,
-    /// The name it goes up under: `Chrono Trigger (USA).srm`, `GALE01.gci.zip`.
+    /// The name it goes up under: `Golden Tactics (USA).srm`, `GQQZ01.gci.zip`.
     pub name: String,
     /// RomM's `emulator` for it: the core, or the standalone emulator.
     pub emulator: String,

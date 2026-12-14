@@ -83,12 +83,12 @@ pub fn version() -> String {
 pub struct Identity(ffi::sigil_result);
 
 impl Identity {
-    /// The game's id — `SLUS-20946`, `ULUS10538`. Empty for a cartridge sigil reads only facts from.
+    /// The game's id — `SLUS-29464`, `ULUS01234`. Empty for a cartridge sigil reads only facts from.
     pub fn title_id(&self) -> String {
         text(&self.0.title_id)
     }
 
-    /// The name its saves go by on disk — PCSX2's `BASLUS-20946`, PPSSPP's `ULUS10538`.
+    /// The name its saves go by on disk — PCSX2's `BASLUS-29464`, PPSSPP's `ULUS01234`.
     pub fn save_id(&self) -> String {
         text(&self.0.save_id)
     }
@@ -765,7 +765,7 @@ pub fn layout(layout: &str) -> Option<Layout> {
     all.iter().find(|l| l.id == layout).or_else(|| all.iter().find(|l| l.id == "libretro")).cloned()
 }
 
-/// The names of the saves on the memory card file at `path` — a PS2 card's `BASLUS-20946GTA50000`.
+/// The names of the saves on the memory card file at `path` — a PS2 card's `BASLUS-29464EMBR0000`.
 /// sigil tells the format from the content; one it cannot read is an error.
 ///
 /// Remembered for as long as the file is unchanged, as [`identify`] remembers a disc: a sync over
@@ -899,13 +899,13 @@ pub(crate) mod tests {
     #[test]
     fn a_cartridge_save_is_its_srm_as_it_is_and_goes_back_where_the_core_reads_it() {
         let root = temp("srm");
-        let save = b"chrono trigger, chapter 3".to_vec();
-        fs::write(root.join("Chrono Trigger (USA).srm"), &save).unwrap();
-        fs::write(root.join("Secret of Mana (USA).srm"), b"another game").unwrap();
+        let save = b"golden tactics, chapter 3".to_vec();
+        fs::write(root.join("Golden Tactics (USA).srm"), &save).unwrap();
+        fs::write(root.join("Sunken Harbour (USA).srm"), b"another game").unwrap();
         let request = Request {
             layout: "snes9x".into(),
             platform: Some("snes".into()),
-            content: PathBuf::from("/roms/snes/Chrono Trigger (USA).sfc"),
+            content: PathBuf::from("/roms/snes/Golden Tactics (USA).sfc"),
             identity: None,
             options: Vec::new(),
             root: root.clone(),
@@ -914,17 +914,17 @@ pub(crate) mod tests {
         };
         let resolved = request.resolve().unwrap();
         assert_eq!(resolved.shape, Shape::Single);
-        assert_eq!(resolved.members.iter().map(|m| m.path.clone()).collect::<Vec<_>>(), [root.join("Chrono Trigger (USA).srm")]);
+        assert_eq!(resolved.members.iter().map(|m| m.path.clone()).collect::<Vec<_>>(), [root.join("Golden Tactics (USA).srm")]);
 
-        assert_eq!(resolved.artifact, "Chrono Trigger (USA).srm");
+        assert_eq!(resolved.artifact, "Golden Tactics (USA).srm");
         let unit = request.collect(None).unwrap();
         assert_eq!(unit.data.as_deref(), Some(&save[..]), "a single file travels as it is");
         assert_eq!(unit.content_hash, md5(&save), "RomM's hash of a plain file");
 
         let elsewhere = temp("srm-elsewhere");
         let restored = Request { root: elsewhere.clone(), ..request.clone() }.restore(&save, None).unwrap();
-        assert_eq!(fs::read(elsewhere.join("Chrono Trigger (USA).srm")).unwrap(), save);
-        assert_eq!(restored.written, [elsewhere.join("Chrono Trigger (USA).srm")]);
+        assert_eq!(fs::read(elsewhere.join("Golden Tactics (USA).srm")).unwrap(), save);
+        assert_eq!(restored.written, [elsewhere.join("Golden Tactics (USA).srm")]);
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&elsewhere);
     }
@@ -935,7 +935,7 @@ pub(crate) mod tests {
         let request = Request {
             layout: "snes9x".into(),
             platform: Some("snes".into()),
-            content: PathBuf::from("/roms/snes/Earthbound (USA).sfc"),
+            content: PathBuf::from("/roms/snes/Starfarer (USA).sfc"),
             identity: None,
             options: Vec::new(),
             root: root.clone(),
@@ -951,40 +951,40 @@ pub(crate) mod tests {
     fn a_psp_games_folders_are_its_own_and_no_other_games() {
         let root = temp("psp");
         let savedata = root.join("PSP/SAVEDATA");
-        fs::create_dir_all(savedata.join("ULUS10538")).unwrap();
-        fs::create_dir_all(savedata.join("ULUS10538DATA00")).unwrap();
-        fs::create_dir_all(savedata.join("UCUS98711DATA01")).unwrap();
-        fs::write(savedata.join("ULUS10538/SD.BIN"), b"dj max").unwrap();
-        fs::write(savedata.join("ULUS10538DATA00/DATA.BIN"), b"more dj max").unwrap();
-        fs::write(savedata.join("UCUS98711DATA01/DATA.BIN"), b"another game").unwrap();
-        fs::write(savedata.join("ULUS10538/SD.BIN.deckhand-part"), b"half a write").unwrap();
+        fs::create_dir_all(savedata.join("ULUS01234")).unwrap();
+        fs::create_dir_all(savedata.join("ULUS01234DATA00")).unwrap();
+        fs::create_dir_all(savedata.join("UCUS01289DATA01")).unwrap();
+        fs::write(savedata.join("ULUS01234/SD.BIN"), b"dj max").unwrap();
+        fs::write(savedata.join("ULUS01234DATA00/DATA.BIN"), b"more dj max").unwrap();
+        fs::write(savedata.join("UCUS01289DATA01/DATA.BIN"), b"another game").unwrap();
+        fs::write(savedata.join("ULUS01234/SD.BIN.deckhand-part"), b"half a write").unwrap();
         // FOLDER_PREFIX: a PSP game keeps every folder starting with its id.
-        let identity = Identity::made_up("psp", "ULUS10538", "ULUS10538", 1);
+        let identity = Identity::made_up("psp", "ULUS01234", "ULUS01234", 1);
         let request = Request {
             layout: "ppsspp_standalone".into(),
             platform: Some("psp".into()),
-            content: PathBuf::from("/roms/psp/DJ Max - Portable 3.chd"),
+            content: PathBuf::from("/roms/psp/Beat Runner - Portable 3.chd"),
             identity: Some(identity),
             options: Vec::new(),
             root: root.clone(),
             profile: None,
-            game_ids: vec!["ULUS10538".into()],
+            game_ids: vec!["ULUS01234".into()],
         };
         let resolved = request.resolve().unwrap();
         assert_eq!(resolved.shape, Shape::Folder);
-        assert_eq!(resolved.artifact, "ULUS10538.zip");
+        assert_eq!(resolved.artifact, "ULUS01234.zip");
         let unit = request.collect(None).unwrap();
         let data = unit.data.unwrap();
         let mut zip = zip::ZipArchive::new(std::io::Cursor::new(data.clone())).unwrap();
         let mut names: Vec<String> = (0..zip.len()).map(|i| zip.by_index(i).unwrap().name().unwrap().into_owned()).collect();
         names.sort();
-        assert_eq!(names, ["ULUS10538/SD.BIN", "ULUS10538DATA00/DATA.BIN"], "its folders, and not a half-written file or another game's");
+        assert_eq!(names, ["ULUS01234/SD.BIN", "ULUS01234DATA00/DATA.BIN"], "its folders, and not a half-written file or another game's");
         assert_eq!(unit.content_hash, crate::sync::hash::of_upload(&data), "RomM's hash of a zip");
 
         let fresh = temp("psp-fresh");
         fs::create_dir_all(fresh.join("PSP/SAVEDATA")).unwrap();
         Request { root: fresh.clone(), ..request }.restore(&data, None).unwrap();
-        assert_eq!(fs::read(fresh.join("PSP/SAVEDATA/ULUS10538DATA00/DATA.BIN")).unwrap(), b"more dj max");
+        assert_eq!(fs::read(fresh.join("PSP/SAVEDATA/ULUS01234DATA00/DATA.BIN")).unwrap(), b"more dj max");
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&fresh);
     }
@@ -1188,18 +1188,18 @@ pub(crate) mod tests {
         fs::write(dir.join("icon.sys"), b"icon").unwrap();
     }
 
-    /// San Andreas's saves under PCSX2 rooted at `root`, with these cards in its slots.
-    pub(crate) fn san_andreas(root: &Path, slot1: &str, slot2: &str) -> Request {
+    /// Sunfall's saves under PCSX2 rooted at `root`, with these cards in its slots.
+    pub(crate) fn sunfall(root: &Path, slot1: &str, slot2: &str) -> Request {
         Request {
             layout: "pcsx2_standalone".into(),
             platform: Some("ps2".into()),
-            content: PathBuf::from("/roms/ps2/Grand Theft Auto - San Andreas (USA).chd"),
-            // FOLDER_PREFIX: every folder starting with BASLUS-20946.
-            identity: Some(Identity::made_up("ps2", "SLUS-20946", "BASLUS-20946", 1)),
+            content: PathBuf::from("/roms/ps2/Concrete Horizon - Sunfall (USA).chd"),
+            // FOLDER_PREFIX: every folder starting with BASLUS-29464.
+            identity: Some(Identity::made_up("ps2", "SLUS-29464", "BASLUS-29464", 1)),
             options: vec![("Slot1_Filename".into(), slot1.into()), ("Slot2_Filename".into(), slot2.into())],
             root: root.to_path_buf(),
             profile: None,
-            game_ids: vec!["SLUS-20946".into()],
+            game_ids: vec!["SLUS-29464".into()],
         }
     }
 
@@ -1208,7 +1208,7 @@ pub(crate) mod tests {
     pub(crate) fn ps2_file_card(root: &Path, card: &str, folder: &str, save: &[u8]) {
         let scratch = root.join(format!(".{card}-scratch"));
         ps2_folder_card(&scratch, "Mcd001.ps2", folder, save);
-        let unit = san_andreas(&scratch, "Mcd001.ps2", "Mcd002.ps2").collect(None).unwrap();
+        let unit = sunfall(&scratch, "Mcd001.ps2", "Mcd002.ps2").collect(None).unwrap();
         fs::create_dir_all(root.join("memcards")).unwrap();
         fs::write(root.join("memcards").join(card), unit.data.expect("a card with the save on it")).unwrap();
         fs::remove_dir_all(&scratch).unwrap();
@@ -1217,8 +1217,8 @@ pub(crate) mod tests {
     #[test]
     fn a_memory_card_lists_its_saves_by_name() {
         let root = temp("card-saves");
-        ps2_file_card(&root, "Mcd001.ps2", "BASLUS-20946GTA50000", b"grove street");
-        assert_eq!(card_saves(&root.join("memcards/Mcd001.ps2")).unwrap(), ["BASLUS-20946GTA50000"]);
+        ps2_file_card(&root, "Mcd001.ps2", "BASLUS-29464EMBR0000", b"quarry lane");
+        assert_eq!(card_saves(&root.join("memcards/Mcd001.ps2")).unwrap(), ["BASLUS-29464EMBR0000"]);
         fs::write(root.join("notes.txt"), b"not a card").unwrap();
         assert!(card_saves(&root.join("notes.txt")).is_err());
         assert!(card_saves(&root.join("missing.ps2")).is_err());
@@ -1230,12 +1230,12 @@ pub(crate) mod tests {
     #[test]
     fn sigil_keeps_a_file_cards_copy_of_a_save_over_a_folder_cards() {
         let root = temp("two-cards");
-        ps2_file_card(&root, "Mcd001.ps2", "BASLUS-20946GTA50000", b"before the move");
-        let old = san_andreas(&root, "Mcd001.ps2", "Mcd002.ps2").collect(None).unwrap().content_hash;
-        ps2_folder_card(&root, "PS2_1.ps2", "BASLUS-20946GTA50000", b"played since, on the new card");
-        let new = san_andreas(&root, "PS2_1.ps2", "Mcd002.ps2").collect(None).unwrap().content_hash;
+        ps2_file_card(&root, "Mcd001.ps2", "BASLUS-29464EMBR0000", b"before the move");
+        let old = sunfall(&root, "Mcd001.ps2", "Mcd002.ps2").collect(None).unwrap().content_hash;
+        ps2_folder_card(&root, "PS2_1.ps2", "BASLUS-29464EMBR0000", b"played since, on the new card");
+        let new = sunfall(&root, "PS2_1.ps2", "Mcd002.ps2").collect(None).unwrap().content_hash;
         assert_ne!(old, new);
-        let both = san_andreas(&root, "PS2_1.ps2", "Mcd001.ps2").collect(None).unwrap().content_hash;
+        let both = sunfall(&root, "PS2_1.ps2", "Mcd001.ps2").collect(None).unwrap().content_hash;
         assert_eq!(both, old, "slot 1's newer copy is dropped for slot 2's file card's");
         let _ = fs::remove_dir_all(&root);
     }

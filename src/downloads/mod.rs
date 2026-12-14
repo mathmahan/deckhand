@@ -228,7 +228,7 @@ impl Installed {
     /// Whether `now` — what RomM holds under this record's id — is the rom it was downloaded from.
     ///
     /// A record from before stamps were kept goes by its files' names, which are RomM's names for the
-    /// rom: `Secret of Mana (USA).sfc`, or the folder a game kept as one is in.
+    /// rom: `Sunken Harbour (USA).sfc`, or the folder a game kept as one is in.
     pub fn is(&self, now: &Stamp) -> bool {
         holds(self.stamp.as_ref(), &self.names(), now)
     }
@@ -255,7 +255,7 @@ impl Installed {
         names
     }
 
-    /// The title with what part of the game this is, for a list: "Final Fantasy VII — Disc 1".
+    /// The title with what part of the game this is, for a list: "Lantern Legend VII — Disc 1".
     pub fn name(&self) -> String {
         match (&self.build, &self.subset) {
             (Some(build), Some(part)) => format!("{} — {build}, {part}", self.title),
@@ -1609,7 +1609,7 @@ mod tests {
         let installed = installed_in(
             &psx,
             1,
-            &["Driver 2 (USA)/disc1.cue", "Driver 2 (USA)/disc1.bin", "Driver 2 (USA)/Driver 2.m3u"],
+            &["Drifter 2 (USA)/disc1.cue", "Drifter 2 (USA)/disc1.bin", "Drifter 2 (USA)/Drifter 2.m3u"],
         );
         // A folder with something of the user's in it survives.
         let snes = store.0.join("snes");
@@ -1617,7 +1617,7 @@ mod tests {
         fs::write(snes.join("notes.txt"), b"mine").unwrap();
 
         assert_eq!(delete(&installed).unwrap(), 3);
-        assert!(!psx.join("Driver 2 (USA)").exists(), "the rom's own folder went with it");
+        assert!(!psx.join("Drifter 2 (USA)").exists(), "the rom's own folder went with it");
         assert!(!psx.exists(), "and the platform folder it emptied");
         assert!(store.0.exists(), "but never the downloads folder itself");
 
@@ -1857,17 +1857,17 @@ mod tests {
     fn a_game_a_rebuilt_romm_keeps_under_another_id_follows_it_there_and_leaves_its_old_one_to_the_game_now_there() {
         let store = Store::new("rebuilt-moved");
         let mut downloads = store.downloads();
-        let mut mana = installed_in(&store.0.join("roms"), 1, &["Secret of Mana (USA).sfc"]);
-        mana.stamp = stamp("Secret of Mana (USA)", BEFORE);
-        on_disk(&mut downloads, mana);
+        let mut harbour = installed_in(&store.0.join("roms"), 1, &["Sunken Harbour (USA).sfc"]);
+        harbour.stamp = stamp("Sunken Harbour (USA)", BEFORE);
+        on_disk(&mut downloads, harbour);
 
-        let done = downloads.reconcile(&rebuilt(&[(1, "Zipang (Japan)", Some(AFTER)), (7, "Secret of Mana (USA)", Some(AFTER))]));
+        let done = downloads.reconcile(&rebuilt(&[(1, "Zephyr (Japan)", Some(AFTER)), (7, "Sunken Harbour (USA)", Some(AFTER))]));
 
         assert_eq!(done, Reconciled { moved: vec![(1, 7)], astray: vec![] });
         let record = downloads.installed(7).expect("under the id RomM keeps it under now");
         assert_eq!(record.formerly, [1]);
-        assert_eq!(record.stamp, stamp("Secret of Mana (USA)", AFTER), "and held to that rom from now on");
-        assert_eq!(downloads.state(1), SyncState::RemoteOnly, "Zipang is not on this device");
+        assert_eq!(record.stamp, stamp("Sunken Harbour (USA)", AFTER), "and held to that rom from now on");
+        assert_eq!(downloads.state(1), SyncState::RemoteOnly, "Zephyr is not on this device");
         assert_eq!(downloads.installed_as(1).map(|r| r.rom_id), Some(7), "a Steam shortcut made with the old id still starts it");
         assert!(store.downloads().installed(7).is_some(), "and it is written down");
     }
@@ -1876,19 +1876,19 @@ mod tests {
     fn a_game_romm_no_longer_has_is_set_aside_with_its_files_and_comes_back_when_romm_has_it_again() {
         let store = Store::new("rebuilt-astray");
         let mut downloads = store.downloads();
-        let mut banjo = installed_in(&store.0.join("roms"), 1, &["Banjo-Kazooie (USA).z64"]);
-        banjo.stamp = stamp("Banjo-Kazooie (USA)", BEFORE);
-        on_disk(&mut downloads, banjo);
+        let mut bramble = installed_in(&store.0.join("roms"), 1, &["Bramble Kingdom (USA).z64"]);
+        bramble.stamp = stamp("Bramble Kingdom (USA)", BEFORE);
+        on_disk(&mut downloads, bramble);
 
-        let without = rebuilt(&[(1, "Zipang (Japan)", Some(AFTER))]);
+        let without = rebuilt(&[(1, "Zephyr (Japan)", Some(AFTER))]);
         assert_eq!(downloads.reconcile(&without), Reconciled { moved: vec![], astray: vec!["Game 1".into()] });
         assert!(downloads.installed(1).is_none() && downloads.installed_ids().is_empty(), "out of every list");
-        assert!(downloads.claimed().contains(&store.0.join("roms/Banjo-Kazooie (USA).z64")), "its files still its own");
+        assert!(downloads.claimed().contains(&store.0.join("roms/Bramble Kingdom (USA).z64")), "its files still its own");
         assert_eq!(downloads.reconcile(&without), Reconciled::default(), "said once");
 
         let mut reopened = store.downloads();
         assert!(reopened.installed(1).is_none(), "set aside across a restart too");
-        let back = rebuilt(&[(1, "Zipang (Japan)", Some(AFTER)), (12, "Banjo-Kazooie (USA)", Some(AFTER))]);
+        let back = rebuilt(&[(1, "Zephyr (Japan)", Some(AFTER)), (12, "Bramble Kingdom (USA)", Some(AFTER))]);
         assert_eq!(reopened.reconcile(&back).moved, [(1, 12)]);
         assert!(reopened.installed(12).is_some_and(|r| !r.astray));
     }
@@ -1898,7 +1898,7 @@ mod tests {
         let store = Store::new("rebuilt-vouched");
         let mut downloads = store.downloads();
         let dir = store.0.join("roms");
-        on_disk(&mut downloads, installed_in(&dir, 1, &["Chrono Trigger (USA).sfc"]));
+        on_disk(&mut downloads, installed_in(&dir, 1, &["Golden Tactics (USA).sfc"]));
         let mut hashed = installed_in(&dir, 2, &["unpacked.sfc"]);
         hashed.fingerprint = Some(Fingerprint { bytes: 3, md5: Some("abc".into()) });
         on_disk(&mut downloads, hashed);
@@ -1907,13 +1907,13 @@ mod tests {
         on_disk(&mut downloads, renamed);
         on_disk(&mut downloads, installed_in(&dir, 4, &["Not Loaded.sfc"]));
 
-        let mut library = rebuilt(&[(1, "Chrono Trigger (USA)", Some(BEFORE)), (2, "Earthbound (USA)", None), (3, "New Name", Some(BEFORE))]);
+        let mut library = rebuilt(&[(1, "Golden Tactics (USA)", Some(BEFORE)), (2, "Starfarer (USA)", None), (3, "New Name", Some(BEFORE))]);
         let mut games = library.all_games().to_vec();
         games[1].fingerprint = Some(Fingerprint { bytes: 3, md5: Some("abc".into()) });
         library = Library::new(library.systems.clone(), games);
 
         assert_eq!(downloads.reconcile(&library), Reconciled::default());
-        assert_eq!(downloads.installed(1).unwrap().stamp, stamp("Chrono Trigger (USA)", BEFORE), "taken from the library");
+        assert_eq!(downloads.installed(1).unwrap().stamp, stamp("Golden Tactics (USA)", BEFORE), "taken from the library");
         assert!(downloads.installed(2).unwrap().stamp.is_some(), "the same content is the same rom");
         assert_eq!(downloads.installed(3).unwrap().stamp, stamp("New Name", BEFORE), "the same row in RomM, renamed");
         assert_eq!(downloads.installed(4).unwrap().stamp, None, "a game the library does not hold is left as it was");
@@ -2035,12 +2035,12 @@ mod round_trip {
     async fn a_plain_rom_lands_in_its_platform_folder_under_the_name_romm_knows() {
         let detail = serde_json::json!({
             "id": 7,
-            "fs_name": "Chrono Trigger (USA).sfc",
+            "fs_name": "Golden Tactics (USA).sfc",
             "fs_path": "roms/snes",
             "platform_slug": "snes",
             "files": [{
                 "id": 70,
-                "file_name": "Chrono Trigger (USA).sfc",
+                "file_name": "Golden Tactics (USA).sfc",
                 "file_size_bytes": 11,
                 "file_path": "roms/snes",
                 "category": "game"
@@ -2062,21 +2062,21 @@ mod round_trip {
             &client,
             &connection(&host),
             &root.0,
-            &item(7, "snes", "Chrono Trigger"),
+            &item(7, "snes", "Golden Tactics"),
             None,
             |f| seen.push(f),
         )
         .await
         .expect("the download succeeds");
 
-        let landed = root.0.join("snes").join("Chrono Trigger (USA).sfc");
+        let landed = root.0.join("snes").join("Golden Tactics (USA).sfc");
         assert_eq!(fs::read_to_string(&landed).unwrap(), "rom-content");
         assert_eq!(installed.dir, root.0.join("snes"), "the platform folder, nothing deeper");
-        assert_eq!(installed.files, vec!["Chrono Trigger (USA).sfc"]);
+        assert_eq!(installed.files, vec!["Golden Tactics (USA).sfc"]);
         assert_eq!(installed.bytes, 11);
         assert!(seen.contains(&Phase::Fetching(1.0)), "and it reports finishing");
         // Nothing is marked installed until it is under its real name.
-        assert!(!root.0.join("snes").join("Chrono Trigger (USA).sfc.part").exists());
+        assert!(!root.0.join("snes").join("Golden Tactics (USA).sfc.part").exists());
     }
 
     #[tokio::test]
@@ -2089,13 +2089,13 @@ mod round_trip {
                 // Filed from RomM's library root, *including* the rom's own folder — the shape
                 // that was once read as a subpath and rebuilt the whole library under the
                 // platform directory.
-                "file_path": "roms/psx/Driver 2 (USA)",
+                "file_path": "roms/psx/Drifter 2 (USA)",
                 "category": "game"
             })
         };
         let detail = serde_json::json!({
             "id": 8,
-            "fs_name": "Driver 2 (USA)",
+            "fs_name": "Drifter 2 (USA)",
             "fs_path": "roms/psx",
             "platform_slug": "psx",
             "files": [
@@ -2115,28 +2115,28 @@ mod round_trip {
         let root = Root::new("multi-disc");
         let client = RommClient::new().unwrap();
         let installed =
-            fetch(&client, &connection(&host), &root.0, &item(8, "psx", "Driver 2"), None, |_| {})
+            fetch(&client, &connection(&host), &root.0, &item(8, "psx", "Drifter 2"), None, |_| {})
                 .await
                 .expect("the download succeeds");
 
-        let game_dir = root.0.join("psx").join("Driver 2 (USA)");
+        let game_dir = root.0.join("psx").join("Drifter 2 (USA)");
         assert!(game_dir.join("disc1.cue").is_file());
         assert!(game_dir.join("disc2.bin").is_file());
         assert_eq!(
             installed.files,
             vec![
-                "Driver 2 (USA)/disc1.cue",
-                "Driver 2 (USA)/disc1.bin",
-                "Driver 2 (USA)/disc2.cue",
-                "Driver 2 (USA)/disc2.bin",
-                "Driver 2 (USA)/Driver 2.m3u",
+                "Drifter 2 (USA)/disc1.cue",
+                "Drifter 2 (USA)/disc1.bin",
+                "Drifter 2 (USA)/disc2.cue",
+                "Drifter 2 (USA)/disc2.bin",
+                "Drifter 2 (USA)/Drifter 2.m3u",
             ],
             "the rom's folder is a prefix on each file, not a deeper `dir`"
         );
         assert_eq!(installed.dir, root.0.join("psx"));
         // The playlist sits beside the discs and names them without the folder they share with it.
         assert_eq!(
-            fs::read_to_string(game_dir.join("Driver 2.m3u")).unwrap(),
+            fs::read_to_string(game_dir.join("Drifter 2.m3u")).unwrap(),
             "disc1.cue\ndisc2.cue\n"
         );
         // And nothing from the library root above the platform folder was rebuilt underneath it.
@@ -2152,27 +2152,27 @@ mod round_trip {
     async fn a_download_asked_for_before_romm_was_rebuilt_is_not_fetched_as_the_game_now_under_its_id() {
         let detail = serde_json::json!({
             "id": 7,
-            "name": "Zipang",
-            "fs_name": "Zipang (Japan).sfc",
-            "fs_name_no_ext": "Zipang (Japan)",
+            "name": "Zephyr",
+            "fs_name": "Zephyr (Japan).sfc",
+            "fs_name_no_ext": "Zephyr (Japan)",
             "created_at": "2026-10-12T19:00:00+00:00",
             "platform_slug": "snes",
-            "files": [{ "id": 70, "file_name": "Zipang (Japan).sfc", "file_size_bytes": 11, "file_path": "roms/snes" }]
+            "files": [{ "id": 70, "file_name": "Zephyr (Japan).sfc", "file_size_bytes": 11, "file_path": "roms/snes" }]
         })
         .to_string();
         let (host, requests) = stub_server::start_recording(vec![("GET /api/roms/7", 200, detail)]).await;
 
         let root = Root::new("rebuilt-queue");
         let asked = QueueItem {
-            stamp: Some(Stamp { stem: "Secret of Mana (USA)".into(), born: Some("2026-08-01T22:26:48+00:00".into()) }),
-            ..item(7, "snes", "Secret of Mana")
+            stamp: Some(Stamp { stem: "Sunken Harbour (USA)".into(), born: Some("2026-08-01T22:26:48+00:00".into()) }),
+            ..item(7, "snes", "Sunken Harbour")
         };
         let error = fetch(&RommClient::new().unwrap(), &connection(&host), &root.0, &asked, None, |_| {})
             .await
             .expect_err("another game is under that id now");
 
-        assert!(error.contains("\"Zipang\""), "{error}");
-        assert!(!requests.lock().unwrap().iter().any(|r| r.contains("/content/")), "nothing of Zipang's was fetched");
+        assert!(error.contains("\"Zephyr\""), "{error}");
+        assert!(!requests.lock().unwrap().iter().any(|r| r.contains("/content/")), "nothing of Zephyr's was fetched");
     }
 
     #[tokio::test]
@@ -2310,14 +2310,14 @@ mod round_trip {
         let archive = zip_bytes(&[("rom.bin", b"set")]);
         let host = stub_server::start_bytes(vec![
             ("GET /api/roms/31/content/", 200, archive.clone()),
-            ("GET /api/roms/31", 200, rom_detail(31, "arcade", &[(310, "pacman.zip", archive.len())])),
+            ("GET /api/roms/31", 200, rom_detail(31, "arcade", &[(310, "pellet.zip", archive.len())])),
         ])
         .await;
         let root = Root::new("arcade");
-        let installed = fetch(&RommClient::new().unwrap(), &connection(&host), &root.0, &item(31, "arcade", "Pac-Man"), None, |_| {})
+        let installed = fetch(&RommClient::new().unwrap(), &connection(&host), &root.0, &item(31, "arcade", "Pellet Chase"), None, |_| {})
             .await
             .unwrap();
-        assert_eq!(installed.files, ["pacman.zip"]);
+        assert_eq!(installed.files, ["pellet.zip"]);
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2528,22 +2528,22 @@ mod round_trip {
     async fn one_disc_then_the_other_makes_the_whole_set_with_its_playlist() {
         let host = stub_server::start_bytes(vec![
             ("GET /api/roms/40/content/", 200, b"disc".to_vec()),
-            ("GET /api/roms/40", 200, rom_detail(40, "psx", &[(401, "FF (Disc 1).chd", 4), (402, "FF (Disc 2).chd", 4)])),
+            ("GET /api/roms/40", 200, rom_detail(40, "psx", &[(401, "LL (Disc 1).chd", 4), (402, "LL (Disc 2).chd", 4)])),
         ])
         .await;
         let root = Root::new("discs");
         let client = RommClient::new().unwrap();
-        let one = QueueItem { files: Some(vec![401]), label: Some("Disc 1".into()), ..item(40, "psx", "FF") };
+        let one = QueueItem { files: Some(vec![401]), label: Some("Disc 1".into()), ..item(40, "psx", "LL") };
         let first = fetch(&client, &connection(&host), &root.0, &one, None, |_| {}).await.unwrap();
-        assert_eq!(first.files, ["FF (Disc 1).chd"], "only the disc picked, and no playlist for one disc");
-        assert_eq!((first.subset.as_deref(), first.name()), (Some("Disc 1"), "FF — Disc 1".to_string()));
+        assert_eq!(first.files, ["LL (Disc 1).chd"], "only the disc picked, and no playlist for one disc");
+        assert_eq!((first.subset.as_deref(), first.name()), (Some("Disc 1"), "LL — Disc 1".to_string()));
 
-        let two = QueueItem { files: Some(vec![402]), label: Some("Disc 2".into()), ..item(40, "psx", "FF") };
+        let two = QueueItem { files: Some(vec![402]), label: Some("Disc 2".into()), ..item(40, "psx", "LL") };
         let both = fetch(&client, &connection(&host), &root.0, &two, Some(first), |_| {}).await.unwrap();
-        assert_eq!(both.files, ["FF (Disc 1).chd", "FF (Disc 2).chd", "FF.m3u"], "the set, and its playlist over both");
+        assert_eq!(both.files, ["LL (Disc 1).chd", "LL (Disc 2).chd", "LL.m3u"], "the set, and its playlist over both");
         assert_eq!(both.subset, None, "the whole game is here now");
         assert_eq!(both.source_files, [401, 402]);
-        assert_eq!(fs::read_to_string(root.0.join("psx/FF.m3u")).unwrap(), "FF (Disc 1).chd\nFF (Disc 2).chd\n");
+        assert_eq!(fs::read_to_string(root.0.join("psx/LL.m3u")).unwrap(), "LL (Disc 1).chd\nLL (Disc 2).chd\n");
     }
 
 }

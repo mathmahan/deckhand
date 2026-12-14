@@ -727,7 +727,7 @@ mod tests {
         b.extend(b"appid\0");
         b.extend(0x9090_f298u32.to_le_bytes());
         b.push(0x01);
-        b.extend(b"AppName\0Grand Theft Auto: San Andreas\0");
+        b.extend(b"AppName\0Concrete Horizon: Sunfall\0");
         b.push(0x01);
         b.extend(b"Exe\0\"/home/deck/launch.sh\"\0");
         b.push(0x07);
@@ -750,7 +750,7 @@ mod tests {
         let parsed = vdf::parse(&bytes).unwrap();
         assert_eq!(vdf::write(&parsed), bytes);
         let first = parsed[0].1.get("0").unwrap();
-        assert_eq!(first.get("AppName"), Some(&Value::Str("Grand Theft Auto: San Andreas".into())));
+        assert_eq!(first.get("AppName"), Some(&Value::Str("Concrete Horizon: Sunfall".into())));
         assert!(vdf::parse(&bytes[..bytes.len() - 1]).is_err(), "a cut-off file is refused, not half read");
         assert_eq!(vdf::parse(&[]).unwrap(), Vec::new(), "no file yet is no shortcuts yet");
     }
@@ -759,31 +759,31 @@ mod tests {
     fn the_app_id_is_the_one_steam_rom_manager_and_emudeck_use() {
         // From the Kotlin app's on-Deck findings: an EmuDeck entry for PCSX2.
         assert_eq!(appid("\"/home/deck/.local/share/applications/pcsx2-qt.sh\"", "pcsx2-qt") >> 31, 1);
-        let one = Shortcut::for_game(Path::new("/home/deck/Deckhand.AppImage"), 7, "Chrono Trigger", "snes");
+        let one = Shortcut::for_game(Path::new("/home/deck/Deckhand.AppImage"), 7, "Golden Tactics", "snes");
         assert_eq!(one.exe, "\"/home/deck/Deckhand.AppImage\"");
         assert_eq!(one.launch_options, "play 7");
-        assert_eq!(one.appid(), appid(&one.exe, "Chrono Trigger"));
+        assert_eq!(one.appid(), appid(&one.exe, "Golden Tactics"));
     }
 
     #[test]
     fn adding_keeps_every_other_shortcut_replaces_its_own_and_renumbers() {
         let file = vdf::parse(&real_file()).unwrap();
-        let chrono = Shortcut::for_game(Path::new("/d/Deckhand.AppImage"), 7, "Chrono Trigger", "snes");
-        let zelda = Shortcut::for_game(Path::new("/d/Deckhand.AppImage"), 8, "Zelda", "snes");
-        let twice = merged(merged(file, &[chrono.clone(), zelda]), std::slice::from_ref(&chrono));
+        let golden = Shortcut::for_game(Path::new("/d/Deckhand.AppImage"), 7, "Golden Tactics", "snes");
+        let embers = Shortcut::for_game(Path::new("/d/Deckhand.AppImage"), 8, "Embers", "snes");
+        let twice = merged(merged(file, &[golden.clone(), embers]), std::slice::from_ref(&golden));
         let entries = match &twice[0].1 {
             Value::Map(e) => e.clone(),
             _ => panic!(),
         };
         let keys: Vec<&str> = entries.iter().map(|(k, _)| k.as_str()).collect();
         assert_eq!(keys, ["0", "1", "2"], "added once each, the existing one kept");
-        assert_eq!(entries[0].1.get("AppName"), Some(&Value::Str("Grand Theft Auto: San Andreas".into())));
-        let gone = without(twice, &[chrono.appid()]);
+        assert_eq!(entries[0].1.get("AppName"), Some(&Value::Str("Concrete Horizon: Sunfall".into())));
+        let gone = without(twice, &[golden.appid()]);
         let left = match &gone[0].1 {
             Value::Map(e) => e.iter().map(|(k, v)| (k.clone(), v.get("AppName").cloned())).collect::<Vec<_>>(),
             _ => panic!(),
         };
-        assert_eq!(left, [("0".to_string(), Some(Value::Str("Grand Theft Auto: San Andreas".into()))), ("1".to_string(), Some(Value::Str("Zelda".into())))]);
+        assert_eq!(left, [("0".to_string(), Some(Value::Str("Concrete Horizon: Sunfall".into()))), ("1".to_string(), Some(Value::Str("Embers".into())))]);
     }
 
     #[test]
@@ -795,7 +795,7 @@ mod tests {
         std::fs::write(steam.shortcuts_file(), real_file()).unwrap();
         let mut png = std::io::Cursor::new(Vec::new());
         image::RgbaImage::new(4, 6).write_to(&mut png, image::ImageFormat::Png).unwrap();
-        let game = Shortcut::for_game(Path::new("/d/Deckhand.AppImage"), 7, "Chrono Trigger", "snes");
+        let game = Shortcut::for_game(Path::new("/d/Deckhand.AppImage"), 7, "Golden Tactics", "snes");
         let art = Art { cover: Some(png.into_inner()), banner: None, logo: Some(b"not an image".to_vec()), screenshot: None };
         let gaps = add(&steam, &[(game.clone(), art)], &[]).unwrap();
         let id = game.appid();
@@ -819,7 +819,7 @@ mod tests {
         };
         assert_eq!(names(&steam).len(), 2);
         remove(&steam, &[id]).unwrap();
-        assert_eq!(names(&steam), [Value::Str("Grand Theft Auto: San Andreas".into())]);
+        assert_eq!(names(&steam), [Value::Str("Concrete Horizon: Sunfall".into())]);
         assert!(!steam.grid().join(format!("{id}p.png")).exists());
         assert!(!icon.exists());
         let _ = std::fs::remove_dir_all(&root);
@@ -852,7 +852,7 @@ mod tests {
             tags: Vec::new(),
             icon: String::new(),
         };
-        let game = Shortcut::for_game(deckhand, 7, "Chrono Trigger", "snes");
+        let game = Shortcut::for_game(deckhand, 7, "Golden Tactics", "snes");
         let file = merged(vdf::parse(&real_file()).unwrap(), &[own.clone(), game.clone()]);
         std::fs::write(steam.shortcuts_file(), vdf::write(&file)).unwrap();
         assert_eq!(own_shortcuts(&file, deckhand), [own.appid()], "not the game, not another program");
@@ -887,8 +887,8 @@ mod tests {
         let steam = Steam { root: root.clone(), user: root.join("userdata/42"), flatpak: false };
         std::fs::create_dir_all(steam.user.join("config")).unwrap();
         std::fs::write(steam.shortcuts_file(), real_file()).unwrap();
-        let before = Shortcut::for_game(Path::new("/d/Deckhand.AppImage"), 7, "Chrono Trigger", "snes");
-        let after = Shortcut::for_game(Path::new("/e/Deckhand.AppImage"), 7, "Chrono Trigger", "snes");
+        let before = Shortcut::for_game(Path::new("/d/Deckhand.AppImage"), 7, "Golden Tactics", "snes");
+        let after = Shortcut::for_game(Path::new("/e/Deckhand.AppImage"), 7, "Golden Tactics", "snes");
         add(&steam, &[(before.clone(), Art::default())], &[]).unwrap();
         std::fs::write(steam.grid().join(format!("{}_logo.png", before.appid())), b"old").unwrap();
         // Added again from where Deckhand is now: the same id, as well as the old, is fine to pass.

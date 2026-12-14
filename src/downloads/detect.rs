@@ -128,19 +128,19 @@ mod tests {
     fn games_left_in_the_folder_are_found_by_name_in_either_spelling_of_their_platform() {
         let root = std::env::temp_dir().join(format!("deckhand-detect-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
-        for dir in ["gb", "gc", "psx/Driver 2 (USA)"] {
+        for dir in ["gb", "gc", "psx/Drifter 2 (USA)"] {
             std::fs::create_dir_all(root.join(dir)).unwrap();
         }
-        std::fs::write(root.join("gb/Tetris (World).gb"), "rom").unwrap();
-        std::fs::write(root.join("gb/Tetris (World).srm"), "save").unwrap();
+        std::fs::write(root.join("gb/Blockfall (World).gb"), "rom").unwrap();
+        std::fs::write(root.join("gb/Blockfall (World).srm"), "save").unwrap();
         std::fs::write(root.join("gb/Kept (USA).gb"), "theirs").unwrap();
-        std::fs::write(root.join("gc/Melee (USA).rvz"), "disc").unwrap();
-        std::fs::write(root.join("psx/Driver 2 (USA)/Driver 2 (USA) (Disc 1).chd"), "d1").unwrap();
-        std::fs::write(root.join("psx/Driver 2 (USA)/Driver 2 (USA) (Disc 2).chd"), "d2").unwrap();
+        std::fs::write(root.join("gc/Skirmish (USA).rvz"), "disc").unwrap();
+        std::fs::write(root.join("psx/Drifter 2 (USA)/Drifter 2 (USA) (Disc 1).chd"), "d1").unwrap();
+        std::fs::write(root.join("psx/Drifter 2 (USA)/Drifter 2 (USA) (Disc 2).chd"), "d2").unwrap();
         let games = [
-            wanted(1, "gb", "Tetris (World)"),
-            wanted(2, "ngc", "Melee (USA)"),
-            wanted(3, "psx", "Driver 2 (USA)"),
+            wanted(1, "gb", "Blockfall (World)"),
+            wanted(2, "ngc", "Skirmish (USA)"),
+            wanted(3, "psx", "Drifter 2 (USA)"),
             wanted(4, "gb", "Kept (USA)"),
             wanted(5, "gb", "Not Here (USA)"),
         ];
@@ -151,9 +151,9 @@ mod tests {
         assert_eq!(
             summary,
             [
-                (1, "gb".into(), vec!["Tetris (World).gb".into()]),
-                (2, "gc".into(), vec!["Melee (USA).rvz".into()]),
-                (3, "psx".into(), vec!["Driver 2 (USA)/Driver 2 (USA) (Disc 1).chd".into(), "Driver 2 (USA)/Driver 2 (USA) (Disc 2).chd".into()]),
+                (1, "gb".into(), vec!["Blockfall (World).gb".into()]),
+                (2, "gc".into(), vec!["Skirmish (USA).rvz".into()]),
+                (3, "psx".into(), vec!["Drifter 2 (USA)/Drifter 2 (USA) (Disc 1).chd".into(), "Drifter 2 (USA)/Drifter 2 (USA) (Disc 2).chd".into()]),
             ],
             "the save beside it is not the game's, and a file another record holds is left to it"
         );

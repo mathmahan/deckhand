@@ -121,10 +121,10 @@ async fn a_library_load_builds_the_home_shelves_from_romm_shaped_json() {
         "items": [
             {
                 "id": 10,
-                "name": "Chrono Trigger",
+                "name": "Golden Tactics",
                 "platform_id": 1,
                 "platform_slug": "snes",
-                "summary": "Time travel, and a very good soundtrack.",
+                "summary": "A long journey, and a very good soundtrack.",
                 "path_cover_large": "/assets/romm/resources/roms/1/10/cover/big.png",
                 "created_at": "2026-02-01T10:00:00",
                 "metadatum": { "average_rating": 95.0, "first_release_date": 762_048_000_000i64 },
@@ -159,7 +159,7 @@ async fn a_library_load_builds_the_home_shelves_from_romm_shaped_json() {
     // The ungrouped, last_played-ordered call: rom 11 is the sibling that was actually played.
     let played = serde_json::json!({
         "total": 1,
-        "items": [{ "id": 11, "name": "Chrono Trigger (JP)", "rom_user": { "last_played": "2026-08-01T21:00:00" } }]
+        "items": [{ "id": 11, "name": "Golden Tactics (JP)", "rom_user": { "last_played": "2026-08-01T21:00:00" } }]
     })
     .to_string();
 
@@ -223,14 +223,14 @@ async fn a_library_load_builds_the_home_shelves_from_romm_shaped_json() {
     );
     assert_eq!(library.total_games, 2, "the hidden one is left out");
 
-    // "The Lost City" sorts under L, not T — so it falls *after* Chrono Trigger, which is the
+    // "The Lost City" sorts under L, not T — so it falls *after* Golden Tactics, which is the
     // whole point of stripping the article.
     assert_eq!(
         library.games_for("snes").iter().map(|g| g.title.as_str()).collect::<Vec<_>>(),
-        vec!["Chrono Trigger", "The Lost City"],
+        vec!["Golden Tactics", "The Lost City"],
     );
 
-    let hero = library.hero().cloned().expect("the sibling's play makes Chrono Trigger the hero");
+    let hero = library.hero().cloned().expect("the sibling's play makes Golden Tactics the hero");
     assert_eq!(hero.rom_id, 10);
     assert_eq!(hero.rating, Some(4.75), "95/100 becomes 4.75 stars");
     // The cover is absolute against the connected host; the ss_metadata paths are prefixed with

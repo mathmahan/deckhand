@@ -449,7 +449,7 @@ mod tests {
     fn what_is_coming_leads_and_what_is_on_disk_follows_largest_first() {
         let library = library();
         let mut downloads = downloads();
-        downloads.enqueue(QueueItem { host: String::new(), rom_id: 1, system_id: "snes".into(), title: "Chrono".into(), ..Default::default() });
+        downloads.enqueue(QueueItem { host: String::new(), rom_id: 1, system_id: "snes".into(), title: "Golden".into(), ..Default::default() });
         downloads.start_next();
         downloads.progress(1, 0.25);
         downloads.enqueue(QueueItem { host: String::new(), rom_id: 2, system_id: "psx".into(), title: "Driver".into(), ..Default::default() });

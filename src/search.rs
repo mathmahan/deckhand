@@ -1,12 +1,12 @@
 //! Search across every system — a port of the Kotlin app's `Fuzzy` and `SearchState`.
 //!
 //! Scoring, not substring. A query is matched against a title's derived keys as well as the title
-//! itself, which is what lets `ff7`, `mgs3` and `sotc` find what they mean:
+//! itself, which is what lets `ll7`, `hst3` and `sotc` find what they mean:
 //!
 //! - the normalised title — lowercased, punctuation collapsed to spaces, and a second form with
-//!   Roman numerals as digits ("final fantasy vii" also reads "final fantasy 7"). Both forms, never
-//!   a destructive conversion: that would lose "Mega Man X" for `mmx` to win `ff7`;
-//! - its initials — "metal gear solid 3" is `mgs3`.
+//!   Roman numerals as digits ("lantern legend vii" also reads "lantern legend 7"). Both forms, never
+//!   a destructive conversion: that would lose "Mecha Mind X" for `mmx` to win `ll7`;
+//! - its initials — "hollow signal trace 3" is `hst3`.
 //!
 //! Then, best first: the initials exactly, the initials as a prefix, the title as a prefix, the
 //! title containing it, and last an in-order subsequence that rewards word starts and runs — which
@@ -27,7 +27,7 @@ pub const ROWS: [&str; 4] = ["qwertyuiop", "asdfghjkl", "zxcvbnm", "0123456789 \
 /// Backspace, as the keyboard carries it.
 pub const BACKSPACE: char = '\u{8}';
 
-/// How many results a query keeps. Generous, so "final fantasy" shows its whole tail, but a floor
+/// How many results a query keeps. Generous, so "lantern legend" shows its whole tail, but a floor
 /// all the same: ranked with none, real matches sink under fuzzy near-misses.
 const LIMIT: usize = 200;
 
@@ -97,8 +97,8 @@ pub struct Index {
 
 impl Index {
     pub fn of(library: &Library) -> Self {
-        // A title's other names count as much as the title itself: `ct` finds Chrono Trigger through
-        // RomM's "CT", and a Japanese release's name finds the game filed under its English one.
+        // A title's other names count as much as the title itself: `gt` finds Golden Tactics through
+        // RomM's "GT", and a Japanese release's name finds the game filed under its English one.
         let games = library
             .all_games().iter()
             .map(|g| {
@@ -250,29 +250,29 @@ mod tests {
     fn a_game_is_found_by_its_other_names_too() {
         let base = crate::fixtures::library(3);
         let mut games: Vec<Game> = base.all_games().to_vec();
-        games[0].title = "Chrono Trigger".into();
-        games[1].title = "Seiken Densetsu 3".into();
-        games[1].alt_names = vec!["Trials of Mana".into()];
+        games[0].title = "Golden Tactics".into();
+        games[1].title = "Tsuki no Kiroku 3".into();
+        games[1].alt_names = vec!["Tale of Moonlight".into()];
         let library = Library::new(base.systems, games);
-        assert_eq!(search(&library, "trials").first().map(|g| g.title.as_str()), Some("Seiken Densetsu 3"));
-        assert_eq!(search(&library, "tom").first().map(|g| g.title.as_str()), Some("Seiken Densetsu 3"), "its initials too");
+        assert_eq!(search(&library, "moonlight").first().map(|g| g.title.as_str()), Some("Tsuki no Kiroku 3"));
+        assert_eq!(search(&library, "tom").first().map(|g| g.title.as_str()), Some("Tsuki no Kiroku 3"), "its initials too");
     }
 
     #[test]
     fn acronyms_and_numerals_find_what_they_mean() {
-        assert_eq!(score("ff7", "Final Fantasy VII"), 1000);
-        assert_eq!(score("mgs3", "Metal Gear Solid 3: Snake Eater"), 900 - 2);
-        assert_eq!(score("sotc", "Shadow of the Colossus"), 1000);
-        assert_eq!(score("mmx", "Mega Man X"), 1000, "the plain form survives the numeral one");
-        assert!(score("chrono", "Chrono Trigger (USA)") >= 800);
-        assert_eq!(score("zzz", "Chrono Trigger"), 0);
+        assert_eq!(score("ll7", "Lantern Legend VII"), 1000);
+        assert_eq!(score("hst3", "Hollow Signal Trace 3: Night Harvest"), 900 - 2);
+        assert_eq!(score("sotc", "Sons of the Comet"), 1000);
+        assert_eq!(score("mmx", "Mecha Mind X"), 1000, "the plain form survives the numeral one");
+        assert!(score("golden", "Golden Tactics (USA)") >= 800);
+        assert_eq!(score("zzz", "Golden Tactics"), 0);
         assert_eq!(score("  ", "anything"), 0);
     }
 
     #[test]
     fn a_direct_hit_always_outranks_a_scattered_one() {
-        let direct = score("trig", "Chrono Trigger");
-        let scattered = score("trig", "Teenage Robot Ninja Gang");
+        let direct = score("tact", "Golden Tactics");
+        let scattered = score("tact", "Tales of a Rogue Cadet");
         assert!(direct > scattered && scattered > 0, "{direct} vs {scattered}");
     }
 

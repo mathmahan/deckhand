@@ -13,7 +13,7 @@
 //! ```
 //!
 //! so a save lands in `<savefile_directory>/<content folder>/<core>/`, each segment present only if
-//! its flag is on — `saves/snes/Snes9x/Chrono Trigger (USA).srm` on a stock RetroDECK. The Kotlin
+//! its flag is on — `saves/snes/Snes9x/Golden Tactics (USA).srm` on a stock RetroDECK. The Kotlin
 //! app once hardcoded the flat shape; the day sorting by core was switched on, every save moved one
 //! level down and its sync went on reporting success over a folder nothing wrote to any more.
 //!
@@ -667,7 +667,7 @@ mod tests {
     fn state_pictures_are_read_with_the_overrides_that_turn_them_off_and_turned_on_only_with_retroarch_closed() {
         let ra = Fixture::new("pictures", "savestate_thumbnail_enable = \"false\"\nconfig_save_on_exit = \"true\"\n");
         ra.file("config/Snes9x/Snes9x.cfg", "video_smooth = \"true\"\n");
-        let game = ra.file("config/Snes9x/Chrono Trigger (USA).cfg", "savestate_thumbnail_enable = \"false\"\n");
+        let game = ra.file("config/Snes9x/Golden Tactics (USA).cfg", "savestate_thumbnail_enable = \"false\"\n");
         ra.file("config/Snes9x/Snes9x.opt", "savestate_thumbnail_enable = \"false\"\n");
         assert_eq!(ra.install().state_pictures(), StatePictures { on: false, off_in: vec![game.clone()] }, "a core option file is not an override");
 
@@ -703,14 +703,14 @@ mod tests {
              sort_savefiles_enable = \"true\"\n",
         );
         ra.file("info/snes9x_libretro.info", "corename = \"Snes9x\"\n");
-        let save = ra.file("saves/snes/Snes9x/Chrono Trigger (USA).srm", "progress");
+        let save = ra.file("saves/snes/Snes9x/Golden Tactics (USA).srm", "progress");
 
         let saves = ra.install().saves();
         assert_eq!(
             saves,
             vec![LocalSave {
                 path: save,
-                stem: "Chrono Trigger (USA)".into(),
+                stem: "Golden Tactics (USA)".into(),
                 content_folder: Some("snes".into()),
                 emulator: "snes9x".into(),
             }]
@@ -738,7 +738,7 @@ mod tests {
         assert_eq!(builds, ["mupen64plus_next", "mupen64plus_next_develop", "mupen64plus_next_gles2", "mupen64plus_next_gles3"]);
 
         // A save found in the folder is tagged with the plainest build, the same on every run.
-        ra.file("saves/Mupen64Plus-Next/Super Mario 64 (USA).srm", "progress");
+        ra.file("saves/Mupen64Plus-Next/Cavern Runner 64 (USA).srm", "progress");
         assert_eq!(install.saves()[0].emulator, "mupen64plus_next");
     }
 
@@ -753,8 +753,8 @@ mod tests {
         );
         ra.file("info/snes9x_libretro.info", "corename = \"Snes9x\"\n");
         let install = ra.install();
-        let rom = Path::new("roms").join("snes").join("Chrono Trigger (USA).sfc");
-        let expected = ra.root.join("saves").join("snes").join("Snes9x").join("Chrono Trigger (USA).srm");
+        let rom = Path::new("roms").join("snes").join("Golden Tactics (USA).sfc");
+        let expected = ra.root.join("saves").join("snes").join("Snes9x").join("Golden Tactics (USA).srm");
 
         // Nothing written yet, and the core named: the folder RetroArch will use is known.
         let fresh = install.game_saves(&rom, Some("snes9x"));
@@ -764,7 +764,7 @@ mod tests {
         // No core named: nowhere to put a new save…
         assert_eq!(install.game_saves(&rom, None).target, None);
         // …but one a core already wrote is found, and tagged with that core.
-        ra.file("saves/snes/Snes9x/Chrono Trigger (USA).srm", "progress");
+        ra.file("saves/snes/Snes9x/Golden Tactics (USA).srm", "progress");
         let found = install.game_saves(&rom, None);
         assert_eq!(found.existing.len(), 1);
         assert_eq!(found.existing[0].path, expected);
@@ -838,17 +838,17 @@ mod tests {
             ("default", "savefile_directory = \"default\"\n"),
         ] {
             let ra = Fixture::new(name, config);
-            let game = ra.file("games/snes/Chrono Trigger (USA).sfc", "rom");
+            let game = ra.file("games/snes/Golden Tactics (USA).sfc", "rom");
             let install = read(&ra.root.join("retroarch.cfg")).unwrap();
 
             // A first launch: the save goes beside the game, and no core is needed to say where.
             let saves = install.game_saves(&game, None);
-            assert_eq!(saves.target.unwrap().path, ra.root.join("games/snes/Chrono Trigger (USA).srm"));
+            assert_eq!(saves.target.unwrap().path, ra.root.join("games/snes/Golden Tactics (USA).srm"));
             assert!(saves.existing.is_empty());
             assert_eq!(install.game_states_dir(&game, None).unwrap(), ra.root.join("games/snes"));
 
             // A sweep finds it only in a folder it is told holds games.
-            let save = ra.file("games/snes/Chrono Trigger (USA).srm", "progress");
+            let save = ra.file("games/snes/Golden Tactics (USA).srm", "progress");
             assert!(install.saves().is_empty(), "no game folders, nowhere to look");
             let install = install.with_content_dirs(vec![ra.root.join("games/snes")]);
             let found = install.saves();

@@ -41,7 +41,7 @@ pub struct Choice {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Disc {
     pub label: String,
-    /// The file an emulator is pointed at — `Final Fantasy VII (USA) (Disc 2).cue`.
+    /// The file an emulator is pointed at — `Lantern Legend VII (USA) (Disc 2).cue`.
     pub entry: String,
     pub files: Vec<i64>,
     pub bytes: u64,
@@ -141,7 +141,7 @@ fn natural(name: &str) -> String {
 }
 
 /// What tells one build of a game from another, from its file name: every parenthesised group —
-/// `Zelda (Europe) (Rev 1)` is "Europe · Rev 1" — or "Original" for a name with none.
+/// `Embers (Europe) (Rev 1)` is "Europe · Rev 1" — or "Original" for a name with none.
 pub fn build_label(name: &str) -> String {
     let groups: Vec<&str> = name
         .split('(')
@@ -239,12 +239,12 @@ mod tests {
     #[test]
     fn a_disc_brings_its_tracks_and_the_set_sorts_in_disc_order() {
         let files = vec![
-            file(1, "FF7 (USA) (Disc 2).cue", 1),
-            file(2, "FF7 (USA) (Disc 2).bin", 100),
-            file(3, "FF7 (USA) (Disc 1).cue", 1),
-            file(4, "FF7 (USA) (Disc 1) (Track 1).bin", 90),
-            file(5, "FF7 (USA) (Disc 1) (Track 2).bin", 10),
-            file(6, "FF7 (USA) (Disc 10).chd", 50),
+            file(1, "LL7 (USA) (Disc 2).cue", 1),
+            file(2, "LL7 (USA) (Disc 2).bin", 100),
+            file(3, "LL7 (USA) (Disc 1).cue", 1),
+            file(4, "LL7 (USA) (Disc 1) (Track 1).bin", 90),
+            file(5, "LL7 (USA) (Disc 1) (Track 2).bin", 10),
+            file(6, "LL7 (USA) (Disc 10).chd", 50),
         ];
         let discs = discs(&files);
         let labels: Vec<&str> = discs.iter().map(|d| d.label.as_str()).collect();
@@ -261,24 +261,24 @@ mod tests {
         // A CloneCD set: the cue points at the image, which is its track.
         assert!(discs(&[file(1, "Game (USA).cue", 1), file(2, "Game (USA).img", 9)]).is_empty());
         // A manual beside two discs does not ride with either.
-        let mut manual = file(9, "FF7 (USA) (Disc 1) (Manual).pdf", 5);
+        let mut manual = file(9, "LL7 (USA) (Disc 1) (Manual).pdf", 5);
         manual.category = Some("manual".into());
-        let set = discs(&[file(1, "FF7 (USA) (Disc 1).chd", 1), file(2, "FF7 (USA) (Disc 2).chd", 1), manual]);
+        let set = discs(&[file(1, "LL7 (USA) (Disc 1).chd", 1), file(2, "LL7 (USA) (Disc 2).chd", 1), manual]);
         assert!(set.iter().all(|d| !d.files.contains(&9)));
     }
 
     #[test]
     fn a_build_is_named_by_what_its_file_name_says_sets_it_apart() {
-        assert_eq!(build_label("Zelda (Europe) (Rev 1)"), "Europe · Rev 1");
+        assert_eq!(build_label("Embers (Europe) (Rev 1)"), "Europe · Rev 1");
         assert_eq!(build_label("7th Saga, The (USA) (patched-7thSagaRedux)"), "USA · patched-7thSagaRedux");
-        assert_eq!(build_label("Tetris"), "Original");
+        assert_eq!(build_label("Blockfall"), "Original");
     }
 
     fn game() -> Game {
         let mut game = crate::fixtures::library(1).all_games()[0].clone();
         game.rom_id = 10;
         game.sibling_ids = vec![11];
-        game.file_stems = vec![(10, "Zelda (USA)".into()), (11, "Zelda (Europe)".into())];
+        game.file_stems = vec![(10, "Embers (USA)".into()), (11, "Embers (Europe)".into())];
         game
     }
 
@@ -286,7 +286,7 @@ mod tests {
     fn the_game_s_own_build_comes_first_then_its_discs_then_the_other_builds() {
         let detail = RomDetail {
             id: 10,
-            files: vec![file(1, "Zelda (USA) (Disc 1).chd", 10), file(2, "Zelda (USA) (Disc 2).chd", 20)],
+            files: vec![file(1, "Embers (USA) (Disc 1).chd", 10), file(2, "Embers (USA) (Disc 2).chd", 20)],
             ..Default::default()
         };
         let all = choices(&game(), Some(&detail), &[]);

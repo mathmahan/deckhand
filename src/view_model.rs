@@ -166,10 +166,10 @@ mod tests {
         Library::new(
             vec![System { id: "snes".into(), name: "SNES".into(), cover_ratio: 1.37 }],
             vec![
-                game(1, "Chrono Trigger", Some("2026-08-01"), Some(4.8), Some("2026-01-01")),
+                game(1, "Golden Tactics", Some("2026-08-01"), Some(4.8), Some("2026-01-01")),
                 game(2, "The Lost City", None, Some(3.0), Some("2026-05-01")),
-                game(3, "Aladdin", Some("2026-02-01"), None, Some("2026-03-01")),
-                game(4, "007 Goldeneye", None, Some(4.0), Some("2026-06-01")),
+                game(3, "Ashfall Ruins", Some("2026-02-01"), None, Some("2026-03-01")),
+                game(4, "2089 Orbital", None, Some(4.0), Some("2026-06-01")),
             ],
         )
     }
@@ -187,14 +187,15 @@ mod tests {
 
     #[test]
     fn alpha_sort_uses_the_article_stripped_title() {
-        // 007 is non-alphabetic and leads; "The Lost City" sorts under L, after Chrono.
+        // A title that opens on a digit is non-alphabetic and leads; "The Lost City" sorts under
+        // L, after Golden.
         assert_eq!(view(Filter::All, Sort::Alpha), vec![4, 3, 1, 2]);
     }
 
     #[test]
     fn unrated_games_sort_last_rather_than_as_zero() {
         let order = view(Filter::All, Sort::Rating);
-        assert_eq!(order, vec![1, 4, 2, 3], "Aladdin, unrated, is last");
+        assert_eq!(order, vec![1, 4, 2, 3], "Ashfall Ruins, unrated, is last");
     }
 
     #[test]
@@ -211,7 +212,7 @@ mod tests {
         let favs = HashSet::new();
         let installed = HashSet::new();
         let all = SystemView::of_games(lib.games_for("snes").iter().collect(), Filter::All, Sort::Alpha, &favs, &installed);
-        assert_eq!(all.letters, vec![('#', 0), ('A', 1), ('C', 2), ('L', 3)]);
+        assert_eq!(all.letters, vec![('#', 0), ('A', 1), ('G', 2), ('L', 3)]);
 
         // Filtered down, the rail follows: only the surviving games have letters.
         let unplayed = SystemView::of_games(lib.games_for("snes").iter().collect(), Filter::Unplayed, Sort::Alpha, &favs, &installed);
@@ -235,8 +236,8 @@ mod tests {
         let (favs, installed) = (HashSet::new(), HashSet::new());
         let alpha = SystemView::of_games(lib.games_for("snes").iter().collect(), Filter::All, Sort::Alpha, &favs, &installed);
         let added = SystemView::of_games(lib.games_for("snes").iter().collect(), Filter::All, Sort::Added, &favs, &installed);
-        let chrono = alpha.games[2].rom_id;
-        assert_eq!(alpha.position_of(chrono), Some(2));
-        assert_eq!(added.position_of(chrono), Some(3), "same game, new place");
+        let golden = alpha.games[2].rom_id;
+        assert_eq!(alpha.position_of(golden), Some(2));
+        assert_eq!(added.position_of(golden), Some(3), "same game, new place");
     }
 }

@@ -511,7 +511,7 @@ mod tests {
             let _ = fs::remove_dir_all(&root);
             fs::create_dir_all(root.join("roms/snes")).unwrap();
             fs::create_dir_all(root.join("cores")).unwrap();
-            fs::write(root.join("roms/snes/Chrono Trigger (USA).sfc"), "rom").unwrap();
+            fs::write(root.join("roms/snes/Golden Tactics (USA).sfc"), "rom").unwrap();
             fs::write(root.join("cores/snes9x_libretro.so"), "core").unwrap();
             fs::write(root.join("retroarch"), "program").unwrap();
             Self { root }
@@ -532,7 +532,7 @@ mod tests {
     fn the_game_and_core_are_found_in_a_bare_command() {
         // `deckhand pre %command%`: the shell has already split the command into its words.
         let files = Files::new("bare");
-        let rom = files.path("roms/snes/Chrono Trigger (USA).sfc");
+        let rom = files.path("roms/snes/Golden Tactics (USA).sfc");
         let launch =
             Launch::parse(&args(&[&files.path("retroarch"), "-L", &files.path("cores/snes9x_libretro.so"), &rom]));
         assert_eq!(launch.rom, Some(PathBuf::from(&rom)));
@@ -543,7 +543,7 @@ mod tests {
     fn the_game_and_core_are_found_in_a_quoted_command() {
         // `deckhand pre "%command%"`: one string, with the ROM's own quotes inside it.
         let files = Files::new("quoted");
-        let rom = files.path("roms/snes/Chrono Trigger (USA).sfc");
+        let rom = files.path("roms/snes/Golden Tactics (USA).sfc");
         let command =
             format!("\"{}\" -L \"{}\" \"{rom}\"", files.path("retroarch"), files.path("cores/snes9x_libretro.so"));
         let launch = Launch::parse(&args(&[&command]));
@@ -554,7 +554,7 @@ mod tests {
     #[test]
     fn flags_win_over_the_command() {
         let files = Files::new("flags");
-        let other = files.path("roms/snes/Chrono Trigger (USA).sfc");
+        let other = files.path("roms/snes/Golden Tactics (USA).sfc");
         let launch = Launch::parse(&args(&["--core", "bsnes", "--rom", "/elsewhere/Game.sfc", "--timeout", "5", &other]));
         assert_eq!(launch.rom, Some(PathBuf::from("/elsewhere/Game.sfc")));
         assert_eq!(launch.core.as_deref(), Some("bsnes"));
