@@ -605,6 +605,11 @@ mod render {
         app.saves_focus = SavesFocus::opening();
         // Both levels: the game's playthroughs, then one playthrough's history.
         snapshot(&app, "saves-channels");
+        // On the other playthrough, where X means move to it — it is hidden on the one this device
+        // is on, which is where the cursor starts.
+        let _ = app.update(Message::Nav(Direction::Down));
+        snapshot(&app, "saves-channel-to-move-to");
+        app.saves_focus = SavesFocus::opening();
         app.saves_focus.enter();
         assert_eq!(app.saves_focus.level, Level::History);
         let _ = app.update(Message::Nav(Direction::Down));
@@ -1962,6 +1967,102 @@ fn a_games_playthroughs_are_counted_on_its_page_and_its_history_is_walked_inside
     assert!(matches!(&app.screen, Screen::Browsing(Route::Detail { rom_id, .. }) if *rom_id == game.rom_id));
 }
 
+/// A second playthrough of the same game, with a moment of its own — or none, for one nothing has
+/// been pushed into yet.
+#[cfg(test)]
+fn another_playthrough(id: &str, label: &str, rom_id: i64, current: Option<i64>) -> crate::romm::models::Channel {
+    let mut channel: crate::romm::models::Channel = serde_json::from_value(serde_json::json!({
+        "id": id, "label": label, "is_own": true, "updated_at": "2026-09-20T12:00:00Z",
+        "snapshot_count": i64::from(current.is_some()), "current_snapshot_id": current,
+    }))
+    .unwrap();
+    channel.current = current.map(|snapshot| {
+        serde_json::from_value(serde_json::json!({
+            "id": snapshot, "kind": "channel", "channel_id": id, "rom_id": rom_id,
+            "created_at": "2026-09-20T12:00:00Z", "device": { "id": "pc", "name": "Living room PC" },
+            "save": { "id": snapshot, "content_hash": "b".repeat(32), "file_size_bytes": 4096 },
+        }))
+        .unwrap()
+    });
+    channel
+}
+
+/// The saves page of a game with two playthroughs, the device on the first, and the game here so a
+/// restore has somewhere to put a save.
+#[cfg(test)]
+fn on_a_game_with_two_playthroughs(
+    others: impl FnOnce(i64) -> Vec<crate::romm::models::Channel>,
+) -> (App, crate::library::Game) {
+    let mut app = paired_fixtures(12);
+    let game = app.library.all_games()[2].clone();
+    let channel = "01a26600-0000-7000-8000-00000000000f";
+    let (mut channels, _) = a_games_channels(game.rom_id, channel, &[1, 2]);
+    channels.channels.extend(others(game.rom_id));
+    app.downloads.enqueue(QueueItem {
+        rom_id: game.rom_id,
+        title: game.title.clone(),
+        system_id: game.system_id.clone(),
+        ..Default::default()
+    });
+    app.downloads.start_next();
+    app.downloads.finish(game.rom_id, Ok(installed(game.rom_id, &game.title, 1024)));
+    let _ = app.update(Message::OpenDetail(game.rom_id));
+    let _ = app.update(Message::SavesLoaded(game.rom_id, Ok(Arc::new(channels))));
+    let _ = app.update(Message::DetailAction(crate::ui::detail::Action::Saves));
+    (app, game)
+}
+
+#[test]
+fn moving_to_another_playthrough_asks_first_and_brings_its_newest_moment_down() {
+    let (mut app, game) =
+        on_a_game_with_two_playthroughs(|rom| vec![another_playthrough("01a26600-0000-7000-8000-000000000010", "Second run", rom, Some(9))]);
+
+    // The cursor starts on the one this device is on, which is not a move.
+    let _ = app.update(Message::PinSnapshot(game.rom_id));
+    assert!(app.banner.as_deref().unwrap().contains("is on already"), "{:?}", app.banner);
+    assert!(app.pick.is_none(), "and nothing is asked");
+
+    // The other one asks first, on the safe answer, and staying changes nothing.
+    let _ = app.update(Message::Nav(Direction::Down));
+    let _ = app.update(Message::PinSnapshot(game.rom_id));
+    let picker = &app.pick.as_ref().expect("asks first").picker;
+    assert_eq!((picker.title.as_str(), picker.cursor), ("Play on in \"Second run\"?", 1));
+    let _ = app.view();
+    assert_eq!(app.update(Message::Picked(1)).units(), 0, "stayed: nothing happens");
+
+    // Taken, it brings that playthrough's newest moment down — the same path a moment of history
+    // is restored by, which is what points this device at the playthrough it came from.
+    let _ = app.update(Message::PinSnapshot(game.rom_id));
+    assert!(app.update(Message::Picked(0)).units() > 0, "under way");
+    assert!(app.banner.as_deref().unwrap().starts_with("Moving to that playthrough"), "{:?}", app.banner);
+}
+
+#[test]
+fn a_playthrough_this_device_cannot_play_on_in_says_why_and_asks_nothing() {
+    let (mut app, game) = on_a_game_with_two_playthroughs(|rom| {
+        vec![
+            another_playthrough("01a26600-0000-7000-8000-000000000011", "Fresh run", rom, None),
+            crate::romm::models::Channel {
+                is_own: false,
+                owner_username: "ada".into(),
+                ..another_playthrough("01a26600-0000-7000-8000-000000000012", "Ada's run", rom, Some(8))
+            },
+            crate::romm::models::Channel {
+                is_hardcore: true,
+                ..another_playthrough("01a26600-0000-7000-8000-000000000013", "Hardcore", rom, Some(7))
+            },
+        ]
+    });
+
+    for expected in ["nothing in it yet", "ada's", "hardcore run"] {
+        let _ = app.update(Message::Nav(Direction::Down));
+        let _ = app.update(Message::PinSnapshot(game.rom_id));
+        let said = app.banner.as_deref().unwrap_or_default().to_lowercase();
+        assert!(said.contains(expected), "expected {expected:?}, said {said:?}");
+        assert!(app.pick.is_none(), "nothing is asked about a playthrough it cannot move to");
+    }
+}
+
 #[test]
 fn going_back_to_a_moment_asks_first_and_only_for_a_game_that_is_here() {
     let mut app = paired_fixtures(12);
@@ -2003,7 +2104,7 @@ fn going_back_to_a_moment_asks_first_and_only_for_a_game_that_is_here() {
 }
 
 #[test]
-fn a_moment_is_pinned_only_from_inside_a_playthrough_and_the_row_keeps_its_place() {
+fn a_moment_is_pinned_from_inside_a_playthrough_and_the_row_keeps_its_place() {
     let mut app = paired_fixtures(12);
     let game = app.library.all_games()[2].clone();
     let channel = "01a26600-0000-7000-8000-00000000000e";
@@ -2012,9 +2113,10 @@ fn a_moment_is_pinned_only_from_inside_a_playthrough_and_the_row_keeps_its_place
     let _ = app.update(Message::SavesLoaded(game.rom_id, Ok(Arc::new(channels))));
     let _ = app.update(Message::DetailAction(crate::ui::detail::Action::Saves));
 
-    // On the playthroughs there is no moment to pin, and it says which level does.
+    // On the playthroughs X means the other thing it means there — move to that playthrough — and
+    // this is the one the device is on.
     let _ = app.update(Message::PinSnapshot(game.rom_id));
-    assert!(app.banner.as_deref().unwrap().contains("Open a playthrough first"), "{:?}", app.banner);
+    assert!(app.banner.as_deref().unwrap().contains("is the playthrough this device is on already"), "{:?}", app.banner);
 
     let _ = app.update(Message::Activate);
     let _ = app.update(Message::HistoryLoaded(channel.to_string(), Ok(Arc::new(history))));

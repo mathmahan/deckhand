@@ -485,16 +485,8 @@ impl App {
             self.say("This is the moment this device is playing from already.".into());
             return Task::none();
         }
-        if snapshot.save.is_none() && snapshot.states.is_empty() {
-            self.say("There is nothing in this snapshot to put back.".into());
-            return Task::none();
-        }
-        let build = snapshot.rom_id.unwrap_or(tile);
-        if self.downloads.installed(build).is_none() {
-            self.say(format!(
-                "\"{}\" isn't on this device. Restoring puts the save where its emulator reads it, so download it first.",
-                self.title_of(build)
-            ));
+        if let Some(why) = self.restore_refused(tile, &snapshot) {
+            self.say(why);
             return Task::none();
         }
         let when = crate::ui::saves::when(snapshot.created_at.as_deref());
@@ -519,6 +511,81 @@ impl App {
         Task::none()
     }
 
+    /// X on a playthrough: play on in that one instead of the one this device is on.
+    ///
+    /// Switching is a restore of the playthrough's newest moment, not a note of which one is meant.
+    /// A device pointed at a playthrough while still holding another's save is a device whose next
+    /// sync either sends that save into a playthrough it was never part of, or finds both sides
+    /// changed and asks the player to settle two saves that were never alternatives. So the files
+    /// move with the choice, through the same path a moment of history is restored by, which keeps
+    /// what it replaces and records the playthrough as this device's.
+    ///
+    /// What cannot be switched to is said rather than offered: a playthrough of someone else's, a
+    /// hardcore run, and one with nothing in it yet — which a sync would push this device's save
+    /// into, making a branch of this playthrough rather than a move to that one.
+    pub(super) fn switch_playthrough(&mut self, tile: i64) -> Task<Message> {
+        let Some(Ok(channels)) = self.game_saves.get(&tile) else { return Task::none() };
+        let Some(channel) = channels.get(self.saves_focus.channel(channels.channels.len())) else { return Task::none() };
+        if channels.on_this_device.as_deref() == Some(channel.id.as_str()) {
+            self.say(format!("\"{}\" is the playthrough this device is on already.", channel.label));
+            return Task::none();
+        }
+        if let Some(why) = crate::sync::channels::untakeable_because(channel) {
+            self.say(why);
+            return Task::none();
+        }
+        let Some(current) = channel.current.clone() else {
+            self.say(format!(
+                "\"{}\" has nothing in it yet, so there is nothing to bring down. Playing on in it would send this \
+                 device's save up as its first moment, which is a new playthrough rather than a move to that one.",
+                channel.label
+            ));
+            return Task::none();
+        };
+        let (label, when) = (channel.label.clone(), crate::ui::saves::when(current.created_at.as_deref()));
+        let holds = crate::ui::saves::holds(&current);
+        if let Some(why) = self.restore_refused(tile, &current) {
+            self.say(why);
+            return Task::none();
+        }
+        self.pick = Some(PendingPick {
+            picker: crate::ui::picker::Picker {
+                title: format!("Play on in \"{label}\"?"),
+                note: format!(
+                    "This device moves to that playthrough and plays on from where it stands: {holds}, from {when}. \
+                     What's on this device goes to save-backups first, and the playthrough it is on now is left as it \
+                     is on RomM, to come back to."
+                ),
+                rows: vec![
+                    Row::new("Play on in it", "Bring it down and sync it from now on"),
+                    Row::new("Stay where I am", "Change nothing"),
+                ],
+                // The safe answer first under the cursor: this replaces what is on the device.
+                cursor: 1,
+            },
+            then: Then::Restore { tile, snapshot: Box::new(current) },
+        });
+        Task::none()
+    }
+
+    /// Why this snapshot cannot be put on the device — None when it can.
+    ///
+    /// Shared by going back to a moment and moving to another playthrough, which land in the same
+    /// place: [`Self::restore_save`] writes a save where the game's emulator reads it, so there has
+    /// to be something to write and somewhere to write it.
+    fn restore_refused(&self, tile: i64, snapshot: &crate::romm::models::Snapshot) -> Option<String> {
+        if snapshot.save.is_none() && snapshot.states.is_empty() {
+            return Some("There is nothing in this snapshot to put back.".into());
+        }
+        let build = snapshot.rom_id.unwrap_or(tile);
+        self.downloads.installed(build).is_none().then(|| {
+            format!(
+                "\"{}\" isn't on this device. Restoring puts the save where its emulator reads it, so download it first.",
+                self.title_of(build)
+            )
+        })
+    }
+
     /// X on a snapshot: pin it, or unpin one already pinned. A pin keeps a snapshot past its
     /// channel's retention, so it is how a moment worth coming back to is kept.
     pub(super) fn pin_snapshot(&mut self, tile: i64) -> Task<Message> {
@@ -528,8 +595,7 @@ impl App {
             return Task::none();
         };
         if self.saves_focus.level == Level::Channels {
-            self.say("Open a playthrough first: a pin keeps one of its moments.".into());
-            return Task::none();
+            return self.switch_playthrough(tile);
         }
         let Some(Ok(channels)) = self.game_saves.get(&tile) else { return Task::none() };
         let Some(channel) = channels.get(self.saves_focus.channel(channels.channels.len())) else { return Task::none() };
@@ -558,7 +624,12 @@ impl App {
         let build = snapshot.rom_id.unwrap_or(tile);
         let Some(installed) = self.downloads.installed(build).cloned() else { return Task::none() };
         let (client, settings, store) = (self.client.clone(), self.settings.clone(), Settings::config_dir());
-        self.say("Going back to that moment…".into());
+        // Restoring out of the playthrough this device is on is a move to another one, not a step
+        // back through this one's history — so it is not called going back.
+        let moving = self.game_saves.get(&tile).and_then(|loaded| loaded.as_ref().ok()).is_some_and(|loaded| {
+            loaded.on_this_device.as_deref().is_some_and(|on| on != channel_id)
+        });
+        self.say(if moving { "Moving to that playthrough…".into() } else { "Going back to that moment…".to_string() });
         Task::perform(
             async move {
                 // Both read config files and ES-DE's tables: off the UI thread.

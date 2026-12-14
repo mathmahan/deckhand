@@ -228,7 +228,7 @@ pub const DEFAULT_LABEL: &str = "default";
 /// A hardcore channel is a run recorded under RetroAchievements' rules, and an ordinary save pushed
 /// into it is the downgrade RomM refuses, so a sync that chose one would fail every time it ran.
 pub fn pick<'a>(channels: &'a [Channel], last: Option<&str>) -> Option<&'a Channel> {
-    let ours: Vec<&Channel> = channels.iter().filter(|c| c.is_own && !c.is_hardcore).collect();
+    let ours: Vec<&Channel> = channels.iter().filter(|c| takeable(c)).collect();
     if let Some(last) = last
         && let Some(found) = ours.iter().copied().find(|c| c.id == last)
     {
@@ -241,11 +241,40 @@ pub fn pick<'a>(channels: &'a [Channel], last: Option<&str>) -> Option<&'a Chann
         .or_else(|| ours.iter().copied().max_by_key(|c| (c.updated_at.clone(), c.created_at.clone(), c.id.clone())))
 }
 
+/// Whether a sync could take this channel at all: ours, and not a hardcore run.
+///
+/// The two [`pick`] skips, named so that a page offering a playthrough to switch to refuses exactly
+/// what a sync would pass over. A page that offered one of these would point the device at a
+/// channel the next sync walks away from again.
+pub fn takeable(channel: &Channel) -> bool {
+    channel.is_own && !channel.is_hardcore
+}
+
+/// Why this channel is not one to take, in words for the person — None when it is.
+pub fn untakeable_because(channel: &Channel) -> Option<String> {
+    if !channel.is_own {
+        let whose = match channel.owner_username.trim() {
+            "" => "someone else's".to_string(),
+            who => format!("{who}'s"),
+        };
+        return Some(format!("That playthrough is {whose}, so this device can read it but not play on in it."));
+    }
+    if channel.is_hardcore {
+        return Some(
+            "That playthrough is a hardcore run, recorded under RetroAchievements' rules. An ordinary save sent \
+             into one is the downgrade RomM refuses, so this device cannot play on in it."
+                .to_string(),
+        );
+    }
+    None
+}
+
 /// What this device last agreed with one channel — the memory that says which side moved since.
 ///
-/// The slot engine's [`super::index::Entry`] cannot answer this: it remembers a save id, and a
-/// channel's history is a line of snapshots whose content is identified by a digest. Both are kept
-/// while the two engines run side by side.
+/// [`super::index::Entry`], which the engine before this one kept, cannot answer it: that remembers
+/// a save id, where a channel's history is a line of snapshots whose content is named by a digest.
+/// Those entries are still read, to count what this device sent before playthroughs — see
+/// [`super::leftovers`].
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Agreed {
     pub rom_id: i64,
@@ -1792,6 +1821,22 @@ mod tests {
             pick(&[someone_elses, hardcore], Some("c-hardcore")).is_none(),
             "nor is one picked by having been agreed with before"
         );
+    }
+
+    #[test]
+    fn a_playthrough_a_sync_would_pass_over_says_why_rather_than_being_offered() {
+        let ours = channel("c-1", "default", "2026-01-01");
+        assert!(takeable(&ours) && untakeable_because(&ours).is_none());
+
+        let theirs = Channel { is_own: false, owner_username: "ada".into(), ..ours.clone() };
+        assert!(!takeable(&theirs));
+        assert!(untakeable_because(&theirs).unwrap().contains("ada's"), "whose it is, where RomM says");
+        let unnamed = Channel { owner_username: String::new(), ..theirs.clone() };
+        assert!(untakeable_because(&unnamed).unwrap().contains("someone else's"));
+
+        let hardcore = Channel { is_hardcore: true, ..ours.clone() };
+        assert!(!takeable(&hardcore));
+        assert!(untakeable_because(&hardcore).unwrap().contains("hardcore"));
     }
 
     /// A memory with no file behind it: these read the entries, and writing one is not the point.
