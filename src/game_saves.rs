@@ -15,6 +15,8 @@
 //! whichever file is the set's canonical one, and a sibling build has channels of its own. So they
 //! are gathered across the tile's rom and every sibling the library knows.
 
+use std::path::PathBuf;
+
 use crate::app::Direction;
 use crate::config::Connection;
 use crate::romm::RommClient;
@@ -33,11 +35,38 @@ pub struct GameChannels {
     pub device_id: Option<String>,
     /// Games whose channel key RomM would not give — a game with no file to hang a channel off.
     pub without: Vec<i64>,
+    /// The playthrough this device is on, by channel id: the one a sync of this game would take
+    /// now. None where the game has no playthrough of this user's to take.
+    ///
+    /// Read here rather than worked out in the view, which has no store to read the agreement from,
+    /// and taken from [`crate::sync::channels::pick`] itself so that what a page says and what a
+    /// sync does cannot drift apart.
+    pub on_this_device: Option<String>,
 }
 
 impl GameChannels {
     pub fn get(&self, index: usize) -> Option<&Channel> {
         self.channels.get(index)
+    }
+
+    /// The playthrough this device is on, where the game has one.
+    pub fn playthrough(&self) -> Option<&Channel> {
+        let id = self.on_this_device.as_deref()?;
+        self.channels.iter().find(|c| c.id == id)
+    }
+
+    /// What a page says about which playthrough this device is on, or nothing.
+    ///
+    /// Nothing where the game has one playthrough: which it is was never chosen, and a page that
+    /// names it says a word about a choice nobody has made — the count already says there is one.
+    /// Nothing, too, where the playthrough this device would take cannot be named: a game with no
+    /// playthrough of this user's, or one RomM labelled with nothing.
+    pub fn playthrough_to_name(&self) -> Option<&str> {
+        if self.channels.len() < 2 {
+            return None;
+        }
+        let label = self.playthrough()?.label.trim();
+        (!label.is_empty()).then_some(label)
     }
 }
 
@@ -54,11 +83,16 @@ pub struct History {
 /// One request per rom to learn its key, which is what `GET /api/channels` needs and only
 /// `GET /api/roms/{id}` says. That is a handful of requests on a page the person asked for, not a
 /// sweep, so they are made plainly rather than cached.
-pub async fn load(client: RommClient, connection: Connection, roms: Vec<i64>) -> Result<GameChannels, String> {
+///
+/// `store` is where this device's channel agreements are kept, read to say which of the
+/// playthrough's the device is on. Nothing is asked of RomM for that: which playthrough a device
+/// syncs is this device's own, and a page says it with the server down.
+pub async fn load(client: RommClient, connection: Connection, store: PathBuf, roms: Vec<i64>) -> Result<GameChannels, String> {
     let mut channels: Vec<Channel> = Vec::new();
     let mut without = Vec::new();
     let mut failed: Option<String> = None;
-    for rom_id in roms {
+    for rom_id in &roms {
+        let rom_id = *rom_id;
         let key = match client.fetch_rom_detail(&connection, rom_id).await {
             Ok(detail) => detail.channel_key(),
             // One sibling RomM would not describe should not empty the page: remember why and
@@ -86,7 +120,15 @@ pub async fn load(client: RommClient, connection: Connection, roms: Vec<i64>) ->
     channels.sort_by(|a, b| a.id.cmp(&b.id));
     channels.dedup_by(|a, b| a.id == b.id);
     newest_first(&mut channels);
-    Ok(GameChannels { channels, device_id: connection.device_id.clone(), without })
+    let device = connection.device_id.clone();
+    let on_this_device = {
+        let memory = crate::sync::channels::Memory::load(store.join(crate::sync::channels::MEMORY_FILE));
+        // A game's builds key to one channel, so the first of them that has agreed with one answers
+        // for the game.
+        let last = roms.iter().find_map(|rom| memory.channel_of(*rom, device.as_deref()));
+        crate::sync::channels::pick(&channels, last).map(|c| c.id.clone())
+    };
+    Ok(GameChannels { channels, device_id: device, without, on_this_device })
 }
 
 /// Channels by when they last moved, newest first; a channel RomM gave no time for goes last. The
@@ -204,6 +246,31 @@ impl SavesFocus {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn playthrough(id: &str, label: &str) -> Channel {
+        Channel { id: id.into(), label: label.into(), is_own: true, ..Default::default() }
+    }
+
+    fn game_on(channels: Vec<Channel>, on: Option<&str>) -> GameChannels {
+        GameChannels { channels, on_this_device: on.map(str::to_string), ..Default::default() }
+    }
+
+    #[test]
+    fn a_page_names_the_playthrough_it_is_on_once_a_game_has_more_than_one() {
+        let two = vec![playthrough("c-1", "default"), playthrough("c-2", "Second run")];
+        assert_eq!(game_on(two.clone(), Some("c-2")).playthrough_to_name(), Some("Second run"));
+        assert_eq!(game_on(two.clone(), Some("c-1")).playthrough_to_name(), Some("default"));
+
+        // One playthrough is not a choice, and the stats strip has already counted it.
+        assert_eq!(game_on(vec![playthrough("c-1", "default")], Some("c-1")).playthrough_to_name(), None);
+        assert_eq!(game_on(Vec::new(), None).playthrough_to_name(), None);
+
+        // Nothing this device is on, or nothing RomM named it: say nothing rather than guess at the
+        // one a sync would take.
+        assert_eq!(game_on(two.clone(), None).playthrough_to_name(), None);
+        assert_eq!(game_on(two.clone(), Some("c-gone")).playthrough_to_name(), None, "a channel the page does not hold");
+        assert_eq!(game_on(vec![playthrough("c-1", "  "), playthrough("c-2", "x")], Some("c-1")).playthrough_to_name(), None);
+    }
 
     fn channel(id: &str, label: &str, updated: Option<&str>) -> Channel {
         let mut value = serde_json::json!({ "id": id, "label": label });

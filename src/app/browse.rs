@@ -188,7 +188,7 @@ impl App {
         rom_ids.dedup();
         let client = self.client.clone();
         Task::perform(
-            async move { crate::game_saves::load(client, connection, rom_ids).await },
+            async move { crate::game_saves::load(client, connection, Settings::config_dir(), rom_ids).await },
             move |result| Message::SavesLoaded(rom_id, result.map(Arc::new)),
         )
     }

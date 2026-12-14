@@ -392,6 +392,28 @@ impl Memory {
         self.write()
     }
 
+    /// The channel a game's saves were last agreed with here, where they agree on one.
+    ///
+    /// What [`pick`] is given for a game someone is only looking at. A sync reaches an agreement
+    /// through a save's own path and has the path in hand; a page has the game and nothing else, so
+    /// the agreements are read by the rom they name.
+    ///
+    /// A game with several saves has an agreement each, and they name one channel, since a
+    /// playthrough holds one save. Two that disagree are a game caught mid-move between
+    /// playthroughs: that names nothing rather than one of them, and [`pick`] falls back to the
+    /// order it would use for a game this device has never synced.
+    pub fn channel_of(&self, rom_id: i64, device: Option<&str>) -> Option<&str> {
+        let mut found: Option<&str> = None;
+        for agreed in self.entries.values() {
+            let Some(channel) = agreed.channel_for(rom_id, None, device) else { continue };
+            match found {
+                Some(seen) if seen != channel => return None,
+                _ => found = Some(channel),
+            }
+        }
+        found
+    }
+
     fn write(&self) -> std::io::Result<()> {
         let json = serde_json::to_vec_pretty(&self.entries).map_err(std::io::Error::other)?;
         super::write_atomic(&self.file, &json)
@@ -1770,6 +1792,41 @@ mod tests {
             pick(&[someone_elses, hardcore], Some("c-hardcore")).is_none(),
             "nor is one picked by having been agreed with before"
         );
+    }
+
+    /// A memory with no file behind it: these read the entries, and writing one is not the point.
+    fn remembering(entries: &[(&str, Agreed)]) -> Memory {
+        Memory {
+            file: PathBuf::new(),
+            entries: entries.iter().map(|(save, agreed)| ((*save).to_string(), agreed.clone())).collect(),
+        }
+    }
+
+    fn agreed_with(rom_id: i64, channel_id: &str) -> Agreed {
+        Agreed { rom_id, channel_id: channel_id.into(), device: Some("deck".into()), ..Default::default() }
+    }
+
+    #[test]
+    fn a_games_saves_name_the_playthrough_they_agreed_with_and_disagreeing_ones_name_none() {
+        let two_saves = remembering(&[
+            ("card1.mcd", agreed_with(7, "c-run")),
+            ("card2.mcd", agreed_with(7, "c-run")),
+            ("other.srm", agreed_with(9, "c-other")),
+        ]);
+        assert_eq!(two_saves.channel_of(7, Some("deck")), Some("c-run"), "both of the game's saves agreed with it");
+        assert_eq!(two_saves.channel_of(9, Some("deck")), Some("c-other"), "another game's agreement is its own");
+        assert_eq!(two_saves.channel_of(11, Some("deck")), None, "a game with no agreement here names none");
+
+        // Mid-move between playthroughs: naming either would be a guess, and `pick` has an order of
+        // its own for a game that has not settled on one.
+        let halfway = remembering(&[("card1.mcd", agreed_with(7, "c-run")), ("card2.mcd", agreed_with(7, "c-second"))]);
+        assert_eq!(halfway.channel_of(7, Some("deck")), None);
+
+        // Another device's agreement is not this one's. An agreement from before device ids were
+        // kept is not held against it, as `is_about` has it.
+        assert_eq!(two_saves.channel_of(7, Some("other-deck")), None);
+        let old = remembering(&[("card1.mcd", Agreed { device: None, ..agreed_with(7, "c-run") })]);
+        assert_eq!(old.channel_of(7, Some("deck")), Some("c-run"));
     }
 
     fn agreed(hash: &str, snapshot_id: i64) -> Agreed {

@@ -334,6 +334,13 @@ fn facts<'a>(ctx: &DetailContext<'a>) -> Element<'a, Message> {
     {
         what = what.push(crate::ui::home::tag(words, false));
     }
+    // Which playthrough a sync of this game would take, where that is worth saying — see
+    // [`crate::game_saves::GameChannels::playthrough_to_name`]. Filled, because it is this device's
+    // own standing, like the eyebrow's: a playthrough is taken per device, and another device may
+    // be on another.
+    if let Some(label) = ctx.saves.and_then(|saves| saves.playthrough_to_name()) {
+        what = what.push(crate::ui::home::tag(format!("Playthrough: {label}"), true));
+    }
 
     column![
         eyebrow(ctx),

@@ -561,7 +561,12 @@ mod render {
         history.extend(snapshots[1..].iter().cloned());
         app.game_saves.insert(
             game.rom_id,
-            Ok(Arc::new(GameChannels { channels, device_id: Some("deck".into()), without: Vec::new() })),
+            Ok(Arc::new(GameChannels {
+                channels,
+                device_id: Some("deck".into()),
+                on_this_device: Some(CHANNEL.to_string()),
+                ..Default::default()
+            })),
         );
         app.channel_history.insert(CHANNEL.to_string(), Ok(Arc::new(History { snapshots: history, more: false })));
         (app, game)
@@ -1908,7 +1913,12 @@ fn a_games_channels(rom_id: i64, channel_id: &str, moments: &[i64]) -> (crate::g
     .unwrap();
     channel.current = snapshots.first().cloned();
     (
-        crate::game_saves::GameChannels { channels: vec![channel], device_id: Some("deck".into()), without: Vec::new() },
+        crate::game_saves::GameChannels {
+            on_this_device: Some(channel.id.clone()),
+            channels: vec![channel],
+            device_id: Some("deck".into()),
+            ..Default::default()
+        },
         crate::game_saves::History { snapshots, more: false },
     )
 }
