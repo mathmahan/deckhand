@@ -353,6 +353,9 @@ impl Standing<'_> {
     pub fn plan(&self) -> Plan {
         match (self.mine, self.current) {
             (None, None) => Plan::Nothing,
+            // This device took that snapshot, and what it holds is no save here — a card fresh from
+            // the console's formatter, a cartridge no game wrote. Taking it again would say no more.
+            (None, Some(current)) if self.agreed.is_some_and(|a| a.snapshot_id == current.id && a.hash.is_empty()) => Plan::InSync,
             // RomM holds a playthrough this device has no save for: the first pull.
             (None, Some(_)) => Plan::Pull,
             // An empty channel, which the first push seeds.
@@ -409,6 +412,13 @@ impl Memory {
     /// The agreement recorded for `save`, whichever channel and server it was with.
     pub fn get(&self, save: &Path) -> Option<&Agreed> {
         self.entries.get(&memory_key(save))
+    }
+
+    /// The agreement recorded for `thread`'s save, under its key or, where there is none yet, under
+    /// the one it had before.
+    pub fn of(&self, thread: &Thread) -> Option<&Agreed> {
+        self.get(&thread.key())
+            .or_else(|| self.get(&thread.former_key()?).filter(|agreed| agreed.rom_id == thread.rom_id))
     }
 
     /// Record `agreed` for `save` and write the memory through — after every change, so a run cut
@@ -940,7 +950,7 @@ impl Engine<'_> {
         };
         let remembered = self
             .memory
-            .get(&thread.key())
+            .of(thread)
             .and_then(|a| a.channel_for(rom_id, thread.stamp.as_ref(), self.device.as_deref()))
             .map(str::to_string);
         let Some(mut channel) = pick(&channels, remembered.as_deref()).cloned() else {
@@ -970,7 +980,7 @@ impl Engine<'_> {
 
         let agreed = self
             .memory
-            .get(&thread.key())
+            .of(thread)
             .filter(|a| a.is_about(rom_id, thread.stamp.as_ref(), self.device.as_deref(), &channel.id))
             .cloned()
             .or_else(|| self.carried_over(thread, rom_id, &channel.id));
@@ -985,7 +995,12 @@ impl Engine<'_> {
 
         let standing = Standing {
             mine: mine.as_ref().map(|(_, content)| content),
-            hash: local.as_ref().map(|packed| packed.hash.as_str()),
+            // The agreement's own hash where that is still this save, in a form it no longer goes up
+            // in: a new version of sigil that packs it another way is not progress made here.
+            hash: local.as_ref().map(|packed| match &agreed {
+                Some(a) if packed.is(&a.hash) => a.hash.as_str(),
+                _ => packed.hash.as_str(),
+            }),
             bank: &held,
             agreed: agreed.as_ref(),
             current: current.as_ref(),
@@ -1113,9 +1128,8 @@ impl Engine<'_> {
 
     /// The manifest for pushing what is here, aimed as `aim` says — see [`Aim`].
     fn manifest(&self, thread: &Thread, key: ChannelKey, aim: Aim<'_>, packed: &super::units::Packed) -> Manifest {
-        let shape = thread.shape(&packed.bytes);
         let mut manifest = Manifest {
-            save: Some(Some(SaveEntry::by_hash(packed.hash.clone(), shape, packed.format))),
+            save: Some(Some(SaveEntry::by_hash(packed.hash.clone(), packed.shape, packed.format))),
             emulator: Some(thread.emulator.clone()),
             ..Manifest::default()
         };
@@ -1194,7 +1208,7 @@ impl Engine<'_> {
     /// settlement it is rather than as an ordinary push.
     async fn push(&mut self, thread: &Thread, key: ChannelKey, aim: Aim<'_>, packed: &super::units::Packed, settling: bool) {
         let (rom_id, name) = (thread.rom_id, thread.name.clone());
-        let shape = thread.shape(&packed.bytes);
+        let shape = packed.shape;
         let manifest = self.manifest(thread, key, aim, packed);
         // RomM checks the shape against the bytes and refuses a push where they disagree. Checking
         // here costs nothing and saves sending the save to be told so.
@@ -1210,7 +1224,7 @@ impl Engine<'_> {
         }
 
         let (client, conn) = (self.client, self.conn);
-        let mut parts = vec![Part::save(name.clone(), packed.bytes.clone())];
+        let mut parts = vec![Part::save(packed.name.clone().unwrap_or_else(|| name.clone()), packed.bytes.clone())];
         parts.extend(self.state_parts());
         match offer(&parts, |carried| client.push_snapshot(conn, &manifest, carried)).await {
             Ok(PushedSnapshot::Created(snapshot)) => {
@@ -1331,7 +1345,7 @@ impl Engine<'_> {
         let aim = Aim::Channel { id: channel_id, expecting: Some(current.id) };
         let manifest = self.manifest(thread, key, aim, packed);
         let (client, conn) = (self.client, self.conn);
-        let mut parts = vec![Part::save(name.clone(), packed.bytes.clone())];
+        let mut parts = vec![Part::save(packed.name.clone().unwrap_or_else(|| name.clone()), packed.bytes.clone())];
         parts.extend(self.state_parts());
         match offer(&parts, |carried| client.push_snapshot(conn, &manifest, carried)).await {
             Ok(PushedSnapshot::Created(snapshot)) => {
@@ -1512,7 +1526,7 @@ impl Engine<'_> {
         };
         // Asked once a game, not once a playthrough: what this device does with slots the channel
         // has not is the player's standing answer, and starting over is no reason to ask again.
-        let asked_before = self.memory.get(&thread.key()).and_then(|a| a.shares_new_slots);
+        let asked_before = self.memory.of(thread).and_then(|a| a.shares_new_slots);
         let agreed = Agreed {
             rom_id,
             channel_id: channel.id.clone(),
@@ -1602,7 +1616,7 @@ impl Engine<'_> {
         // nothing of this device's is at stake and there is nothing to ask. Only a conflict pays
         // for the history that answers it — a device that has simply not caught up is the common
         // way to reach here, and a question it cannot answer is worse than a request.
-        if self.is_behind(&channel.id, &packed.hash).await {
+        if self.is_behind(&channel.id, packed).await {
             self.report.notes.push(format!("{name}: this device was behind the playthrough, not away from it"));
             return self.pull(thread, key, &channel.id, current, None).await;
         }
@@ -1617,16 +1631,16 @@ impl Engine<'_> {
         }
     }
 
-    /// Whether `hash` is the save of a moment this channel already holds — this device is behind
+    /// Whether `packed` is the save of a moment this channel already holds — this device is behind
     /// the playthrough rather than off on a line of its own.
     ///
     /// One page of history, the newest [`crate::game_saves::HISTORY_PAGE`] moments. A copy older
     /// than that is treated as a conflict, which errs towards asking rather than overwriting.
     /// Failing to read the history is read the same way, for the same reason.
-    async fn is_behind(&mut self, channel_id: &str, hash: &str) -> bool {
+    async fn is_behind(&mut self, channel_id: &str, packed: &super::units::Packed) -> bool {
         let page = crate::game_saves::HISTORY_PAGE;
         match self.client.fetch_snapshots(self.conn, channel_id, page, None, None).await {
-            Ok(history) => history.iter().any(|snap| snap.save.as_ref().and_then(|s| s.content_hash.as_deref()) == Some(hash)),
+            Ok(history) => history.iter().filter_map(|snap| snap.save.as_ref()?.content_hash.as_deref()).any(|hash| packed.is(hash)),
             Err(e) => {
                 self.report.notes.push(format!("the playthrough's history could not be read ({})", describe(&e)));
                 false

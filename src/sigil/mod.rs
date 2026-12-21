@@ -12,11 +12,11 @@
 //! own here — the root is listed, and files opened, written and removed, by this side, through
 //! callbacks that refuse any path leaving the save root.
 //!
-//! Sigil *syncs* some systems — PlayStation, the Nintendo consoles with ids, Saturn, Dreamcast —
-//! building and unpacking their units itself. The rest it only *locates*: it names a game's files,
-//! and the client packs them by the unit's shape, one file as it is or a zip of them, as its docs
-//! lay out. [`Request::collect`] and [`Request::restore`] do that here when sigil declines, so every
-//! system goes through the same two calls.
+//! Sigil *syncs* some systems — PlayStation, the Nintendo consoles with ids, Saturn, Dreamcast, the
+//! Game Boys, N64, DS and Sega's cartridges — building and unpacking their units itself. The rest it
+//! only *locates*: it names a game's files, and the client packs them by the unit's shape, one file
+//! as it is or a zip of them, as its docs lay out. [`Request::collect`] and [`Request::restore`] do
+//! that here when sigil has no sync for a system, so every system goes through the same two calls.
 //!
 //! Every call is synchronous and does file I/O: call from a blocking context.
 
@@ -200,6 +200,8 @@ pub fn platform_of(system: &str) -> Option<&'static str> {
         "psvita" => "psvita",
         "gb" => "gb",
         "gbc" => "gbc",
+        "gba" => "gba",
+        "nds" => "nds",
         "snes" | "sfc" | "snesna" => "snes",
         "n64" => "n64",
         "gc" => "gamecube",
@@ -210,6 +212,10 @@ pub fn platform_of(system: &str) -> Option<&'static str> {
         "dreamcast" => "dreamcast",
         "saturn" | "saturnjp" => "saturn",
         "segacd" | "megacd" | "megacdjp" => "segacd",
+        "genesis" | "megadrive" | "megadrivejp" => "genesis",
+        "sega32" | "sega32x" | "sega32xjp" | "sega32xna" => "32x",
+        "mastersystem" | "mark3" => "sms",
+        "gamegear" => "gamegear",
         "fds" => "fds",
         "xbox" => "xbox",
         "xbox360" => "xbox360",
@@ -270,8 +276,12 @@ pub struct Resolved {
 #[derive(Debug, Clone)]
 pub struct Collected {
     /// The name the unit travels under. Not always [`Resolved::artifact`]: an N64 game's `.srm`
-    /// resolves as itself, and is collected as a zip of its save types.
+    /// resolves as itself, and is collected as a zip of its save types — or, holding only one, as
+    /// that one under its own name, `eeprom`.
     pub artifact: String,
+    /// How the unit holds the saves, which is what its bytes are: not always [`Resolved::shape`],
+    /// for the same reason. [`Shape::None`] with no unit.
+    pub shape: Shape,
     /// The unit, or None when the game has no saves here.
     pub data: Option<Vec<u8>>,
     /// RomM's `content_hash` of the unit.
@@ -330,6 +340,8 @@ struct Prepared {
     _game_id_text: Vec<CString>,
     game_ids: Vec<*const c_char>,
     open: Box<PathBuf>,
+    /// What a restore cut short left among the listed files — see [`listing`].
+    leftovers: Vec<PathBuf>,
 }
 
 impl Prepared {
@@ -338,7 +350,8 @@ impl Prepared {
         let option_text: Vec<(CString, CString)> =
             request.options.iter().map(|(k, v)| Ok((cstring(k)?, cstring(v)?))).collect::<Result<_, Error>>()?;
         let options = option_text.iter().map(|(k, v)| ffi::sigil_save_option { key: k.as_ptr(), value: v.as_ptr() }).collect();
-        let listing_text: Vec<CString> = listing(&request.root, &request.layout).iter().filter_map(|p| CString::new(p.as_str()).ok()).collect();
+        let Listing { paths, leftovers } = listing(&request.root, &request.layout);
+        let listing_text: Vec<CString> = paths.iter().filter_map(|p| CString::new(p.as_str()).ok()).collect();
         let listing = listing_text.iter().map(|p| p.as_ptr()).collect();
         let game_id_text: Vec<CString> = request.game_ids.iter().filter(|id| !id.is_empty()).filter_map(|id| CString::new(id.as_str()).ok()).collect();
         let game_ids = game_id_text.iter().map(|id| id.as_ptr()).collect();
@@ -356,6 +369,7 @@ impl Prepared {
             _game_id_text: game_id_text,
             game_ids,
             open: Box::new(request.root.clone()),
+            leftovers,
         })
     }
 
@@ -375,35 +389,54 @@ impl Prepared {
             open_ctx: (&*self.open as *const PathBuf).cast_mut().cast::<c_void>(),
             root_path: self.root.as_ptr(),
             profile: self.profile.as_ref().map_or(std::ptr::null(), |p| p.as_ptr()),
+            // For standalone mupen64plus, which this app does not sync.
+            n64_goodname: std::ptr::null(),
         }
     }
 
-    fn sync_request(&self, state: Option<&[u8]>, writer: Option<&mut Writer>) -> ffi::sigil_sync_request {
-        let (write, remove, ctx): (ffi::sigil_save_write_fn, ffi::sigil_save_remove_fn, *mut c_void) = match writer {
-            Some(writer) => (Some(write_member), Some(remove_member), (writer as *mut Writer).cast::<c_void>()),
-            None => (None, None, std::ptr::null_mut()),
-        };
+    /// The request for a collect, which writes nothing.
+    fn sync_request(&self, state: Option<&[u8]>) -> ffi::sigil_sync_request {
         ffi::sigil_sync_request {
-            struct_version: ffi::SIGIL_SYNC_REQUEST_V1,
+            struct_version: ffi::SIGIL_SYNC_REQUEST_V5,
             save: self.save_request(),
             game_ids: if self.game_ids.is_empty() { std::ptr::null() } else { self.game_ids.as_ptr() },
             game_id_count: self.game_ids.len(),
-            // The game runs outside this app's hands — RetroDECK's, ES-DE's — so a shared volume is
-            // never swapped for one holding only this game's saves.
-            mode: ffi::SIGIL_SYNC_UNMANAGED,
             state: state.map_or(std::ptr::null(), <[u8]>::as_ptr),
             state_len: state.map_or(0, <[u8]>::len),
             // What to keep is this app's decision, made against RomM before anything is restored —
             // see `sync::channels` — so sigil's own check is not a second veto.
             overwrite_local: 1,
-            write,
-            write_ctx: ctx,
+            write: None,
+            write_ctx: std::ptr::null_mut(),
             claimed: std::ptr::null(),
             claimed_count: 0,
-            remove,
+            remove: None,
             companions: std::ptr::null(),
             companion_count: 0,
             repair: 0,
+            // Only an Xbox drive image is written in part, and none is synced here.
+            write_at: None,
+            write_from: None,
+            unit_name: std::ptr::null(),
+            rename: None,
+            make_dir: None,
+        }
+    }
+
+    /// The request for a restore through `writer`, of a unit RomM stores as `stored_as`.
+    ///
+    /// With `rename` given, sigil writes every file beside the one it is for and moves them over
+    /// only once each has been read back whole: a restore that fails before then has changed
+    /// nothing, where a set of files written one after another could be left half new.
+    fn restore_request(&self, writer: &mut Writer, stored_as: Option<&CStr>) -> ffi::sigil_sync_request {
+        ffi::sigil_sync_request {
+            write: Some(write_member),
+            write_ctx: (writer as *mut Writer).cast::<c_void>(),
+            remove: Some(remove_member),
+            rename: Some(rename_member),
+            make_dir: Some(make_member_dir),
+            unit_name: stored_as.map_or(std::ptr::null(), CStr::as_ptr),
+            ..self.sync_request(None)
         }
     }
 }
@@ -439,46 +472,90 @@ impl Request {
     }
 
     /// The game's saves as the unit that travels to RomM. `state` is what the last call handed back.
+    ///
+    /// A cartridge's save of nothing but 0xFF is no save: it is how a chip no game has written
+    /// reads, which some cores put in a file as soon as the game starts.
     pub fn collect(&self, state: Option<&[u8]>) -> Result<Collected, Error> {
         let prepared = Prepared::new(self)?;
-        let request = prepared.sync_request(state, None);
+        let request = prepared.sync_request(state);
         let mut out: *mut ffi::sigil_sync_result = std::ptr::null_mut();
         // SAFETY: the request points into `prepared` and `state`, which outlive the call.
         let rc = unsafe { ffi::sigil_collect(&request, &mut out) };
-        let result = Outcome::take(rc, out);
+        let result = Outcome::take(out);
+        // Either sigil has no sync for the system, or it has and does not know this file for one of
+        // its saves. The file goes up as the emulator's own both ways: a copy no other emulator can
+        // take is worth more than none.
         if rc == ffi::SIGIL_ERR_UNSUPPORTED_FORMAT {
             return self.pack_located();
         }
         // No saves at all is an empty unit, not a failure: a game never played here.
         if rc == ffi::SIGIL_ERR_NOT_FOUND {
-            return Ok(Collected { artifact: result.artifact, data: None, content_hash: String::new(), located: false });
+            return Ok(Collected { artifact: result.artifact, shape: Shape::None, data: None, content_hash: String::new(), located: false });
         }
         if rc != ffi::SIGIL_OK {
             return Err(Error::new(rc, Some(result.problem)));
         }
-        Ok(Collected { artifact: result.artifact, data: result.data, content_hash: result.content_hash, located: false })
+        let shape = if result.data.is_some() { result.shape } else { Shape::None };
+        Ok(Collected { artifact: result.artifact, shape, data: result.data, content_hash: result.content_hash, located: false })
     }
 
     /// Put `unit` — RomM's — in place of the game's saves here, writing only this game's files and
-    /// only under the save root.
-    pub fn restore(&self, unit: &[u8], state: Option<&[u8]>) -> Result<Restored, Error> {
+    /// only under the save root: all of them, or on a failure none.
+    ///
+    /// `stored_as` is the file name RomM keeps it under, which says what the bytes of a unit of one
+    /// file cannot: which controller pak or memory unit it was, and for an N64 `.sra` that its words
+    /// are in the order emulators keep them in rather than the cartridge's.
+    pub fn restore(&self, unit: &[u8], stored_as: Option<&str>) -> Result<Restored, Error> {
         let prepared = Prepared::new(self)?;
+        for left in &prepared.leftovers {
+            let _ = fs::remove_file(left);
+        }
+        let name = stored_as.and_then(|name| CString::new(name).ok());
         let mut writer = Writer { root: self.root.clone(), written: Vec::new(), removed: Vec::new(), error: None };
-        let request = prepared.sync_request(state, Some(&mut writer));
+        let request = prepared.restore_request(&mut writer, name.as_deref());
         let mut out: *mut ffi::sigil_sync_result = std::ptr::null_mut();
-        // SAFETY: the request points into `prepared`, `state` and `writer`, which outlive the call.
+        // SAFETY: the request points into `prepared`, `name` and `writer`, which outlive the call.
         let rc = unsafe { ffi::sigil_restore(&request, unit.as_ptr(), unit.len(), &mut out) };
-        let result = Outcome::take(rc, out);
-        if rc == ffi::SIGIL_ERR_UNSUPPORTED_FORMAT && writer.written.is_empty() && writer.removed.is_empty() {
+        let result = Outcome::take(out);
+        if rc == ffi::SIGIL_ERR_UNSUPPORTED_FORMAT
+            && writer.written.is_empty()
+            && writer.removed.is_empty()
+            && (!self.is_synced() || stored_as.is_some_and(|name| self.keeps_its_like(unit, name)))
+        {
             return self.unpack_located(unit);
         }
-        if let Some(error) = writer.error {
-            return Err(Error { code: rc, message: error, problem: None });
+        if rc == ffi::SIGIL_OK {
+            return Ok(Restored { written: writer.written, removed: writer.removed });
         }
-        if rc != ffi::SIGIL_OK {
-            return Err(Error::new(rc, Some(result.problem)));
-        }
-        Ok(Restored { written: writer.written, removed: writer.removed })
+        Err(match writer.error {
+            Some(message) => Error { code: rc, message, problem: None },
+            None => Error::new(rc, Some(result.problem)),
+        })
+    }
+
+    /// Whether sigil syncs this game's system, rather than only locating its files.
+    ///
+    /// It answers "unsupported" for the one and for a unit it cannot read alike, so it is asked about
+    /// a folder with nothing in it, where only the first is left to say.
+    fn is_synced(&self) -> bool {
+        let Ok(prepared) = Prepared::new(self) else { return false };
+        let mut request = prepared.sync_request(None);
+        request.save.listing_count = 0;
+        let mut out: *mut ffi::sigil_sync_result = std::ptr::null_mut();
+        // SAFETY: the request points into `prepared`, which outlives the call, and lists no file.
+        let rc = unsafe { ffi::sigil_collect(&request, &mut out) };
+        Outcome::take(out);
+        rc != ffi::SIGIL_ERR_UNSUPPORTED_FORMAT
+    }
+
+    /// Whether `unit`, stored as `name`, is a file of the very kind the emulator keeps here — which
+    /// is how [`Request::collect`] sends one sigil does not know for a save, and so what it may be
+    /// put back as when sigil does not know it coming down either.
+    fn keeps_its_like(&self, unit: &[u8], name: &str) -> bool {
+        let kind = |p: &Path| p.extension().map(|e| e.to_ascii_lowercase());
+        let Ok(resolved) = self.resolve() else { return false };
+        let Some(here) = resolved.members.first().or(resolved.expected.first()) else { return false };
+        crate::sync::hash::zip_entries(unit).is_none() && kind(Path::new(name)).is_some_and(|k| Some(k) == kind(&here.path))
     }
 }
 
@@ -488,7 +565,7 @@ impl Request {
     fn pack_located(&self) -> Result<Collected, Error> {
         let resolved = self.resolve()?;
         if resolved.members.is_empty() {
-            return Ok(Collected { artifact: resolved.artifact, data: None, content_hash: String::new(), located: true });
+            return Ok(Collected { artifact: resolved.artifact, shape: Shape::None, data: None, content_hash: String::new(), located: true });
         }
         let io = |e: std::io::Error, path: &Path| Error { code: -2, message: format!("can't read {}: {e}", path.display()), problem: None };
         let data = match resolved.shape {
@@ -505,7 +582,7 @@ impl Request {
             }
         };
         let content_hash = crate::sync::hash::of_upload(&data);
-        Ok(Collected { artifact: resolved.artifact, data: Some(data), content_hash, located: true })
+        Ok(Collected { artifact: resolved.artifact, shape: resolved.shape, data: Some(data), content_hash, located: true })
     }
 
     /// [`Request::restore`] for a system sigil only locates: each file of `unit` written where the
@@ -566,21 +643,23 @@ fn zip_of(set: &[(String, Vec<u8>)]) -> zip::result::ZipResult<Vec<u8>> {
 /// A sync result, copied out of sigil's memory and freed.
 struct Outcome {
     artifact: String,
+    shape: Shape,
     data: Option<Vec<u8>>,
     content_hash: String,
     problem: String,
 }
 
 impl Outcome {
-    fn take(_rc: c_int, out: *mut ffi::sigil_sync_result) -> Outcome {
+    fn take(out: *mut ffi::sigil_sync_result) -> Outcome {
         if out.is_null() {
-            return Outcome { artifact: String::new(), data: None, content_hash: String::new(), problem: String::new() };
+            return Outcome { artifact: String::new(), shape: Shape::None, data: None, content_hash: String::new(), problem: String::new() };
         }
         // SAFETY: a result sigil allocated; its arrays are of the lengths it gives.
         let outcome = unsafe {
             let r = &*out;
             Outcome {
                 artifact: text(&r.artifact),
+                shape: Shape::from_c(r.shape),
                 data: (!r.data.is_null()).then(|| slice(r.data, r.len).to_vec()),
                 content_hash: text(&r.content_hash),
                 problem: text(&r.problem),
@@ -597,7 +676,35 @@ struct Writer {
     root: PathBuf,
     written: Vec<PathBuf>,
     removed: Vec<PathBuf>,
+    /// The first thing that went wrong: what a restore says when it takes back what it had staged
+    /// comes after.
     error: Option<String>,
+}
+
+impl Writer {
+    /// `relative` under the root, or the refusal of a path that leaves it.
+    fn place(&mut self, relative: &str) -> Option<PathBuf> {
+        let path = inside(&self.root, relative);
+        if path.is_none() {
+            self.fail(format!("{relative} is outside the save folder"));
+        }
+        path
+    }
+
+    fn fail(&mut self, why: String) -> c_int {
+        self.error.get_or_insert(why);
+        -1
+    }
+}
+
+/// Whether `path` is one of sigil's working files — what a restore writes beside a save before
+/// moving it over, so never a save itself.
+fn is_staged(path: &Path) -> bool {
+    path.file_name().is_some_and(|n| is_sigils_own(&n.to_string_lossy()))
+}
+
+fn is_sigils_own(name: &str) -> bool {
+    name.starts_with(".sigil-") && name.ends_with(".tmp")
 }
 
 /// `relative` under `root`, when it stays there: no root, no drive, no `..`.
@@ -620,92 +727,137 @@ unsafe extern "C" fn open_member(ctx: *mut c_void, relative: *const c_char) -> *
 unsafe extern "C" fn write_member(ctx: *mut c_void, relative: *const c_char, data: *const u8, len: usize) -> c_int {
     // SAFETY: `ctx` is the restore's writer, alive and not otherwise borrowed during the call.
     let (writer, relative) = unsafe { (&mut *ctx.cast::<Writer>(), text_at(relative)) };
-    let Some(path) = inside(&writer.root, &relative) else {
-        writer.error = Some(format!("{relative} would land outside the save folder"));
-        return -1;
-    };
+    let Some(path) = writer.place(&relative) else { return -1 };
     // SAFETY: `len` bytes sigil holds for the call.
     let bytes = unsafe { slice(data, len) };
-    match crate::sync::write_atomic(&path, bytes) {
-        Ok(()) => {
-            writer.written.push(path);
-            0
-        }
-        Err(e) => {
-            writer.error = Some(format!("can't write {}: {e}", path.display()));
-            -1
-        }
+    if let Err(e) = crate::sync::write_atomic(&path, bytes) {
+        return writer.fail(format!("can't write {}: {e}", path.display()));
+    }
+    if !is_staged(&path) {
+        writer.written.push(path);
+    }
+    0
+}
+
+unsafe extern "C" fn rename_member(ctx: *mut c_void, from: *const c_char, to: *const c_char) -> c_int {
+    // SAFETY: as `write_member`.
+    let (writer, from, to) = unsafe { (&mut *ctx.cast::<Writer>(), text_at(from), text_at(to)) };
+    let (Some(from), Some(to)) = (writer.place(&from), writer.place(&to)) else { return -1 };
+    if let Err(e) = crate::sync::move_over(&from, &to) {
+        return writer.fail(format!("can't write {}: {e}", to.display()));
+    }
+    writer.written.push(to);
+    0
+}
+
+unsafe extern "C" fn make_member_dir(ctx: *mut c_void, relative: *const c_char) -> c_int {
+    // SAFETY: as `write_member`.
+    let (writer, relative) = unsafe { (&mut *ctx.cast::<Writer>(), text_at(relative)) };
+    let Some(path) = writer.place(&relative) else { return -1 };
+    match fs::create_dir_all(&path) {
+        Ok(()) => 0,
+        Err(e) => writer.fail(format!("can't make {}: {e}", path.display())),
     }
 }
 
 unsafe extern "C" fn remove_member(ctx: *mut c_void, relative: *const c_char) -> c_int {
     // SAFETY: as `write_member`.
     let (writer, relative) = unsafe { (&mut *ctx.cast::<Writer>(), text_at(relative)) };
-    let Some(path) = inside(&writer.root, &relative) else {
-        writer.error = Some(format!("{relative} is outside the save folder"));
-        return -1;
-    };
+    let Some(path) = writer.place(&relative) else { return -1 };
     // A path ending in `/` is a folder sigil emptied first: a dropped PCSX2 save folder.
     let gone = if relative.ends_with('/') { fs::remove_dir(&path) } else { fs::remove_file(&path) };
     match gone {
         Ok(()) => {
-            writer.removed.push(path);
+            if !is_staged(&path) {
+                writer.removed.push(path);
+            }
             0
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
-        Err(e) => {
-            writer.error = Some(format!("can't remove {}: {e}", path.display()));
-            -1
-        }
+        Err(e) => writer.fail(format!("can't remove {}: {e}", path.display())),
     }
 }
 
-/// The files sigil needs to see under `root` for `layout`, relative and `/`-separated: those
-/// straight in the root, and everything under the subfolders the layout writes into. Nothing else is
-/// walked — an emulator's own folder holds caches and textures that are no save's.
+/// What is under a save root, as [`listing`] reads it.
+#[derive(Debug, Default)]
+struct Listing {
+    /// Relative and `/`-separated. One ending in `/` is a folder with nothing in it.
+    paths: Vec<String>,
+    /// Working files a restore that was cut short — the app killed, the battery flat — left behind.
+    leftovers: Vec<PathBuf>,
+}
+
+/// The files sigil needs to see under `root` for `layout`: those straight in the root, and
+/// everything under the subfolders the layout writes into. Nothing else is walked — an emulator's own
+/// folder holds caches and textures that are no save's.
 ///
 /// This app's own working files are left out, and so is a file syncer's conflict copy: either would
 /// read as one of the game's saves.
-fn listing(root: &Path, layout: &str) -> Vec<String> {
-    let mut out = Vec::new();
+///
+/// On a layout of save folders an empty folder is named too, since a game can want one there: some
+/// 3DS games will not load a save whose empty folder went missing on the way.
+fn listing(root: &Path, layout: &str) -> Listing {
+    let mut out = Listing::default();
     for entry in fs::read_dir(root).into_iter().flatten().flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        if ours(&name) && entry.path().is_file() {
-            out.push(name);
+        if is_sigils_own(&name) {
+            out.leftovers.push(entry.path());
+        } else if ours(&name) && entry.path().is_file() {
+            out.paths.push(name);
         }
     }
+    let empty_folders = keeps_folders(layout);
     for sub in subdirs(layout) {
-        walk(&root.join(&sub), &sub, &mut out, 0);
+        walk(&root.join(&sub), &sub, &mut out, empty_folders, 0);
     }
-    out.sort();
-    out.dedup();
+    out.paths.sort();
+    out.paths.dedup();
     out
 }
 
-fn walk(dir: &Path, relative: &str, out: &mut Vec<String>, depth: usize) {
+/// Add everything under `dir` to `out`, answering whether it was read and there is nothing in it.
+fn walk(dir: &Path, relative: &str, out: &mut Listing, empty_folders: bool, depth: usize) -> bool {
     // Links are followed — RetroDECK links its emulators' save folders into its own tree — so a
     // loop is cut off rather than walked forever.
     if depth > 12 {
-        return;
+        return false;
     }
-    for entry in fs::read_dir(dir).into_iter().flatten().flatten() {
+    let Ok(entries) = fs::read_dir(dir) else { return false };
+    let mut empty = true;
+    for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
+        let path = entry.path();
+        if is_sigils_own(&name) {
+            out.leftovers.push(path);
+            continue;
+        }
         if !ours(&name) {
             continue;
         }
-        let path = entry.path();
+        empty = false;
         let child = format!("{relative}/{name}");
         if path.is_dir() {
-            walk(&path, &child, out, depth + 1);
+            if walk(&path, &child, out, empty_folders, depth + 1) && empty_folders {
+                out.paths.push(format!("{child}/"));
+            }
         } else if path.is_file() {
-            out.push(child);
+            out.paths.push(child);
         }
     }
+    empty
 }
 
 /// Whether a file is anyone's save rather than this app's leftover or a file syncer's copy.
 fn ours(name: &str) -> bool {
     !name.contains(".deckhand-") && !name.contains("sync-conflict")
+}
+
+/// Whether `layout` keeps a game's saves as folders of their own under a user's, the layouts sigil
+/// takes an empty folder on.
+fn keeps_folders(layout: &str) -> bool {
+    let Ok(layout) = CString::new(layout) else { return false };
+    // SAFETY: a NUL-terminated string; the answer is a static one or NULL.
+    !unsafe { ffi::sigil_save_layout_top(layout.as_ptr()) }.is_null()
 }
 
 /// The subfolders under a save root that `layout` writes into.
@@ -888,8 +1040,13 @@ pub(crate) mod tests {
             assert_eq!(size_of::<ffi::sigil_sync_result>(), ffi::deckhand_sigil_sizeof_sync_result());
             assert_eq!(size_of::<ffi::sigil_card_entry>(), ffi::deckhand_sigil_sizeof_card_entry());
             assert_eq!(size_of::<ffi::sigil_card_listing>(), ffi::deckhand_sigil_sizeof_card_listing());
-            assert_eq!(offset_of!(ffi::sigil_sync_result, unowned_changed), ffi::deckhand_sigil_offsetof_sync_result_unowned_changed());
-            assert_eq!(offset_of!(ffi::sigil_sync_request, repair), ffi::deckhand_sigil_offsetof_sync_request_repair());
+            assert_eq!(size_of::<ffi::sigil_sync_companion>(), ffi::deckhand_sigil_sizeof_sync_companion());
+            assert_eq!(size_of::<ffi::sigil_sync_other_id>(), ffi::deckhand_sigil_sizeof_sync_other_id());
+            assert_eq!(offset_of!(ffi::sigil_sync_result, problem), ffi::deckhand_sigil_offsetof_sync_result_problem());
+            assert_eq!(offset_of!(ffi::sigil_sync_result, other_id_count), ffi::deckhand_sigil_offsetof_sync_result_other_id_count());
+            assert_eq!(offset_of!(ffi::sigil_sync_request, remove), ffi::deckhand_sigil_offsetof_sync_request_remove());
+            assert_eq!(offset_of!(ffi::sigil_sync_request, make_dir), ffi::deckhand_sigil_offsetof_sync_request_make_dir());
+            assert_eq!(offset_of!(ffi::sigil_save_request, n64_goodname), ffi::deckhand_sigil_offsetof_save_request_n64_goodname());
             assert_eq!(offset_of!(ffi::sigil_save_unit, alternate_count), ffi::deckhand_sigil_offsetof_save_unit_alternate_count());
             assert_eq!(offset_of!(ffi::sigil_result, n64_md5_n64), ffi::deckhand_sigil_offsetof_result_n64_md5_n64());
         }
@@ -954,8 +1111,8 @@ pub(crate) mod tests {
         fs::create_dir_all(savedata.join("ULUS01234")).unwrap();
         fs::create_dir_all(savedata.join("ULUS01234DATA00")).unwrap();
         fs::create_dir_all(savedata.join("UCUS01289DATA01")).unwrap();
-        fs::write(savedata.join("ULUS01234/SD.BIN"), b"dj max").unwrap();
-        fs::write(savedata.join("ULUS01234DATA00/DATA.BIN"), b"more dj max").unwrap();
+        fs::write(savedata.join("ULUS01234/SD.BIN"), b"beat runner").unwrap();
+        fs::write(savedata.join("ULUS01234DATA00/DATA.BIN"), b"more beat runner").unwrap();
         fs::write(savedata.join("UCUS01289DATA01/DATA.BIN"), b"another game").unwrap();
         fs::write(savedata.join("ULUS01234/SD.BIN.deckhand-part"), b"half a write").unwrap();
         // FOLDER_PREFIX: a PSP game keeps every folder starting with its id.
@@ -984,9 +1141,180 @@ pub(crate) mod tests {
         let fresh = temp("psp-fresh");
         fs::create_dir_all(fresh.join("PSP/SAVEDATA")).unwrap();
         Request { root: fresh.clone(), ..request }.restore(&data, None).unwrap();
-        assert_eq!(fs::read(fresh.join("PSP/SAVEDATA/ULUS01234DATA00/DATA.BIN")).unwrap(), b"more dj max");
+        assert_eq!(fs::read(fresh.join("PSP/SAVEDATA/ULUS01234DATA00/DATA.BIN")).unwrap(), b"more beat runner");
         let _ = fs::remove_dir_all(&root);
         let _ = fs::remove_dir_all(&fresh);
+    }
+
+    /// Beat Runner's saves on a PSP memory stick at `root`.
+    fn beat_runner(root: &Path) -> Request {
+        Request {
+            layout: "ppsspp_standalone".into(),
+            platform: Some("psp".into()),
+            content: PathBuf::from("/roms/psp/Beat Runner - Portable 3.chd"),
+            identity: Some(Identity::made_up("psp", "ULUS01234", "ULUS01234", 1)),
+            options: Vec::new(),
+            root: root.to_path_buf(),
+            profile: None,
+            game_ids: vec!["ULUS01234".into()],
+        }
+    }
+
+    /// Every file and folder under `dir`, a folder with a `/` after it.
+    fn tree(dir: &Path) -> Vec<String> {
+        fn down(dir: &Path, relative: &str, out: &mut Vec<String>) {
+            for entry in fs::read_dir(dir).unwrap().flatten() {
+                let name = format!("{relative}{}", entry.file_name().to_string_lossy());
+                if entry.path().is_dir() {
+                    out.push(format!("{name}/"));
+                    down(&entry.path(), &format!("{name}/"), out);
+                } else {
+                    out.push(name);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        down(dir, "", &mut out);
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_folder_with_nothing_in_it_goes_along_with_the_save_it_is_in() {
+        let (root, fresh) = (temp("empty-folder"), temp("empty-folder-fresh"));
+        let save = root.join("PSP/SAVEDATA/ULUS01234");
+        fs::create_dir_all(save.join("REPLAYS")).unwrap();
+        fs::write(save.join("SD.BIN"), b"beat runner").unwrap();
+        let unit = beat_runner(&root).collect(None).unwrap();
+        let data = unit.data.unwrap();
+        assert_eq!(unit.content_hash, crate::sync::hash::of_upload(&data), "which RomM's hash passes over");
+        fs::create_dir_all(fresh.join("PSP/SAVEDATA")).unwrap();
+        let restored = beat_runner(&fresh).restore(&data, None).unwrap();
+        assert_eq!(tree(&fresh.join("PSP/SAVEDATA")), ["ULUS01234/", "ULUS01234/REPLAYS/", "ULUS01234/SD.BIN"]);
+        assert_eq!(restored.written, [fresh.join("PSP/SAVEDATA/ULUS01234/SD.BIN")]);
+        let _ = fs::remove_dir_all(&root);
+        let _ = fs::remove_dir_all(&fresh);
+    }
+
+    #[test]
+    fn a_restore_that_cannot_write_every_file_writes_none() {
+        let (theirs, here) = (temp("all-theirs"), temp("all-here"));
+        for (root, progress) in [(&theirs, "chapter 2"), (&here, "chapter 1")] {
+            for folder in ["ULUS01234", "ULUS01234DATA00"] {
+                fs::create_dir_all(root.join("PSP/SAVEDATA").join(folder)).unwrap();
+                fs::write(root.join("PSP/SAVEDATA").join(folder).join("SD.BIN"), progress).unwrap();
+            }
+        }
+        let unit = beat_runner(&theirs).collect(None).unwrap().data.unwrap();
+        // The second folder cannot take a file: one is where the folder should be.
+        let blocked = here.join("PSP/SAVEDATA/ULUS01234DATA00");
+        fs::remove_dir_all(&blocked).unwrap();
+        fs::write(&blocked, b"in the way").unwrap();
+        let before = tree(&here);
+        let said = beat_runner(&here).restore(&unit, None).unwrap_err();
+        assert!(said.message.contains("can't write"), "{said}");
+        assert_eq!(fs::read(here.join("PSP/SAVEDATA/ULUS01234/SD.BIN")).unwrap(), b"chapter 1", "the first is as it was");
+        assert_eq!(tree(&here), before, "and nothing sigil was working on is left");
+
+        fs::remove_file(&blocked).unwrap();
+        let restored = beat_runner(&here).restore(&unit, None).unwrap();
+        let mut written = restored.written;
+        written.sort();
+        assert_eq!(written, [here.join("PSP/SAVEDATA/ULUS01234/SD.BIN"), blocked.join("SD.BIN")], "the saves, not the working files");
+        assert!(restored.removed.is_empty(), "{:?}", restored.removed);
+        assert_eq!(fs::read(blocked.join("SD.BIN")).unwrap(), b"chapter 2");
+        let _ = fs::remove_dir_all(&theirs);
+        let _ = fs::remove_dir_all(&here);
+    }
+
+    #[test]
+    fn what_a_restore_cut_short_left_is_no_save_and_goes_with_the_next() {
+        let root = temp("cut-short");
+        let save = root.join("PSP/SAVEDATA/ULUS01234");
+        fs::create_dir_all(&save).unwrap();
+        fs::write(save.join("SD.BIN"), b"beat runner").unwrap();
+        let unit = beat_runner(&root).collect(None).unwrap();
+        fs::write(save.join(".sigil-stage-7.tmp"), b"half a restore").unwrap();
+        assert_eq!(beat_runner(&root).collect(None).unwrap().content_hash, unit.content_hash);
+        beat_runner(&root).restore(&unit.data.unwrap(), None).unwrap();
+        assert_eq!(tree(&save), ["SD.BIN"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A cartridge game's `.srm` for `platform` under `core`, no game file to read facts from.
+    fn cartridge(root: &Path, platform: &str, core: &str) -> Request {
+        Request {
+            layout: core.into(),
+            platform: Some(platform.into()),
+            content: PathBuf::from("/roms/x/Starfarer (USA).bin"),
+            identity: None,
+            options: Vec::new(),
+            root: root.to_path_buf(),
+            profile: None,
+            game_ids: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_cartridge_nothing_was_written_to_holds_no_save() {
+        let root = temp("blank");
+        let srm = root.join("Starfarer (USA).srm");
+        for (platform, core, size) in [("gba", "mgba", 0x8000), ("gbc", "gambatte", 0x2000), ("genesis", "genesis_plus_gx", 0x2000), ("sms", "genesis_plus_gx", 0x2000)] {
+            fs::write(&srm, vec![0xFFu8; size]).unwrap();
+            let blank = cartridge(&root, platform, core).collect(None).unwrap();
+            assert_eq!((blank.data, blank.shape), (None, Shape::None), "{platform}");
+            let mut played = vec![0xFFu8; size];
+            played[4] = 7;
+            fs::write(&srm, &played).unwrap();
+            let unit = cartridge(&root, platform, core).collect(None).unwrap();
+            assert!(unit.data.is_some() && !unit.located, "{platform}");
+            assert_eq!((unit.shape, unit.artifact.as_str()), (Shape::Single, "Starfarer (USA).srm"), "{platform}");
+        }
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_file_sigil_does_not_know_for_a_save_goes_up_and_comes_back_as_the_emulators_own() {
+        let root = temp("unknown");
+        let srm = root.join("Starfarer (USA).srm");
+        // Larger than any GBA chip.
+        let odd: Vec<u8> = (0..0x40000u32).map(|n| n as u8).collect();
+        fs::write(&srm, &odd).unwrap();
+        let game = cartridge(&root, "gba", "mgba");
+        let unit = game.collect(None).unwrap();
+        assert!(unit.located, "the emulator's own form, and declared so");
+        assert_eq!(unit.data.as_ref(), Some(&odd));
+
+        fs::write(&srm, b"something since").unwrap();
+        // Not from a name that is no file of this emulator's: what sigil refuses is not written raw.
+        assert!(game.restore(&odd, Some("sram")).is_err());
+        assert!(game.restore(&odd, None).is_err());
+        assert_eq!(fs::read(&srm).unwrap(), b"something since");
+        game.restore(&odd, Some("Starfarer (USA) [2026-08-06_11-11-06].srm")).unwrap();
+        assert_eq!(fs::read(&srm).unwrap(), odd);
+
+        assert!(game.is_synced());
+        assert!(!cartridge(&root, "snes", "snes9x").is_synced(), "only located, so anything it holds is put back");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_n64_files_name_says_which_order_its_words_are_in() {
+        let root = temp("n64-order");
+        let srm = root.join("Starfarer (USA).srm");
+        let game = cartridge(&root, "n64", "mupen64plus_next");
+        let sram: Vec<u8> = (0..0x8000u32).map(|n| (n % 251) as u8).collect();
+        let swapped: Vec<u8> = sram.chunks(4).flat_map(|word| word.iter().rev().copied()).collect();
+        game.restore(&sram, Some("sram")).unwrap();
+        let as_sram = fs::read(&srm).unwrap();
+        fs::remove_file(&srm).unwrap();
+        // The same save, as an emulator's own file of it holds it.
+        game.restore(&swapped, Some("Starfarer (USA).sra")).unwrap();
+        assert!(fs::read(&srm).unwrap() == as_sram);
+        let unit = game.collect(None).unwrap();
+        assert_eq!((unit.artifact.as_str(), unit.shape), ("sram", Shape::Single));
+        assert!(unit.data.as_ref() == Some(&sram));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1177,7 +1505,8 @@ pub(crate) mod tests {
         assert_eq!(subdirs("ryujinx"), ["bis/user/save", "bis/system/save/8000000000000000", "system"]);
         assert_eq!(subdirs("eden"), ["nand/user/save/0000000000000000", "nand/system/save/8000000000000010/su/avators"]);
         assert_eq!(platform_of("gc"), Some("gamecube"));
-        assert_eq!(platform_of("genesis"), None);
+        assert_eq!(platform_of("mastersystem"), Some("sms"));
+        assert_eq!(platform_of("nes"), None);
     }
 
     /// A PCSX2 folder card `card` under `root/memcards`, holding save folder `folder`.

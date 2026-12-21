@@ -18,6 +18,8 @@ the binary from the `third_party/argosy-sigil` submodule, unmodified.
   and their source stays available at the link above.
 - Its Sega CD backup RAM reader takes a table from **superctr/buram** (MIT) —
   `third_party/argosy-sigil/licenses/buram-MIT.txt`.
+- Its Xbox disk image code is ported from **MMagTech/cabinetos** (MIT) —
+  `third_party/argosy-sigil/licenses/cabinetos-MIT.txt`.
 
 It brings these, compiled in with it:
 

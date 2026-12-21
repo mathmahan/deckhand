@@ -1043,6 +1043,12 @@ impl Server {
             bank.clear();
         }
         let wanted = Holds { save: save.clone(), bank: bank.clone() };
+        // 5.5.2's `_assert_shape`: the bytes, where they came, have to be what the shape says.
+        if let (Some((_, shape, _)), Some((_, bytes))) = (&save, parts.get("save"))
+            && hash::zip_entries(bytes).is_some() != (shape != "SINGLE")
+        {
+            return (422, json!({ "detail": { "save": format!("the bytes are not a {shape} unit") } }));
+        }
 
         // Content the game has no row for has to be carried, named by its role.
         let have_save = |hash: &str| self.versions.iter().any(|v| v.rom_id == rom_id && v.content_hash == hash);
@@ -1178,7 +1184,8 @@ impl Server {
     fn land(&mut self, channel_id: &str, rom_id: i64, bytes: &[u8]) -> i64 {
         let parent = self.channels.iter().find(|c| c.id == channel_id).and_then(|c| c.current);
         let held = parent.and_then(|id| self.snapshots.iter().find(|s| s.id == id)).map(|s| self.holds(s)).unwrap_or_default();
-        let wanted = Holds { save: Some((hash::file(bytes), "SINGLE".into(), "native".into())), bank: held.bank.clone() };
+        let shape = if hash::zip_entries(bytes).is_some() { "MULTI" } else { "SINGLE" };
+        let wanted = Holds { save: Some((hash::of_upload(bytes), shape.into(), "native".into())), bank: held.bank.clone() };
         let parts = HashMap::from([("save".to_string(), ("elsewhere.srm".to_string(), bytes.to_vec()))]);
         let made = self.store_snapshot(channel_id, rom_id, parent, &wanted, &parts, false, "channel", None);
         let at = self.tick();

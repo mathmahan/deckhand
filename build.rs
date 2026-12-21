@@ -1,6 +1,7 @@
 //! Builds argosy-sigil, the C library save sync reads and writes emulator saves through — see
-//! `src/sigil`. It is a git submodule pinned to one commit (`third_party/argosy-sigil`), because its
-//! C API is not frozen before 1.0: the bindings in `src/sigil/ffi.rs` are written against that commit.
+//! `src/sigil`. It is a git submodule pinned to one release (`third_party/argosy-sigil`), because a
+//! major version changes the structs its calls take: the bindings in `src/sigil/ffi.rs` are written
+//! against that release, and `src/sigil/sizes.c` stops the build on one that takes others.
 //!
 //! Static, so the AppImage and the .exe stay one file each, and always optimised: a debug build of
 //! the C would make hashing an 8 MB PS2 card the slow part of every sync. Every container sigil reads
