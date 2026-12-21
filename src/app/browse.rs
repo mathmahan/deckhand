@@ -482,7 +482,7 @@ impl App {
         if let Some(device) = channels.device_id.as_deref()
             && snapshot.held_by_device(device)
         {
-            self.say("This is the moment this device is playing from already.".into());
+            self.say("This is the save this device is playing from already.".into());
             return Task::none();
         }
         if let Some(why) = self.restore_refused(tile, channel, &snapshot) {
@@ -493,14 +493,14 @@ impl App {
         let holds = crate::ui::saves::holds(&snapshot);
         self.pick = Some(PendingPick {
             picker: crate::ui::picker::Picker {
-                title: "Go back to this moment?".into(),
+                title: "Go back to this save?".into(),
                 note: format!(
-                    "{holds}, from {when}. What's on this device goes to save-backups first; then this snapshot takes its \
+                    "{holds}, from {when}. What's on this device goes to save-backups first; then this save takes its \
                      place and becomes the one this device plays from. RomM keeps everything that came after it, so the way \
                      back is still there.",
                 ),
                 rows: vec![
-                    Row::new("Go back to it", "Play on from this moment"),
+                    Row::new("Go back to it", "Play on from this save"),
                     Row::new("Stay where I am", "Change nothing"),
                 ],
                 // The safe answer first under the cursor: this replaces progress.
@@ -547,9 +547,9 @@ impl App {
         self.pick = Some(PendingPick {
             picker: crate::ui::picker::Picker {
                 title: format!("How does \"{label}\" start?"),
-                note: format!("Either way, \"{title}\" keeps every moment of the playthrough it is on now."),
+                note: format!("Either way, \"{title}\" keeps every save of the playthrough it is on now."),
                 rows: vec![
-                    crate::ui::picker::Row::new("From the save here", "Its first moment is the save this device has now"),
+                    crate::ui::picker::Row::new("From the save here", "Its first save is the one this device has now"),
                     crate::ui::picker::Row::new(
                         "With nothing",
                         "This device's save and save states are set aside, so the game starts over",
@@ -614,7 +614,7 @@ impl App {
         let Some(current) = channel.current.clone() else {
             self.say(format!(
                 "\"{}\" has nothing in it yet, so there is nothing to bring down. Playing on in it would send this \
-                 device's save up as its first moment, which is a new playthrough rather than a move to that one.",
+                 device's save up as its first, which is a new playthrough rather than a move to that one.",
                 channel.label
             ));
             return Task::none();
@@ -652,7 +652,7 @@ impl App {
     /// to be something to write and somewhere to write it.
     fn restore_refused(&self, tile: i64, channel: &crate::romm::models::Channel, snapshot: &crate::romm::models::Snapshot) -> Option<String> {
         if snapshot.save.is_none() && snapshot.states.is_empty() {
-            return Some("There is nothing in this snapshot to put back.".into());
+            return Some("There is nothing in this save to put back.".into());
         }
         // Putting a moment of it back here records it as the playthrough this device is on, and a
         // sync passes over exactly these — so the device would be left pointing at a playthrough
@@ -701,7 +701,7 @@ impl App {
             return Task::none();
         };
         let Some(channel_id) = snapshot.channel_id.clone() else {
-            self.say("This snapshot is in no channel, so there is no playthrough to go back to.".into());
+            self.say("This save is in no playthrough, so there is none to go back to.".into());
             return Task::none();
         };
         let build = snapshot.rom_id.unwrap_or(tile);
@@ -712,7 +712,7 @@ impl App {
         let moving = self.game_saves.get(&tile).and_then(|loaded| loaded.as_ref().ok()).is_some_and(|loaded| {
             loaded.on_this_device.as_deref().is_some_and(|on| on != channel_id)
         });
-        self.say(if moving { "Moving to that playthrough…".into() } else { "Going back to that moment…".to_string() });
+        self.say(if moving { "Moving to that playthrough…".into() } else { "Going back to that save…".to_string() });
         Task::perform(
             async move {
                 // Both read config files and ES-DE's tables: off the UI thread.
@@ -1030,7 +1030,7 @@ pub(super) fn started(from: crate::sync::channels::Start, result: &Result<crate:
     match from {
         // The save went up, so the playthrough has its first moment and this device is on it.
         Start::Here if !report.pushed.is_empty() => {
-            "Started. The save on this device is its first moment, and this device plays on in it from now on.".into()
+            "Started. The save on this device is its first, and this device plays on in it from now on.".into()
         }
         // Nothing failed and nothing went up: there was no save here to carry on from, which the
         // engine left alone in its own words.
@@ -1042,11 +1042,10 @@ pub(super) fn started(from: crate::sync::channels::Start, result: &Result<crate:
             format!("Couldn't start it: {}", why.unwrap_or("RomM did not take the save"))
         }
         Start::Clean if report.removed.is_empty() => {
-            "Started. There was no save here to set aside, so the next save made here is its first moment.".into()
+            "Started. There was no save here to set aside, so the next one made here is its first.".into()
         }
         Start::Clean => {
-            "Started. This device's save and save states are in save-backups, and the next save made here is its \
-             first moment."
+            "Started. This device's save and save states are in save-backups, and the next save made here is its first."
                 .into()
         }
     }

@@ -271,7 +271,7 @@ impl App {
                             }
                         }
                         self.say(if pinned {
-                            "Pinned. RomM keeps this moment however far the playthrough goes past it.".into()
+                            "Pinned. RomM keeps this save however far the playthrough goes past it.".into()
                         } else {
                             "Unpinned. RomM keeps it only as long as the playthrough's retention does.".into()
                         });

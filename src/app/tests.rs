@@ -2127,7 +2127,7 @@ fn what_is_said_of_a_playthrough_that_was_asked_for() {
     );
 
     let pushed = report(|r| r.pushed.push("a.srm".into()));
-    assert!(said(Start::Here, &pushed).contains("first moment"), "{}", said(Start::Here, &pushed));
+    assert!(said(Start::Here, &pushed).contains("is its first"), "{}", said(Start::Here, &pushed));
 
     // Nothing failed and nothing went up: there was nothing here to carry on from, and the engine
     // said so in its own words rather than the banner guessing.
@@ -2233,7 +2233,7 @@ fn going_back_to_a_moment_asks_first_and_only_for_a_game_that_is_here() {
     app.downloads.finish(game.rom_id, Ok(record_here));
     let _ = app.update(Message::Activate);
     let picker = &app.pick.as_ref().expect("asks first").picker;
-    assert_eq!((picker.title.as_str(), picker.cursor), ("Go back to this moment?", 1));
+    assert_eq!((picker.title.as_str(), picker.cursor), ("Go back to this save?", 1));
     let _ = app.view();
     assert_eq!(app.update(Message::Picked(1)).units(), 0, "stayed: nothing happens");
     let _ = app.update(Message::Activate);
