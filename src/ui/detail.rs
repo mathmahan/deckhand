@@ -409,7 +409,7 @@ fn stats<'a>(ctx: &DetailContext<'a>) -> Element<'a, Message> {
         ("SIZE", game.size_label().unwrap_or_else(|| "-".into())),
         // RomM's counts, once it has answered. Until then a dash: a 0 would claim it holds none.
         ("PLAYTHROUGHS", ctx.saves.map_or_else(|| "-".into(), |s| s.channels.len().to_string())),
-        ("MOMENTS", ctx.saves.map_or_else(|| "-".into(), |s| s.channels.iter().map(|c| c.snapshot_count).sum::<i64>().to_string())),
+        ("SAVES", ctx.saves.map_or_else(|| "-".into(), |s| s.channels.iter().map(|c| c.snapshot_count).sum::<i64>().to_string())),
         // The main story, by HowLongToBeat's players; N/A when RomM has not matched the game there.
         ("HOW LONG TO BEAT", game.beat_label()),
     ];

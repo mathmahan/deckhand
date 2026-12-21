@@ -10,6 +10,9 @@
 //! made at the same moment as a save is part of the same moment, and a snapshot is the only record
 //! that says so. Going back puts the whole moment back.
 //!
+//! On screen a snapshot is a **save**, which is what a player calls the thing they go back to. The
+//! code keeps `snapshot`, and its comments *moment*, since here a save is the file inside one.
+//!
 //! Nothing here is invented: no playtime, no in-game location, since RomM's records carry neither.
 //! What a row does say is whose device made the moment, whether this device is playing from it, and
 //! whether anyone has pinned it — a pin being what keeps a snapshot past its channel's retention.
@@ -70,10 +73,32 @@ pub fn when(iso: Option<&str>) -> String {
         .unwrap_or_else(|| "—".to_string())
 }
 
+/// How many states a snapshot holds, over every core with one in its bank.
+fn states_in(snapshot: &Snapshot) -> usize {
+    snapshot.states.values().map(|slots| slots.len()).sum()
+}
+
+/// How much is in a playthrough: its saves, and the states it has now.
+///
+/// The states are its newest snapshot's, not a total over its history. A push carries forward
+/// whatever states it doesn't replace, so adding them up would count one state again for every
+/// save made after it. A playthrough with none says nothing of them, as [`holds`] doesn't.
+fn how_much(channel: &Channel) -> String {
+    let saves = match channel.snapshot_count {
+        0 => return "nothing in it yet".to_string(),
+        1 => "1 save".to_string(),
+        n => format!("{n} saves"),
+    };
+    match channel.current.as_ref().map_or(0, states_in) {
+        0 => saves,
+        1 => format!("{saves}  ·  1 state"),
+        n => format!("{saves}  ·  {n} states"),
+    }
+}
+
 /// What a snapshot holds, in words: the save and how many states stood beside it.
 pub fn holds(snapshot: &Snapshot) -> String {
-    let states: usize = snapshot.states.values().map(|slots| slots.len()).sum();
-    match (snapshot.save.is_some(), states) {
+    match (snapshot.save.is_some(), states_in(snapshot)) {
         (true, 0) => "The save".to_string(),
         (true, 1) => "The save and one state".to_string(),
         (true, n) => format!("The save and {n} states"),
@@ -161,7 +186,7 @@ pub fn saves_view<'a>(ctx: &SavesContext<'a>) -> Element<'a, Message> {
         ),
         Some(Ok(channels)) if channels.channels.is_empty() => note(
             "No playthroughs on RomM for this game yet. One is made the first time a save of it syncs, \
-             and holds every moment from then on.",
+             and keeps every save from then on.",
         ),
         Some(Ok(_)) => match ctx.focus.level {
             Level::Channels => two_panes(channel_rows(ctx), ctx.channel().map(|c| channel_card(c, ctx))),
@@ -234,7 +259,7 @@ fn history_pane<'a>(ctx: &SavesContext<'a>) -> Element<'a, Message> {
         None => note("Asking RomM for this playthrough's history…"),
         Some(Err(why)) => note(&format!("Couldn't read this playthrough's history: {why}")),
         Some(Ok(history)) if history.snapshots.is_empty() => {
-            note("This playthrough has no moments in it yet. The next sync of this game's save makes the first.")
+            note("This playthrough has no saves in it yet. The next sync of this game makes the first.")
         }
         Some(Ok(_)) => {
             let rows = ctx.snapshots();
@@ -290,11 +315,7 @@ fn label_of(channel: &Channel) -> String {
 fn channel_row<'a>(index: usize, channel: &Channel, ctx: &SavesContext<'a>, lit: bool) -> Element<'a, Message> {
     let mine = channel.current.as_ref().is_some_and(|c| ctx.here(c));
     let detail = [
-        Some(match channel.snapshot_count {
-            0 => "nothing in it yet".to_string(),
-            1 => "1 moment".to_string(),
-            n => format!("{n} moments"),
-        }),
+        Some(how_much(channel)),
         (!channel.is_own).then(|| format!("{}'s", channel.owner_username)),
         channel.is_hardcore.then(|| "hardcore".to_string()),
         channel.is_public.then(|| "shared".to_string()),
@@ -437,7 +458,7 @@ fn strip_of<'a>(cells: Vec<(&'static str, String)>) -> Element<'a, Message> {
 fn picture<'a>(handle: Option<image::Handle>, had_one: bool) -> Element<'a, Message> {
     let inner: Element<Message> = match handle {
         Some(handle) => image(handle).content_fit(ContentFit::Contain).height(Length::Fixed(PREVIEW_H)).into(),
-        None => text(if had_one { "Loading the screenshot…" } else { "No screenshot was saved with this moment." })
+        None => text(if had_one { "Loading the screenshot…" } else { "No screenshot was kept with this save." })
             .size(theme::text_size::BODY_MEDIUM)
             .color(theme::TEXT_SECONDARY)
             .into(),
@@ -464,7 +485,7 @@ fn channel_card<'a>(channel: &Channel, ctx: &SavesContext<'a>) -> Element<'a, Me
     let mut panel = column![picture(handle, shot.is_some())].spacing(18).width(Length::Fill);
 
     let mut cells: Vec<(&'static str, String)> = vec![
-        ("MOMENTS", channel.snapshot_count.to_string()),
+        ("SAVES", channel.snapshot_count.to_string()),
         ("LAST MOVED", format!("{} UTC", when(channel.updated_at.as_deref().or(channel.created_at.as_deref())))),
         ("STARTED", format!("{} UTC", when(channel.created_at.as_deref()))),
     ];
@@ -599,6 +620,23 @@ mod tests {
             holds(&snapshot(serde_json::json!({ "id": 1, "states": { "snes9x": { "0": state, "2": state } } }))),
             "2 states, no save"
         );
+    }
+
+    #[test]
+    fn a_playthroughs_row_counts_its_saves_and_the_states_its_newest_one_holds() {
+        let state = serde_json::json!({ "content_hash": "b".repeat(32) });
+        let channel = |count: i64, states: serde_json::Value| -> Channel {
+            serde_json::from_value(serde_json::json!({
+                "id": "c", "snapshot_count": count, "current": { "id": 1, "states": states }
+            }))
+            .unwrap()
+        };
+        // Every core's slots count, and however long the history is, only the newest's do.
+        let two_cores = serde_json::json!({ "snes9x": { "0": state, "auto": state }, "bsnes": { "0": state } });
+        assert_eq!(how_much(&channel(12, two_cores)), "12 saves  ·  3 states");
+        assert_eq!(how_much(&channel(1, serde_json::json!({ "snes9x": { "0": state } }))), "1 save  ·  1 state");
+        assert_eq!(how_much(&channel(4, serde_json::json!({}))), "4 saves", "no states goes unsaid");
+        assert_eq!(how_much(&Channel::default()), "nothing in it yet");
     }
 
     #[test]

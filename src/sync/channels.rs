@@ -1532,7 +1532,7 @@ impl Engine<'_> {
             self.report.removed.push(format!("{name}: set aside in {}", kept.display()));
         }
         self.report.notes.push(format!(
-            "{name}: \"{label}\" starts with nothing on this device, and the next save made here is its first moment"
+            "{name}: \"{label}\" starts with nothing on this device, and the next save made here is its first"
         ));
     }
 
