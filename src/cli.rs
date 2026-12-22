@@ -340,12 +340,16 @@ async fn game(rom: PathBuf, core: Option<String>, system: Option<String>, stage:
     let plays: Vec<PlaySession> =
         taken.as_ref().and_then(|t| t.session(known.as_ref().map(|(rom, _)| *rom))).into_iter().collect();
     // Started without this having handed it its place, which is another version's still.
-    let away = game.as_ref().zip(rom_id).and_then(|(game, rom_id)| sync::away(&ctx.store, Ok(&ctx.install), game, rom_id));
+    let away = match game.as_ref().zip(rom_id) {
+        Some((game, rom_id)) => sync::away(&ctx.store, Ok(&ctx.install), game, rom_id),
+        None => Ok(None),
+    };
     let (client, connection, install, builds, store) = (&ctx.client, &ctx.connection, &ctx.install, &ctx.builds, &ctx.store);
     // An emulator whose saves this build does not sync has none to owe.
     let mut syncable = true;
     let synced = async {
-        if let Some(why) = away {
+        // Where that can't be told its saves are still owed, for once it can.
+        if let Some(why) = away? {
             syncable = false;
             let mut report = Report::default();
             report.left(rom_id, &rom.file_name().unwrap_or_default().to_string_lossy(), false, why);

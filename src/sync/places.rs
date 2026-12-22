@@ -17,6 +17,11 @@
 //! None of it applies to two *roms* of RomM's that say they are the same disc, as before: only a
 //! version is known to be another game under the same name.
 //!
+//! What says whose saves are where is one file, `shared-places.json`. Where that is there but cannot be
+//! read, nothing says whose they are, and the likeliest guess — that they are the game's — is the
+//! mix-up again. So nothing is moved or synced of a game that keeps its saves in such a place, and the
+//! file is left as it is: it is all that tells what is in `parked-saves/`.
+//!
 //! **What it cannot do.** A game's saves on a memory card with other games' cannot be taken off it, so a
 //! version with none of its own starts with the ones that are there ([`Taken::borrowed`]). And a game
 //! started without Deckhand knowing — from ES-DE without its hooks — finds whatever was left there.
@@ -86,8 +91,16 @@ struct Aside {
 }
 
 impl Book {
-    fn load(store: &Path) -> Self {
-        fs::read(store.join(BOOK)).ok().and_then(|bytes| serde_json::from_slice(&bytes).ok()).unwrap_or_default()
+    /// The book in `store`, empty where there is none yet. An error is one that is there and cannot be
+    /// read, which is not the same: it may say that the saves in a place are a version's.
+    fn load(store: &Path) -> Result<Self, String> {
+        let file = store.join(BOOK);
+        let read = match fs::read(&file) {
+            Ok(bytes) => serde_json::from_slice(&bytes).map_err(|e| e.to_string()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(e) => Err(e.to_string()),
+        };
+        read.map_err(|e| format!("{}, which says which version of a game the saves here are of, can't be read ({e})", file.display()))
     }
 
     fn save(&self, store: &Path) -> Result<(), String> {
@@ -165,23 +178,35 @@ fn ids(request: &sigil::Request) -> Vec<String> {
 ///
 /// Reads the game's id off its disc, so only once some version is known to be in this: an ordinary game
 /// on a device without one costs a missing file.
-pub fn elsewhere(store: &Path, game: units::Game<'_>, runner: Runner<'_>, install: Result<&Install, &str>) -> Option<String> {
+///
+/// An error is that nobody can say, for a game whose place could be shared: its saves are not to be
+/// synced, and that is a failure rather than how things are meant to be.
+pub fn elsewhere(
+    store: &Path,
+    game: units::Game<'_>,
+    runner: Runner<'_>,
+    install: Result<&Install, &str>,
+) -> Result<Option<String>, String> {
     let book = Book::load(store);
     let version = is_version(game.rom_id);
-    if !version && book.0.is_empty() {
-        return None;
+    if !version && book.as_ref().is_ok_and(|book| book.0.is_empty()) {
+        return Ok(None);
     }
     let spot = match Spot::of(game, runner, install) {
-        Ok(spot) => spot?,
+        Ok(Some(spot)) => spot,
+        Ok(None) => return Ok(None),
         // Nothing to say where its saves are. The engine before sigil finds a standalone emulator's by
         // the disc, so for a version those would be the game's own.
-        Err(why) => return (version && matches!(runner, Runner::Standalone(_))).then(|| format!("Its saves can't be told from the game's own: {why}")),
+        Err(why) => {
+            let untold = version && matches!(runner, Runner::Standalone(_));
+            return Ok(untold.then(|| format!("Its saves can't be told from the game's own: {why}")));
+        }
     };
-    match book.0.get(&spot.id()) {
+    Ok(match book?.0.get(&spot.id()) {
         Some(place) => place.not_of(game.rom_id).map(str::to_string),
         // Nobody has been said to hold it, so it is the game's: a version holds it once it is played.
         None => version.then(|| ELSEWHERE.to_string()),
-    }
+    })
 }
 
 /// What [`take`] did.
@@ -216,7 +241,8 @@ pub async fn take(
     original: i64,
 ) -> Result<Taken, String> {
     let version = is_version(game.rom_id);
-    if !version && Book::load(store).0.is_empty() {
+    // One that can't be read is found out about below, and only for a game with a place to share.
+    if !version && Book::load(store).is_ok_and(|book| book.0.is_empty()) {
         return Ok(Taken::default());
     }
     let spot = match Spot::of(game, runner, install) {
@@ -246,7 +272,7 @@ pub async fn take(
 /// [`take`] of `spot` for the build `rom_id`, whose agreements are under `keys` when it holds it.
 fn hand_over(store: &Path, spot: &Spot, rom_id: i64, original: i64, keys: &[PathBuf]) -> Result<Taken, String> {
     let id = spot.id();
-    let mut book = Book::load(store);
+    let mut book = Book::load(store)?;
     if !is_version(rom_id) && !book.0.contains_key(&id) {
         return Ok(Taken::default());
     }
@@ -555,7 +581,7 @@ mod tests {
         let why = hand_over(&store, &spot, HACK, GAME, &[]).unwrap_err();
         assert!(why.contains("could not be moved aside"), "{why}");
         assert_eq!(save(&sd).as_deref(), Some("the game"));
-        assert_eq!(Book::load(&store).0[&spot.id()], Place { holder: GAME, ..Place::default() });
+        assert_eq!(Book::load(&store).unwrap().0[&spot.id()], Place { holder: GAME, ..Place::default() });
 
         // Once there is room it goes as it should have.
         fs::remove_file(store.join(PARKED)).unwrap();
@@ -608,6 +634,45 @@ mod tests {
         let taken = hand_over(&store, &spot(), HACK, GAME, &[]).unwrap();
         assert!(!taken.borrowed, "it has its own to go back to now");
         assert_eq!(hash(), hack);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_unreadable_book_stops_the_hand_over_and_keeps_what_is_set_aside() {
+        let root = temp("unreadable");
+        let (store, sd) = (root.join("store"), root.join("sd"));
+        let spot = beat_runner(&sd, "/roms/psp/Beat Runner (USA).chd");
+        play(&sd, "the game, chapter 4");
+        hand_over(&store, &spot, HACK, GAME, &[]).unwrap();
+        play(&sd, "the hack, chapter 1");
+        let whole = fs::read(store.join(BOOK)).unwrap();
+
+        // Cut short, empty, and not to be read at all: a folder where the file would be.
+        let unreadable = |bytes: Option<&[u8]>| {
+            let _ = fs::remove_file(store.join(BOOK));
+            match bytes {
+                Some(bytes) => fs::write(store.join(BOOK), bytes).unwrap(),
+                None => fs::create_dir(store.join(BOOK)).unwrap(),
+            }
+            for build in [GAME, HACK, OTHER_HACK] {
+                let why = hand_over(&store, &spot, build, GAME, &[]).unwrap_err();
+                assert!(why.contains(BOOK), "{why}");
+            }
+            assert_eq!(save(&sd).as_deref(), Some("the hack, chapter 1"), "nothing is moved");
+            if let Some(bytes) = bytes {
+                assert_eq!(fs::read(store.join(BOOK)).unwrap(), bytes, "nor the book written over");
+            }
+        };
+        unreadable(Some(&whole[..whole.len() / 2]));
+        unreadable(Some(b""));
+        unreadable(None);
+
+        fs::remove_dir(store.join(BOOK)).unwrap();
+        fs::write(store.join(BOOK), &whole).unwrap();
+        hand_over(&store, &spot, GAME, GAME, &[]).unwrap();
+        assert_eq!(save(&sd).as_deref(), Some("the game, chapter 4"));
+        hand_over(&store, &spot, HACK, GAME, &[]).unwrap();
+        assert_eq!(save(&sd).as_deref(), Some("the hack, chapter 1"));
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -813,10 +813,14 @@ async fn sync_any(ctx: &Context, conn: &Connection, rom_id: i64, game: &crate::p
     // A download is not a launch, and one more version of a game played here takes nothing from the one
     // that was: its save comes down when it is played.
     let install = sync::retroarch::locate(ctx.retroarch_config.as_deref());
-    if let Some(why) = sync::away(&ctx.store, install.as_ref().map_err(String::as_str), game, rom_id) {
-        let mut report = Report::default();
-        report.left(Some(rom_id), &game.title, false, why);
-        return Synced { notes: Vec::new(), whole: true, report: Some(Box::new(report)) };
+    match sync::away(&ctx.store, install.as_ref().map_err(String::as_str), game, rom_id) {
+        Ok(None) => {}
+        Ok(Some(why)) => {
+            let mut report = Report::default();
+            report.left(Some(rom_id), &game.title, false, why);
+            return Synced { notes: Vec::new(), whole: true, report: Some(Box::new(report)) };
+        }
+        Err(why) => return reported(Err(why), "saves not synced"),
     }
     if let Some(core) = game.emulator.syncs() {
         return sync_save(ctx, conn, rom_id, game, core).await;
