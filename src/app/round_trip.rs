@@ -286,3 +286,32 @@ async fn a_favourite_goes_into_romms_favourites_collection_and_comes_back_out() 
     assert!(lines[1].starts_with("DELETE /api/collections/9/roms"), "{lines:?}");
     assert!(lines[2].starts_with("POST /api/collections?is_favorite=true"), "{lines:?}");
 }
+
+#[tokio::test]
+async fn a_main_version_is_told_to_romm_and_the_rom_read_back_as_the_lists_carry_it() {
+    let rom = serde_json::json!({
+        "id": 37, "name": "Lantern Legend", "fs_name_no_ext": "Lantern Legend (Europe)",
+        "sibling_roms": [{ "id": 12, "name": "Lantern Legend", "fs_name_no_tags": "Lantern Legend", "fs_name_no_ext": "Lantern Legend (USA)", "is_main_sibling": false }],
+        "rom_user": { "is_main_sibling": true, "last_played": null, "status": null, "hidden": false },
+    })
+    .to_string();
+    let (host, requests, bodies) = stub_server::start_scripted(vec![
+        ("PUT /api/roms/37/props", vec![(200, serde_json::json!({ "id": 5, "rom_id": 37, "is_main_sibling": true }).to_string())]),
+        ("GET /api/roms/37/simple", vec![(200, rom.clone()), (404, "{}".into())]),
+        ("GET /api/roms/37", vec![(200, rom)]),
+    ])
+    .await;
+    let client = RommClient::new().unwrap();
+    let connection = Connection { host, token: "t".into(), insecure: false, token_id: None, token_name: None, device_id: None };
+
+    client.set_main_version(&connection, 37).await.unwrap();
+    let body: serde_json::Value = serde_json::from_str(bodies.lock().unwrap().iter().find(|b| !b.is_empty()).unwrap()).unwrap();
+    assert_eq!(body, serde_json::json!({ "is_main_sibling": true }), "nothing else of the user's record is touched");
+
+    let read = client.fetch_rom(&connection, 37).await.unwrap();
+    assert_eq!(read.sibling_roms.iter().map(|s| s.id).collect::<Vec<_>>(), [12]);
+    // A RomM without the light form is asked for the whole rom.
+    assert_eq!(client.fetch_rom(&connection, 37).await.unwrap().id, 37);
+    let lines = requests.lock().unwrap().clone();
+    assert!(lines.last().unwrap().starts_with("GET /api/roms/37 "), "{lines:?}");
+}

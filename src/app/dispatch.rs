@@ -469,6 +469,7 @@ impl App {
                 }
                 Task::none()
             }
+            Message::MainVersionSet { version, result } => self.main_version_set(version, result),
             Message::FavouriteChanged { tile, adding, ids, result } => self.favourite_changed(tile, adding, ids, result),
             Message::HomeCardClicked(shelf, card) => {
                 if !matches!(self.screen, Screen::Browsing(Route::Home)) {

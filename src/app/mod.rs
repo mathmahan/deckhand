@@ -56,6 +56,7 @@ mod release;
 mod retrodeck;
 mod save_sync;
 mod settings;
+mod version;
 mod view;
 #[cfg(test)]
 mod tests;
@@ -188,6 +189,9 @@ pub enum Message {
     /// RomM's answer to a favourite being set or cleared: the favourites collection as it now is —
     /// or why not, in which case `ids` go back the way they were.
     FavouriteChanged { tile: i64, adding: bool, ids: Vec<i64>, result: Result<Collection, String> },
+    /// RomM's answer to a game's main version being chosen: the rom that now stands for it, None when
+    /// RomM took the choice but could not be asked for the rom after it — or why it did not.
+    MainVersionSet { version: downloads::choice::Version, result: Result<Option<Box<crate::romm::models::Rom>>, String> },
     Dismiss,
     SignOut,
 
@@ -405,6 +409,8 @@ pub struct Loaded {
     pub counts: HashMap<String, i64>,
     /// When this load began, for the next one's `updated_after` — see [`library`].
     pub read_at: Option<String>,
+    /// [`App::version_edits`] when this load began.
+    pub version_edits: u64,
 }
 
 enum Screen {
@@ -505,6 +511,9 @@ pub struct App {
     /// Favourites pressed or answered this session, so a list of collections asked for before the
     /// latest can tell it is behind them.
     favourite_edits: u64,
+    /// Main versions chosen this session, so a library asked for before the latest can tell it is
+    /// behind it.
+    version_edits: u64,
     /// The window's current logical width, which the grid geometry divides up.
     ///
     /// Tracked rather than assumed because the whole point of the derivation is that a wider
@@ -739,6 +748,7 @@ impl App {
             favourites: Default::default(),
             favouriting: Default::default(),
             favourite_edits: 0,
+            version_edits: 0,
             content_width: crate::grid::REFERENCE_CONTENT_W,
             content_height: crate::grid::REFERENCE_CONTENT_H,
             fullscreen: false,
@@ -1482,6 +1492,8 @@ enum Then {
     Steam { games: Vec<i64>, add: bool },
     /// Put the extra chosen of the build `rom_id` on this device, or take it off when it is here.
     Extras { rom_id: i64, extras: Vec<Extra> },
+    /// Have the version chosen stand for its game.
+    MainVersion { versions: Vec<downloads::choice::Version> },
     /// Install RetroDECK into this installation, or set up the one here: the first row says yes.
     RetroDeck(Option<crate::retrodeck::Scope>),
     /// Stop RetroDECK's install: the first row says yes.

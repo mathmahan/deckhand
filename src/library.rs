@@ -227,6 +227,14 @@ impl Game {
         std::iter::once(self.rom_id).chain(self.sibling_ids.iter().copied())
     }
 
+    /// Keep every build `old` stood for that this one does not name: a tile put in place of another
+    /// loses none of its builds until RomM has been asked which they are.
+    pub fn adopt_builds(&mut self, old: &Game) {
+        let missing: Vec<i64> = old.builds().filter(|id| !self.builds().any(|own| own == *id)).collect();
+        self.file_stems.extend(old.file_stems.iter().filter(|(id, _)| missing.contains(id)).cloned());
+        self.sibling_ids.extend(missing);
+    }
+
     /// Build a game from a RomM rom. `played` is the ungrouped rom id → `last_played` map, so a
     /// game played through a non-representative sibling build still surfaces as recent.
     pub fn from_rom(rom: &Rom, system_id: &str, host: &str, played: &HashMap<i64, String>) -> Self {
@@ -449,6 +457,12 @@ impl Library {
             }
         }
         Self { systems, games, by_system, listed, total_games, by_id, tile_of, generation: next_generation() }
+    }
+
+    /// This library with `game` for the tile `old` — the same game, under another of its builds.
+    pub fn with_tile(&self, old: i64, game: Game) -> Self {
+        let games = self.games.iter().filter(|g| g.rom_id != old && g.rom_id != game.rom_id).cloned().chain([game.clone()]);
+        Self::new(self.systems.clone(), games.collect())
     }
 
     /// Which library this is — see the field.

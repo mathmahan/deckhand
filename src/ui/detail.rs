@@ -117,6 +117,8 @@ pub enum Action {
     /// What RomM keeps beside the game — a manual, a hack, a translation — to put on this device or
     /// take off it. Only on a game that has any, and only once the game is here.
     Extras,
+    /// Which of the game's builds stands for it. Only on a game with more than one.
+    MainVersion,
     Favourite,
     /// Keep it when a space budget makes room — see [`crate::downloads::storage`].
     Pin,
@@ -129,13 +131,14 @@ pub enum Action {
 }
 
 impl Action {
-    pub const ALL: [Action; 8] = [
+    pub const ALL: [Action; 9] = [
         Action::Download,
         Action::Saves,
         // Beside the saves, which is what it is about, and before the actions about the game's
         // files rather than its progress.
         Action::NewPlaythrough,
         Action::Extras,
+        Action::MainVersion,
         Action::Favourite,
         Action::Pin,
         Action::Steam,
@@ -143,10 +146,18 @@ impl Action {
     ];
 
     /// The actions the page draws, in order: all of them, but Extras only for a game with extras on
-    /// this device to offer. Every other action is drawn either way and says why it can't, when it
-    /// can't — a game without extras is most games, and a button that is never live is just noise.
-    pub fn shown(extras: bool) -> Vec<Action> {
-        Self::ALL.into_iter().filter(|a| *a != Action::Extras || extras).collect()
+    /// this device to offer, and Main version only for one with `versions` to choose between. Every
+    /// other action is drawn either way and says why it can't, when it can't — a game without either
+    /// is most games, and a button that is never live is just noise.
+    pub fn shown(extras: bool, versions: bool) -> Vec<Action> {
+        Self::ALL
+            .into_iter()
+            .filter(|action| match action {
+                Action::Extras => extras,
+                Action::MainVersion => versions,
+                _ => true,
+            })
+            .collect()
     }
 
     fn label(self, sync: &SyncState, pinned: bool, missing: bool, in_steam: bool, favourite: bool) -> String {
@@ -166,6 +177,7 @@ impl Action {
             },
             Action::Saves => "Saves & states".into(),
             Action::Extras => "Extras".into(),
+            Action::MainVersion => "Main version".into(),
             // The word carries it, as the Kotlin app has it: a heart glyph comes from a fallback
             // face, set tight against the word.
             Action::Favourite => if favourite { "Favourited".into() } else { "Favourite".into() },
@@ -189,7 +201,7 @@ impl Action {
             (Action::Download, SyncState::RemoteOnly | SyncState::Failed(_)) if missing => {
                 Some("isn't on RomM's disk, so there is nothing to download — rescan its platform in RomM")
             }
-            (Action::Download | Action::Saves | Action::Favourite, _) => None,
+            (Action::Download | Action::Saves | Action::MainVersion | Action::Favourite, _) => None,
             // Not while the game itself is being fetched: both would write the one record of it.
             (Action::Extras, s) if s.is_busy() => Some("is downloading — its extras can be picked once that's done"),
             (Action::Extras, s) if s.is_here() => None,
@@ -441,7 +453,7 @@ fn actions<'a>(ctx: &DetailContext<'a>) -> Element<'a, Message> {
     let state = ctx.downloads.state_of(ctx.game.builds());
     let pinned = ctx.downloads.installed_builds(ctx.game.builds()).iter().any(|i| i.pinned);
     let mut buttons = row![].spacing(12);
-    let shown = Action::shown(ctx.extras);
+    let shown = Action::shown(ctx.extras, !ctx.game.sibling_ids.is_empty());
     for (i, action) in shown.iter().enumerate() {
         let primary = i == 0;
         // Held to the row: a button that went (Extras, with the game) can leave the cursor past it.
@@ -466,7 +478,7 @@ fn actions<'a>(ctx: &DetailContext<'a>) -> Element<'a, Message> {
 fn hints<'a>(ctx: &DetailContext<'a>) -> Element<'a, Message> {
     let press = match ctx.focus.zone {
         Zone::Actions => {
-            let shown = Action::shown(ctx.extras);
+            let shown = Action::shown(ctx.extras, !ctx.game.sibling_ids.is_empty());
             let state = ctx.downloads.state_of(ctx.game.builds());
             let pinned = ctx.downloads.installed_builds(ctx.game.builds()).iter().any(|i| i.pinned);
             let action = shown[ctx.focus.action.min(shown.len() - 1)];
