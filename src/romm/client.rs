@@ -489,15 +489,28 @@ impl RommClient {
         self.get_json(conn, &format!("/api/roms/{rom_id}")).await
     }
 
-    /// Which rom RomM holds under `rom_id` now (`GET /api/roms/{id}/simple`, RomM 5's light form of
-    /// one rom) — what a sync asks before it moves a game's saves under an id it kept.
+    /// Which rom RomM holds under `rom_id` now — what a sync asks before it moves a game's saves
+    /// under an id it kept.
     pub async fn fetch_rom_stamp(&self, conn: &Connection, rom_id: i64) -> Result<Option<Stamp>> {
-        match self.get_json::<Rom>(conn, &format!("/api/roms/{rom_id}/simple")).await {
-            Ok(rom) => Ok(rom.stamp()),
+        Ok(self.fetch_rom(conn, rom_id).await?.stamp())
+    }
+
+    /// One rom as the library's lists carry it (`GET /api/roms/{id}/simple`, RomM 5's light form of
+    /// it).
+    pub async fn fetch_rom(&self, conn: &Connection, rom_id: i64) -> Result<Rom> {
+        match self.get_json(conn, &format!("/api/roms/{rom_id}/simple")).await {
             // A RomM from before the light form: the whole rom says the same.
-            Err(e) if e.status == 404 => Ok(self.fetch_rom_detail(conn, rom_id).await?.stamp()),
-            Err(e) => Err(e),
+            Err(e) if e.status == 404 => self.get_json(conn, &format!("/api/roms/{rom_id}")).await,
+            answer => answer,
         }
+    }
+
+    /// `PUT /api/roms/{id}/props` — make this build the one that stands for its game, for this user.
+    /// RomM takes the others off it.
+    pub async fn set_main_version(&self, conn: &Connection, rom_id: i64) -> Result<()> {
+        let url = format!("{}/api/roms/{rom_id}/props", conn.host.trim_end_matches('/'));
+        let request = self.api(conn, reqwest::Method::PUT, url).json(&serde_json::json!({ "is_main_sibling": true }));
+        self.execute(request).await.map(|_| ())
     }
 
     /// Stream one of a rom's files to `dest`, reporting bytes written as they land.

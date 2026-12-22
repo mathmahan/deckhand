@@ -121,6 +121,10 @@ impl App {
                 Some(extra) => self.pick_extra(rom_id, extra),
                 None => Task::none(),
             },
+            Then::MainVersion { versions } => match versions.into_iter().nth(chosen) {
+                Some(version) => self.set_main_version(version),
+                None => Task::none(),
+            },
             Then::ShareNewSlots { reply } => {
                 reply.send(chosen == 0);
                 Task::none()

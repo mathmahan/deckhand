@@ -265,10 +265,10 @@ fn a_game_s_extras_on_romm_get_a_button_that_comes_in_without_moving_the_cursor(
     record.files = vec!["Game/Game.sfc".into()];
     app.downloads.finish(game.rom_id, Ok(record));
     let _ = app.update(Message::OpenDetail(game.rom_id));
-    assert_eq!(app.detail_actions(), Action::shown(false), "nothing known of its extras yet");
+    assert_eq!(app.detail_actions(), Action::shown(false, false), "nothing known of its extras yet");
 
     // On Favourite, past where Extras comes in, as RomM answers.
-    let favourite = Action::shown(false).iter().position(|a| *a == Action::Favourite).unwrap();
+    let favourite = Action::shown(false, false).iter().position(|a| *a == Action::Favourite).unwrap();
     for _ in 0..favourite {
         let _ = app.update(Message::Nav(Direction::Right));
     }
@@ -898,6 +898,16 @@ mod render {
         snapshot(&app, "detail");
         app.favourites.insert(game.rom_id);
         snapshot(&app, "detail-favourited");
+    }
+
+    #[test]
+    #[ignore = "draws pages to PNGs for a person to look at"]
+    fn render_main_version() {
+        let (mut app, _) = on_a_game_of_three_versions();
+        app.detail_focus.action = app.detail_actions().iter().position(|a| *a == crate::ui::detail::Action::MainVersion).unwrap();
+        snapshot(&app, "main-version-button");
+        let _ = app.update(Message::Activate);
+        snapshot(&app, "main-version-picker");
     }
 
     /// The game page with a wide box's cover, a row of screenshots and the achievements' heading;
@@ -4493,4 +4503,161 @@ fn the_state_pictures_row_turns_them_on_or_names_the_override_that_turns_them_of
     // Refused while RetroArch runs: said, and still off.
     let _ = app.update(Message::StatePicturesChanged(Err("RetroArch is running".into()), Ok(StatePictures { on: false, off_in: Vec::new() })));
     assert!(app.banner.as_deref().is_some_and(|b| b.contains("left off: RetroArch is running")), "{:?}", app.banner);
+}
+
+// ---- Choosing a game's main version ------------------------------------------------------------
+
+/// A paired app on the page of a game with three builds — `USA`, `Europe` and `Japan · Rev 1` — whose
+/// tile is of the first, opened from its system's grid.
+fn on_a_game_of_three_versions() -> (App, Game) {
+    let mut app = paired_fixtures(40);
+    let mut games = app.library.all_games().to_vec();
+    let game = {
+        let game = &mut games[3];
+        game.build = Some("USA".into());
+        game.sibling_ids = vec![9_001, 9_002];
+        game.last_played = Some("2026-05-01T10:00:00".into());
+        game.file_stems = vec![
+            (game.rom_id, "Lantern Legend (USA)".into()),
+            (9_001, "Lantern Legend (Europe)".into()),
+            (9_002, "Zauberlaterne (Japan) (Rev 1)".into()),
+        ];
+        game.clone()
+    };
+    let counts = app.library.systems.iter().map(|s| (s.id.clone(), 10)).collect();
+    app.system_counts = counts;
+    app.library = Arc::new(Library::new(app.library.systems.clone(), games));
+    app.rebuild_shelves();
+    let _ = app.update(Message::OpenSystem(game.system_id.clone()));
+    let _ = app.update(Message::OpenDetail(game.rom_id));
+    app.banner = None;
+    (app, game)
+}
+
+/// RomM's answer for the build `id`, as its tile: `siblings` are the others it names.
+fn rom_answer(id: i64, name: &str, stem: &str, siblings: &[(i64, &str)]) -> Box<crate::romm::models::Rom> {
+    let siblings: Vec<_> = siblings.iter().map(|(id, stem)| serde_json::json!({ "id": id, "fs_name_no_ext": stem })).collect();
+    Box::new(
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": name, "fs_name_no_ext": stem, "regions": ["Japan"], "revision": "1", "sibling_roms": siblings,
+        }))
+        .unwrap(),
+    )
+}
+
+#[test]
+fn main_version_is_offered_on_a_game_with_several_and_marks_the_one_it_is() {
+    use crate::ui::detail::Action;
+    let (mut app, game) = on_a_game_of_three_versions();
+    assert!(app.detail_actions().contains(&Action::MainVersion));
+    app.downloads.adopt(vec![installed(9_001, &game.title, 1 << 20)]);
+
+    let _ = app.update(Message::DetailAction(Action::MainVersion));
+    let pick = &app.pick.as_ref().expect("the picker").picker;
+    let rows: Vec<(&str, Option<&str>, &str)> = pick.rows.iter().map(|r| (r.label.as_str(), r.mark.as_deref(), r.aside.as_str())).collect();
+    assert_eq!(rows, [("USA", Some("main version"), ""), ("Europe", None, "On this device"), ("Japan · Rev 1", None, "")]);
+    let _ = app.view();
+
+    // A game with one build has nothing to choose.
+    app.pick = None;
+    let one = app.library.all_games().iter().find(|g| g.sibling_ids.is_empty()).unwrap().rom_id;
+    let _ = app.update(Message::OpenDetail(one));
+    assert!(!app.detail_actions().contains(&Action::MainVersion));
+}
+
+#[test]
+fn a_main_version_chosen_is_the_games_tile_everywhere_with_its_builds_and_its_history() {
+    let (mut app, game) = on_a_game_of_three_versions();
+    app.favourites.insert(game.rom_id);
+    app.downloads.adopt(vec![installed(game.rom_id, &game.title, 1 << 20)]);
+    let shown = app.library.all_games().len();
+    let version = crate::downloads::choice::versions(&game).remove(2);
+    assert_eq!(version.rom_id, 9_002);
+
+    // RomM names only the American build beside it: the European one is not lost for that.
+    let rom = rom_answer(9_002, "Zauberlaterne", "Zauberlaterne (Japan) (Rev 1)", &[(game.rom_id, "Lantern Legend (USA)")]);
+    let _ = app.update(Message::MainVersionSet { version, result: Ok(Some(rom)) });
+
+    assert_eq!(app.library.all_games().len(), shown, "one tile for another");
+    assert!(app.library.game(game.rom_id).is_none(), "the old build has no tile of its own");
+    let now = app.library.game(9_002).expect("the new tile").clone();
+    assert_eq!((now.title.as_str(), now.system_id.as_str()), ("Zauberlaterne", game.system_id.as_str()));
+    let mut builds: Vec<i64> = now.builds().collect();
+    builds.sort_unstable();
+    let mut before: Vec<i64> = game.builds().collect();
+    before.sort_unstable();
+    assert_eq!(builds, before);
+    assert_eq!(now.file_stems.len(), 3, "each still found by its save's name");
+    assert_eq!(now.last_played, game.last_played, "played as any build of it");
+
+    // The page is still the game's, its grid's cursor on it, and what is here still plays.
+    assert!(matches!(&app.screen, Screen::Browsing(Route::Detail { rom_id: 9_002, .. })), "{}", app.screen_name());
+    assert_eq!(app.game_state(9_002), crate::downloads::SyncState::Installed);
+    assert!(app.shelves.iter().any(|s| s.id == "installed" && s.games.iter().any(|g| g.rom_id == 9_002)));
+    assert!(app.banner.as_deref().unwrap().starts_with("Japan · Rev 1 is the main version"), "{:?}", app.banner);
+    let view = app.scope_view(&Scope::System(game.system_id.clone())).0;
+    let at = view.position_of(9_002);
+    assert_eq!(at, Some(app.browse_focus.index()));
+
+    // Its system is read again, whatever its count says — by this start or the next.
+    assert!(!app.system_counts.contains_key(&game.system_id));
+    let _ = app.view();
+}
+
+#[test]
+fn a_main_version_chosen_has_the_games_like_it_asked_for_again() {
+    // How much is set going, when the games like the new tile are known already or not.
+    let asked = |known: bool| {
+        let (mut app, game) = on_a_game_of_three_versions();
+        if known {
+            app.similar.insert(9_001, Vec::new());
+        }
+        let version = crate::downloads::choice::versions(&game).remove(1);
+        let rom = rom_answer(9_001, "Lantern Legend", "Lantern Legend (Europe)", &[(game.rom_id, "Lantern Legend (USA)")]);
+        app.update(Message::MainVersionSet { version, result: Ok(Some(rom)) }).units()
+    };
+    assert_eq!(asked(false), asked(true) + 1, "they are kept by the tile, so the page would lose its row of them");
+}
+
+#[test]
+fn a_library_read_from_before_a_main_version_was_chosen_does_not_bring_the_old_one_back() {
+    let (mut app, game) = on_a_game_of_three_versions();
+    let loaded = |app: &App, version_edits: u64, library: &Library| {
+        Message::LibraryProgress(Progress::Loaded(Arc::new(Loaded {
+            library: library.clone(),
+            collections: Vec::new(),
+            counts: app.library.systems.iter().map(|s| (s.id.clone(), 10)).collect(),
+            read_at: None,
+            version_edits,
+        })))
+    };
+    let (before, began) = (Library::clone(&app.library), app.version_edits);
+    let version = crate::downloads::choice::versions(&game).remove(1);
+    let rom = rom_answer(9_001, "Lantern Legend", "Lantern Legend (Europe)", &[(game.rom_id, "Lantern Legend (USA)"), (9_002, "Zauberlaterne (Japan) (Rev 1)")]);
+    let _ = app.update(Message::MainVersionSet { version, result: Ok(Some(rom)) });
+
+    let _ = app.update(loaded(&app, began, &before));
+    assert!(app.library.game(9_001).is_some(), "the sync that was already running is not taken");
+    assert!(!app.system_counts.contains_key(&game.system_id), "nor its counts");
+
+    // One begun after it is — here one where the choice was made anew in RomM's web app since.
+    let _ = app.update(loaded(&app, app.version_edits, &before));
+    assert!(app.library.game(game.rom_id).is_some());
+    assert!(matches!(&app.screen, Screen::Browsing(Route::Detail { rom_id, .. }) if *rom_id == game.rom_id), "and the page goes with it");
+}
+
+#[test]
+fn a_main_version_romm_refuses_leaves_the_game_as_it_was() {
+    let (mut app, game) = on_a_game_of_three_versions();
+    let versions = crate::downloads::choice::versions(&game);
+    let _ = app.update(Message::MainVersionSet { version: versions[1].clone(), result: Err("Could not reach the server (timed out).".into()) });
+    assert!(app.library.game(game.rom_id).is_some());
+    assert!(app.banner.as_deref().unwrap().contains("keeps its main version"), "{:?}", app.banner);
+    assert!(app.system_counts.contains_key(&game.system_id));
+
+    // Taken, but the rom could not be read after: said, and left to the library's own read.
+    let _ = app.update(Message::MainVersionSet { version: versions[1].clone(), result: Ok(None) });
+    assert!(app.library.game(game.rom_id).is_some());
+    assert!(!app.system_counts.contains_key(&game.system_id));
+    let _ = app.view();
 }

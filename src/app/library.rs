@@ -50,6 +50,7 @@ impl App {
         };
         let client = self.client.clone();
         let cached_counts = self.system_counts.clone();
+        let version_edits = self.version_edits;
         let since = self.library_read_at.clone();
         // The cached games, by system, so the ones that did not move can be handed straight back.
         let cached_games: HashMap<String, Vec<Game>> = self
@@ -153,6 +154,7 @@ impl App {
                         collections,
                         counts,
                         read_at,
+                        version_edits,
                     })))
                     .await;
             }),
@@ -165,6 +167,7 @@ impl App {
             return Task::none();
         };
         let client = self.client.clone();
+        let version_edits = self.version_edits;
 
         Task::run(
             iced::stream::channel(64, move |mut output: Sender<Progress>| async move {
@@ -241,6 +244,7 @@ impl App {
                         collections,
                         counts,
                         read_at,
+                        version_edits,
                     })))
                     .await;
             }),
@@ -285,7 +289,13 @@ impl App {
                     collections: arc.collections.clone(),
                     counts: arc.counts.clone(),
                     read_at: arc.read_at.clone(),
+                    version_edits: arc.version_edits,
                 });
+                // Read from before a main version was chosen here, so it may still have the game under
+                // the old one: read again.
+                if loaded.version_edits != self.version_edits {
+                    return self.sync_library();
+                }
                 self.library = Arc::new(loaded.library);
                 self.match_downloads();
                 self.favourites = favourites_of(&loaded.collections);
@@ -295,26 +305,15 @@ impl App {
                 self.library_read_at = loaded.read_at;
                 // Written after the library is whole, not per system: a cache is only worth having
                 // if reading it back is the same as not having fetched at all.
-                // Off the UI thread: some 5 MB of JSON, which held up the first frame of the new library.
-                let write_cache = match &self.settings.connection {
-                    Some(connection) => {
-                        let (host, library, collections, counts, read_at) = (
-                            connection.host.clone(),
-                            Arc::clone(&self.library),
-                            self.collections.clone(),
-                            self.system_counts.clone(),
-                            self.library_read_at.clone(),
-                        );
-                        Task::future(off_thread(move || cache::save(&host, &library, &collections, &counts, read_at.as_deref()))).discard()
-                    }
-                    None => Task::none(),
-                };
+                let write_cache = self.write_library_cache();
                 self.rebuild_shelves();
                 // Keep the route across a refresh: pressing Refresh from a system grid should
                 // return to that grid, not throw you back to Home.
                 if !matches!(self.screen, Screen::Browsing(_)) {
                     self.screen = Screen::Browsing(Route::Home);
                 }
+                // The page on screen may be of a game whose main version was changed in RomM.
+                let follow = self.follow_tiles();
                 // The first library this session — opening without a cache, or just paired — is when
                 // every save is synced.
                 let sweep = self.sweep_once();
@@ -332,6 +331,7 @@ impl App {
                 // every sync would fall back to the engine from before RomM's sync sessions.
                 Task::batch([
                     self.fetch_art(),
+                    follow,
                     collections,
                     self.detect_games(),
                     write_cache,
@@ -344,6 +344,20 @@ impl App {
                 ])
             }
         }
+    }
+
+    /// Keep the library on disk as it stands, for the next start to open on.
+    pub(super) fn write_library_cache(&self) -> Task<Message> {
+        let Some(connection) = &self.settings.connection else { return Task::none() };
+        let (host, library, collections, counts, read_at) = (
+            connection.host.clone(),
+            Arc::clone(&self.library),
+            self.collections.clone(),
+            self.system_counts.clone(),
+            self.library_read_at.clone(),
+        );
+        // Off the UI thread: some 5 MB of JSON, which held up the first frame of the new library.
+        Task::future(off_thread(move || cache::save(&host, &library, &collections, &counts, read_at.as_deref()))).discard()
     }
 
     /// Look for games already in the downloads folder that no record names — see

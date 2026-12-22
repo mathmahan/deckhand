@@ -31,11 +31,13 @@ impl App {
 
     /// The actions the page on screen draws, in order — what its cursor moves along.
     pub(super) fn detail_actions(&self) -> Vec<crate::ui::detail::Action> {
-        let extras = match &self.screen {
-            Screen::Browsing(Route::Detail { rom_id, .. }) => self.has_extras(*rom_id),
-            _ => false,
+        let (extras, versions) = match &self.screen {
+            Screen::Browsing(Route::Detail { rom_id, .. }) => {
+                (self.has_extras(*rom_id), self.game_of(*rom_id).is_some_and(|g| !g.sibling_ids.is_empty()))
+            }
+            _ => (false, false),
         };
-        crate::ui::detail::Action::shown(extras)
+        crate::ui::detail::Action::shown(extras, versions)
     }
 
     /// Ask RomM what the build of `rom_id`'s game on this device holds — every time its page opens,
