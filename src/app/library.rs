@@ -336,6 +336,7 @@ impl App {
                     self.detect_games(),
                     write_cache,
                     self.load_awarded(),
+                    self.load_for_you(false),
                     self.ensure_device(),
                     self.claim_installs(),
                     offer,

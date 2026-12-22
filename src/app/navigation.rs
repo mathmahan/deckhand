@@ -504,6 +504,8 @@ impl App {
             Pad::Erase if matches!(self.screen, Screen::Browsing(Route::Sync { .. })) => Message::SyncNow,
             // On a game's Saves page, pin the moment under the cursor: the X its rows show.
             Pad::Erase if let Screen::Browsing(Route::Saves { rom_id, .. }) = self.screen => Message::PinSnapshot(rom_id),
+            // On Home and in the Library, a game at random: the X their Random button shows.
+            Pad::Erase if matches!(self.screen, Screen::Browsing(Route::Home | Route::Browse { .. })) => Message::RandomGame,
             Pad::Erase => return Task::none(),
             Pad::PrevTab => Message::CycleTab(-1),
             Pad::NextTab => Message::CycleTab(1),

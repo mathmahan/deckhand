@@ -174,13 +174,32 @@ impl App {
                 self.detail_focus = Default::default();
                 self.detail_offset = 0.0;
                 self.screen = Screen::Browsing(Route::Detail { rom_id, from: Box::new(from) });
-                Task::batch([self.scroll_page_to_top(), self.load_saves(rom_id), self.load_achievements(rom_id), self.load_files(rom_id)])
+                Task::batch([
+                    self.scroll_page_to_top(),
+                    self.load_saves(rom_id),
+                    self.load_achievements(rom_id),
+                    self.load_files(rom_id),
+                    self.load_similar(rom_id),
+                ])
             }
+            Message::RandomGame => self.random_game(),
+            Message::ForYouLoaded(result) => self.for_you_loaded(result),
+            Message::SimilarLoaded(rom_id, result) => self.similar_loaded(rom_id, result),
             Message::Back => {
-                if let Screen::Browsing(Route::Detail { from, .. } | Route::Search { from } | Route::Saves { from, .. } | Route::Sync { from }) = &self.screen {
-                    self.screen = Screen::Browsing((**from).clone());
+                let Screen::Browsing(route) = &self.screen else { return Task::none() };
+                let (Route::Detail { from, .. } | Route::Search { from } | Route::Saves { from, .. } | Route::Sync { from }) = route else {
+                    return Task::none();
+                };
+                let left = match (route, from.as_ref()) {
+                    (Route::Detail { rom_id, .. }, Route::Detail { rom_id: to, .. }) => Some((*rom_id, *to)),
+                    _ => None,
+                };
+                self.screen = Screen::Browsing((**from).clone());
+                match left {
+                    Some((left, to)) => self.back_to_similar(left, to),
+                    // The page is drawn anew, from its top: down it to where its cursor still is.
+                    None => self.scroll_cursor_into_view(),
                 }
-                Task::none()
             }
             Message::Pad(pad) => self.on_pad(pad),
             Message::OpenSaves(rom_id) => {
@@ -330,6 +349,7 @@ impl App {
                     ("[", false) => self.update(Message::CycleSystem(-1)),
                     ("]", false) => self.update(Message::CycleSystem(1)),
                     ("/", false) | ("f", true) => self.update(Message::OpenSearch),
+                    ("r", false) => self.random_game(),
                     _ => Task::none(),
                 }
             }

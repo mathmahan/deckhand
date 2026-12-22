@@ -28,7 +28,7 @@ use crate::covers::{self, Cover, CoverMeta, Covers};
 use crate::downloads::{self, Downloads, QueueItem};
 use crate::focus::HomeFocus;
 use crate::library::{home_shelves, Game, Library, Shelf, System};
-use crate::romm::models::Collection;
+use crate::romm::models::{Collection, Suggestion};
 use crate::romm::{host_candidates, normalize_code, ApiError, RommClient, RomQuery, FETCH_PARALLELISM};
 use crate::systems;
 use crate::theme;
@@ -41,6 +41,7 @@ use crate::ui::tab_bar::{tab_bar, Tab};
 mod art;
 mod browse;
 mod detail;
+mod discover;
 mod dispatch;
 mod download;
 mod eden;
@@ -129,6 +130,12 @@ pub enum Message {
     /// Open a collection's grid, by key. From a card on the Collections page or the Browse list.
     OpenCollection(String),
     OpenDetail(i64),
+    /// Open a game picked at random from what the page shows — see [`App::random_game`].
+    RandomGame,
+    /// RomM's picks for this user arrived, or could not.
+    ForYouLoaded(Result<Vec<Suggestion>, String>),
+    /// The games like the one of this id, by theirs, best first, or why RomM could not say.
+    SimilarLoaded(i64, Result<Vec<i64>, String>),
     /// Leave the current page for the one that opened it.
     Back,
     FilterSelected(crate::view_model::Filter),
@@ -480,6 +487,13 @@ pub struct App {
     /// last said — for the spotlight. None until it has been asked, and for a user with no
     /// RetroAchievements account linked; a game missing from it has none earned.
     awarded: Option<HashMap<i64, usize>>,
+    /// What RomM would have this user play next, best first, as it last said: Home's *For you*. Empty
+    /// until it has, and with a RomM from before it made picks.
+    for_you: Vec<crate::library::Pick>,
+    /// The games RomM finds most like each game whose page has been opened, best first, by rom id.
+    similar: HashMap<i64, Vec<i64>>,
+    /// The game last picked at random, which the next pick is not.
+    last_random: Option<i64>,
     collections_focus: crate::collections::CollectionsFocus,
     /// The smart and generated collections as RomM last answered — None until the Collections tab
     /// first asks. The player's own arrive with the library, in [`App::collections`].
@@ -726,6 +740,9 @@ impl App {
             spotlight_text: Default::default(),
             hero_titles: Default::default(),
             awarded: None,
+            for_you: Vec::new(),
+            similar: HashMap::new(),
+            last_random: None,
             collections_focus: Default::default(),
             collection_sources: None,
             all_collections: Default::default(),
@@ -903,9 +920,10 @@ impl App {
             let device = app.ensure_device();
             let detect = app.detect_games();
             let awarded = app.load_awarded();
+            let for_you = app.load_for_you(false);
             let installs = Task::done(Message::ClaimInstalls);
             let sweep = app.sweep_once();
-            return (app, Task::batch([measure, resume, Task::done(Message::SyncLibrary), device, detect, awarded, installs, sweep]));
+            return (app, Task::batch([measure, resume, Task::done(Message::SyncLibrary), device, detect, awarded, for_you, installs, sweep]));
         }
 
         (app, Task::batch([measure, resume, Task::done(Message::LoadLibrary)]))

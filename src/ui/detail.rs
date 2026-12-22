@@ -1,13 +1,14 @@
 //! The game detail page — a port of `browse/ui/DetailView.kt`.
 //!
 //! Drawn as Home is: the game's picture and its light behind the page, the cover beside the game's
-//! name and its facts, the actions in a row under them, then the screenshots, the description and
-//! the achievements. Every fact here comes off the library snapshot: the RomM list response already
-//! carries the summary, the metadata, the size and the screenshot paths, so opening a game costs no
-//! fetch and the page draws in the first frame.
+//! name and its facts, the actions in a row under them, then the screenshots, the description, the
+//! games like it and the achievements. The game's own facts come off the library snapshot: the RomM
+//! list response already carries the summary, the metadata, the size and the screenshot paths, so
+//! opening a game costs no fetch and the page draws in the first frame.
 //!
 //! The pad's cursor walks it in rows: the actions, the screenshots — any one of which opens over the
-//! whole window, see [`viewer`] — and the achievements' heading, which folds their list away.
+//! whole window, see [`viewer`] — the games like it, each a way to its own page, and the
+//! achievements' heading, which folds their list away.
 
 use iced::widget::{self as widget, button, column, container, image, mouse_area, row, scrollable, text, Space};
 use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Padding, Shadow, Vector};
@@ -18,6 +19,7 @@ use crate::covers::Covers;
 use crate::downloads::{Downloads, SyncState};
 use crate::library::Game;
 use crate::theme::{self, alpha, glass};
+use crate::ui::home;
 
 /// How tall the cover down the left is: about as tall as the facts beside it, so a wide box's
 /// cover does not take half the page.
@@ -33,6 +35,9 @@ pub const SHOTS_SHOWN: usize = 8;
 const SHOT_INSET: f32 = 3.0;
 
 const SHOT_GAP: f32 = 12.0;
+
+/// Between the similar games' cards: more than between screenshots, whose names do not run together.
+const CARD_GAP: f32 = 16.0;
 
 /// Between the page's parts: the cover and facts, the actions, and each section under them.
 const SECTION_GAP: f32 = 28.0;
@@ -51,12 +56,13 @@ pub fn detail_id() -> widget::Id {
     widget::Id::new("detail-page")
 }
 
-/// The row of actions, the screenshots and the achievements' heading, each as the part of the page
-/// the cursor brings into view when it lands there.
+/// The row of actions, the screenshots, the games like this one and the achievements' heading, each as
+/// the part of the page the cursor brings into view when it lands there.
 pub fn part_id(zone: Zone) -> widget::Id {
     match zone {
         Zone::Actions => widget::Id::new("detail-actions"),
         Zone::Shots => widget::Id::new("detail-shots"),
+        Zone::Similar => widget::Id::new("detail-similar"),
         Zone::Achievements => widget::Id::new("detail-achievements"),
     }
 }
@@ -66,12 +72,18 @@ pub fn shots_strip_id() -> widget::Id {
     widget::Id::new("detail-shots-strip")
 }
 
+/// The similar games' own row, which scrolls sideways too.
+pub fn similar_strip_id() -> widget::Id {
+    widget::Id::new("detail-similar-strip")
+}
+
 /// The detail page's own cursor: which row it is on, and where along it.
 #[derive(Debug, Default)]
 pub struct DetailFocus {
     pub zone: Zone,
     pub action: usize,
     pub shot: usize,
+    pub similar: usize,
     /// The screenshot open over the whole window, if one is — see [`viewer`].
     pub viewing: Option<usize>,
 }
@@ -82,17 +94,23 @@ pub enum Zone {
     #[default]
     Actions,
     Shots,
-    /// The heading over the achievements, which opens and closes their list.
+    /// The games like this one.
+    Similar,
+    /// The heading over the achievements, which opens and closes their list. Last, so that Down reads
+    /// on through the open list.
     Achievements,
 }
 
 impl Zone {
-    /// The rows a page has: the actions always, the screenshots and the achievements where the
-    /// game has any.
-    pub fn of(shots: usize, achievements: u32) -> Vec<Zone> {
+    /// The rows a page has: the actions always, the screenshots, the similar games and the
+    /// achievements where the game has any.
+    pub fn of(shots: usize, similar: usize, achievements: u32) -> Vec<Zone> {
         let mut zones = vec![Zone::Actions];
         if shots > 0 {
             zones.push(Zone::Shots);
+        }
+        if similar > 0 {
+            zones.push(Zone::Similar);
         }
         if achievements > 0 {
             zones.push(Zone::Achievements);
@@ -233,6 +251,10 @@ pub struct DetailContext<'a> {
     pub achievements: Option<&'a Result<std::sync::Arc<crate::achievements::GameAchievements>, String>>,
     /// RomM has extras of the build on this device to offer — see [`Action::Extras`].
     pub extras: bool,
+    /// The games like this one that are in the library, best first; none until RomM has said.
+    pub similar: Vec<&'a Game>,
+    /// For the similar games' systems, and the shapes of their covers.
+    pub library: &'a crate::library::Library,
     /// The achievements' list is open under its heading.
     pub achievements_open: bool,
     /// For dates: a game played this year says "1 Oct", one played before says the year too.
@@ -261,7 +283,7 @@ pub fn detail_view<'a>(ctx: &DetailContext<'a>) -> Element<'a, Message> {
         Space::new().height(Length::Fixed(24.0)),
         container(actions(ctx)).id(part_id(Zone::Actions)),
     ];
-    for section in [screenshots(ctx), about(game), achievements(ctx)].into_iter().flatten() {
+    for section in [screenshots(ctx), about(game), similar(ctx), achievements(ctx)].into_iter().flatten() {
         page = page.push(Space::new().height(Length::Fixed(SECTION_GAP))).push(section);
     }
     let margin = crate::ui::tab_bar::MARGIN;
@@ -476,6 +498,7 @@ fn hints<'a>(ctx: &DetailContext<'a>) -> Element<'a, Message> {
             Some(label)
         }
         Zone::Shots => Some("View".to_string()),
+        Zone::Similar => Some("Open".to_string()),
         Zone::Achievements => Some(if ctx.achievements_open { "Hide" } else { "Show" }.to_string()),
     };
     let mut hints: Vec<(&str, String)> = press.map(|words| ("A", words)).into_iter().collect();
@@ -715,21 +738,7 @@ fn screenshots<'a>(ctx: &DetailContext<'a>) -> Option<Element<'a, Message>> {
             )
             .padding(SHOT_INSET)
             .on_press(Message::ViewShot(i))
-            .style(move |_, status| button::Style {
-                background: None,
-                border: Border {
-                    color: if lit {
-                        theme::INK
-                    } else if matches!(status, button::Status::Hovered) {
-                        theme::FOCUS_RING
-                    } else {
-                        Color::TRANSPARENT
-                    },
-                    width: 2.0,
-                    radius: (6.0 + SHOT_INSET).into(),
-                },
-                ..Default::default()
-            }),
+            .style(tile_style(lit)),
         );
     }
 
@@ -737,17 +746,103 @@ fn screenshots<'a>(ctx: &DetailContext<'a>) -> Option<Element<'a, Message>> {
         container(column![
             heading("Screenshots"),
             Space::new().height(Length::Fixed(12.0)),
-            scrollable(strip)
-                .id(shots_strip_id())
-                .on_scroll(|_| Message::Scrolled)
-                .direction(scrollable::Direction::Horizontal(
-                    scrollable::Scrollbar::new().width(5).scroller_width(5).spacing(6),
-                ))
-                .width(Length::Fill),
+            sideways(strip, shots_strip_id()),
         ])
         .id(part_id(Zone::Shots))
         .into(),
     )
+}
+
+/// Where similar game `index`'s card sits along its row, left and right, ring and all — for scrolling
+/// the row to it.
+pub fn similar_span(games: &[&Game], covers: &Covers, library: &crate::library::Library, index: usize) -> (f32, f32) {
+    let card = |game: &Game| home::card_width(game, home::COVER_H, covers, library) + 2.0 * SHOT_INSET;
+    let left: f32 = games.iter().take(index).map(|game| card(game) + CARD_GAP).sum();
+    (left, left + games.get(index).map_or(0.0, |game| card(game)))
+}
+
+/// The games on the server most like this one, in a row that scrolls sideways: each a cover over its
+/// name and system, and a way to its page. Named, unlike a shelf's on Home, which has a spotlight to
+/// say what the cursor is on.
+fn similar<'a>(ctx: &DetailContext<'a>) -> Option<Element<'a, Message>> {
+    if ctx.similar.is_empty() {
+        return None;
+    }
+    let cursor = (ctx.focus.zone == Zone::Similar).then(|| ctx.focus.similar.min(ctx.similar.len() - 1));
+
+    let mut strip = row![].spacing(CARD_GAP);
+    for (i, game) in ctx.similar.iter().copied().enumerate() {
+        let lit = cursor == Some(i);
+        let width = home::card_width(game, home::COVER_H, ctx.covers, ctx.library);
+        let system = ctx.library.system_name(&game.system_id);
+        let art: Element<Message> = match game.cover_url.as_deref().and_then(|url| ctx.covers.handle(url)) {
+            Some(handle) => image(handle.clone())
+                .content_fit(ContentFit::Cover)
+                .width(Length::Fixed(width))
+                .height(Length::Fixed(home::COVER_H))
+                .border_radius(6.0)
+                .into(),
+            None => home::placeholder(game, system, 14.0, if lit { 1.0 } else { 0.0 }),
+        };
+        let cover = container(home::badged(art, &ctx.downloads.state_of(game.builds())))
+            .width(Length::Fixed(width))
+            .height(Length::Fixed(home::COVER_H));
+        let line = |words: &str, size: f32| {
+            text(home::truncate(words, home::chars_across(width, size))).size(size).wrapping(iced::widget::text::Wrapping::None)
+        };
+        let card = button(cover).padding(SHOT_INSET).on_press(Message::OpenDetail(game.rom_id)).style(tile_style(lit));
+        strip = strip.push(
+            column![
+                card,
+                container(column![
+                    line(&game.title, 14.0).font(theme::MEDIUM).color(if lit { theme::INK } else { alpha(theme::INK, 0.82) }),
+                    line(system, 12.0).color(alpha(theme::INK, 0.55)),
+                ])
+                .padding([0.0, SHOT_INSET]),
+            ]
+            .spacing(5),
+        );
+    }
+
+    Some(
+        container(column![
+            heading("Similar games"),
+            Space::new().height(Length::Fixed(12.0)),
+            sideways(strip, similar_strip_id()),
+        ])
+        .id(part_id(Zone::Similar))
+        .into(),
+    )
+}
+
+/// A row that scrolls sideways, with its bar under it.
+fn sideways<'a>(strip: iced::widget::Row<'a, Message>, id: widget::Id) -> Element<'a, Message> {
+    scrollable(strip)
+        .id(id)
+        .on_scroll(|_| Message::Scrolled)
+        .direction(scrollable::Direction::Horizontal(scrollable::Scrollbar::new().width(5).scroller_width(5).spacing(6)))
+        .width(Length::Fill)
+        .into()
+}
+
+/// The ring round a picture in one of the page's rows: the brightest ink under the cursor, as a tile
+/// on Home has, and the muted accent under the pointer.
+fn tile_style(lit: bool) -> impl Fn(&iced::Theme, button::Status) -> button::Style {
+    move |_, status| button::Style {
+        background: None,
+        border: Border {
+            color: if lit {
+                theme::INK
+            } else if matches!(status, button::Status::Hovered) {
+                theme::FOCUS_RING
+            } else {
+                Color::TRANSPARENT
+            },
+            width: 2.0,
+            radius: (6.0 + SHOT_INSET).into(),
+        },
+        ..Default::default()
+    }
 }
 
 /// Screenshot `index` of the page's over the whole window, as large as fits: the full-size copy
