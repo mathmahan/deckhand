@@ -21,7 +21,8 @@
 //! removal all read, and three answers derived three ways would disagree. Removal is reversible on
 //! purpose — the files go, the record goes, and one press downloads the game again.
 //!
-//! Around it: what Download offers when a game has discs or other builds ([`choice`]), unpacking a
+//! Around it: what Download offers when a game has discs or other builds ([`choice`]), the builds that
+//! are files inside another ([`patched`]), unpacking a
 //! game that came as an archive ([`extract`]), and the space it all takes — the drive it goes on,
 //! a budget, and what makes room ([`storage`]). Not here: ES-DE publishing, which belongs to a
 //! feature this build does not have.
@@ -30,6 +31,7 @@ pub mod choice;
 pub mod detect;
 pub mod extract;
 pub mod layout;
+pub mod patched;
 pub mod storage;
 
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
@@ -42,7 +44,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::config::Connection;
 use crate::library::{Fingerprint, Library, Stamp};
-use crate::romm::models::RomFile;
+use crate::romm::models::{RomDetail, RomFile};
 use crate::romm::RommClient;
 
 /// How many downloads run at once. The Kotlin queue's own gate: a second request keeps the link
@@ -128,6 +130,17 @@ pub struct QueueItem {
     /// [`label`]: QueueItem::label
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub extra: bool,
+    /// For a version RomM keeps inside a game's folder, where that is: `rom_id` is then this device's
+    /// own id for it — see [`patched`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inside: Option<patched::Inside>,
+}
+
+impl QueueItem {
+    /// The rom RomM knows this by: its own, or the one a version is inside.
+    pub fn rom(&self) -> i64 {
+        self.inside.as_ref().map_or(self.rom_id, |i| i.rom_id)
+    }
 }
 
 /// One game on this device: where its files are, and what they are.
@@ -146,6 +159,10 @@ pub struct Installed {
     #[serde(default)]
     pub host: String,
     pub rom_id: i64,
+    /// For a version RomM keeps inside a game's folder, that game: `rom_id` is then this device's own
+    /// id for the version, which RomM knows nothing of — see [`patched`]. Ask by [`Installed::rom`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inside: Option<i64>,
     pub title: String,
     pub system_id: String,
     /// RomM's id for the platform, which is what its BIOS is listed under. None on a record written
@@ -207,9 +224,17 @@ pub struct Installed {
     /// until it does — see [`Downloads::reconcile`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub astray: bool,
+    /// RomM put a patch on a file the patch says it was not made for, so this may not run.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub ill_fitting: bool,
 }
 
 impl Installed {
+    /// The rom RomM knows this by: its own, or the one a version is inside.
+    pub fn rom(&self) -> i64 {
+        self.inside.unwrap_or(self.rom_id)
+    }
+
     /// Absolute paths of everything this install owns.
     pub fn paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
         self.files.iter().map(|f| self.dir.join(f))
@@ -425,8 +450,11 @@ impl Downloads {
     /// build being fetched shows while it runs; otherwise a game with a build here is here (an
     /// update waiting first), and a failure shows only for a game with nothing here — a failed
     /// attempt at another build is the Downloads page's to retry, not a reason to stop playing.
+    ///
+    /// A version inside one of the builds ([`patched`]) is a build of the game too, and `builds` need
+    /// not name it.
     pub fn state_of(&self, builds: impl IntoIterator<Item = i64>) -> SyncState {
-        let states: Vec<SyncState> = builds.into_iter().map(|id| self.state(id)).collect();
+        let states: Vec<SyncState> = self.with_versions(builds).into_iter().map(|id| self.state(id)).collect();
         let pick = |want: &dyn Fn(&SyncState) -> bool| states.iter().find(|s| want(s)).cloned();
         pick(&SyncState::is_busy)
             .or_else(|| pick(&|s| matches!(s, SyncState::UpdateAvailable)))
@@ -435,9 +463,43 @@ impl Downloads {
             .unwrap_or_default()
     }
 
-    /// The records of every build in `builds` that is on this device, in the order given.
+    /// The records of every build in `builds` that is on this device, in the order given, and of the
+    /// versions inside them after.
     pub fn installed_builds(&self, builds: impl IntoIterator<Item = i64>) -> Vec<&Installed> {
-        builds.into_iter().filter_map(|id| self.installed(id)).collect()
+        self.with_versions(builds).into_iter().filter_map(|id| self.installed(id)).collect()
+    }
+
+    /// `builds`, and every version inside one of them that this knows of: here, on its way, or failed.
+    /// The library names none — RomM's list says nothing of a game's files — so this is what does.
+    pub fn with_versions(&self, builds: impl IntoIterator<Item = i64>) -> Vec<i64> {
+        let mut all: Vec<i64> = builds.into_iter().collect();
+        let named = all.len();
+        for (id, rom) in self.versions() {
+            if all[..named].contains(&rom) && !all.contains(&id) {
+                all.push(id);
+            }
+        }
+        all
+    }
+
+    /// The rom RomM knows `id` by: `id` itself, but for a version the rom it is inside. A version this
+    /// knows nothing of any more keeps its own id, which is no game's.
+    pub fn rom_of(&self, id: i64) -> i64 {
+        if !patched::is_version(id) {
+            return id;
+        }
+        self.versions().find(|(version, _)| *version == id).map_or(id, |(_, rom)| rom)
+    }
+
+    /// Every version this server's records and queue hold, with the rom it is inside.
+    fn versions(&self) -> impl Iterator<Item = (i64, i64)> + '_ {
+        let here = self.mine().filter_map(|i| Some((i.rom_id, i.inside?)));
+        let coming = self
+            .in_progress()
+            .map(|(item, _)| item)
+            .chain(self.failures().map(|(item, _)| item))
+            .filter_map(|item| Some((item.rom_id, item.inside.as_ref()?.rom_id)));
+        here.chain(coming)
     }
 
     /// Hold every record of this server to what RomM keeps under its id now, in `library`.
@@ -454,6 +516,10 @@ impl Downloads {
     /// - Otherwise it is set aside with its files, out of every list, sync and launch, and looked for
     ///   again at the next load.
     ///
+    /// A version inside a rom ([`patched`]) goes by that rom: it is what it was for as long as the rom
+    /// is. When it isn't, nothing here can say which of a rebuilt RomM's files is this one, so it is set
+    /// aside, and only comes back when its rom has its id again.
+    ///
     /// An id the library does not hold at all is left as it is: a system that failed to load says
     /// nothing about the games on it.
     pub fn reconcile(&mut self, library: &Library) -> Reconciled {
@@ -463,8 +529,8 @@ impl Downloads {
         let mut strays = Vec::new();
         let keys: Vec<_> = self.installed.keys().filter(|(h, _)| same_host(h, &host)).cloned().collect();
         for key in keys {
-            let Some(now) = library.stamp(key.1) else { continue };
             let Some(record) = self.installed.get_mut(&key) else { continue };
+            let Some(now) = library.stamp(record.rom()) else { continue };
             let same_content = record.fingerprint.as_ref().is_some_and(|then| {
                 then.md5.is_some() && library.game(key.1).and_then(|g| g.fingerprint.as_ref()) == Some(then)
             });
@@ -481,8 +547,9 @@ impl Downloads {
         let (looking, others): (Vec<_>, Vec<_>) = std::mem::take(&mut self.astray).into_iter().partition(|r| same_host(&r.host, &host));
         self.astray = others;
         for (mut record, before) in strays.into_iter().chain(looking.into_iter().map(|r| (r, true))) {
-            let found = match library.builds_named(&record.system_id, &record.names())[..] {
-                [id] => Some(id),
+            let found = match (record.inside, &library.builds_named(&record.system_id, &record.names())[..]) {
+                (Some(rom), _) => library.stamp(rom).filter(|now| record.is(now)).map(|_| record.rom_id),
+                (None, [id]) => Some(*id),
                 _ => None,
             };
             let key = |id: i64| (host.clone(), id);
@@ -496,7 +563,7 @@ impl Downloads {
                         done.moved.push((was, id));
                     }
                     record.rom_id = id;
-                    record.stamp = library.stamp(id);
+                    record.stamp = library.stamp(record.rom());
                     record.astray = false;
                     self.installed.insert(key(id), record);
                     changed = true;
@@ -645,8 +712,14 @@ impl Downloads {
     }
 
     /// The rom ids on disk — the *installed* filter, its chip count, and Home's "On this device"
-    /// shelf.
+    /// shelf. RomM's ids: a game with only a hack of it here is a game with something here.
     pub fn installed_ids(&self) -> HashSet<i64> {
+        self.mine().map(Installed::rom).collect()
+    }
+
+    /// The id of every record on disk: each build and each version there is to start, remove or give a
+    /// Steam shortcut.
+    pub fn record_ids(&self) -> Vec<i64> {
         self.mine().map(|i| i.rom_id).collect()
     }
 
@@ -978,16 +1051,17 @@ pub async fn fetch(
     existing: Option<Installed>,
     mut progress: impl FnMut(Phase),
 ) -> Result<Installed, String> {
+    if let Some(inside) = &item.inside {
+        return patched::fetch(client, conn, roms_root, item, inside, existing.as_ref(), progress).await;
+    }
     let detail = client.fetch_rom_detail(conn, item.rom_id).await.map_err(|e| e.to_string())?;
-    // The id still the game it was asked for, and still the one on disk: a queue resumed after RomM
-    // was rebuilt would otherwise fetch whichever game was scanned into that place, over this one.
     let stamp = detail.stamp();
     if let Some(now) = &stamp
-        && (item.stamp.as_ref().is_some_and(|asked| !asked.same_rom(now)) || existing.as_ref().is_some_and(|e| !e.is(now)))
+        && existing.as_ref().is_some_and(|e| !e.is(now))
     {
-        let other = detail.name.as_deref().unwrap_or(&now.stem);
-        return Err(format!("RomM has given this game's id to \"{other}\" since — open the game again to download it"));
+        return Err(another_game(&detail, now));
     }
+    still_the_game(item, &detail, stamp.as_ref())?;
     // A metadata-only rom: RomM knows this build of the game — often a sibling variant — but has no
     // file uploaded for it, so there is genuinely nothing to fetch. Said plainly, because a retry
     // cannot fix it.
@@ -996,19 +1070,11 @@ pub async fn fetch(
     }
 
     let slug = detail.platform_slug.clone().unwrap_or_else(|| item.system_id.clone());
-    // In RetroDECK's roms folder, ES-DE's name for the system: the folders it scans are its own.
-    let folder = if crate::launch::retrodeck_roms().as_deref() == Some(roms_root) { crate::launch::es_system(&slug) } else { slug.clone() };
     let dir = match &existing {
         Some(record) => record.dir.clone(),
-        None => roms_root.join(layout::safe_name(&folder)),
+        None => system_dir(roms_root, &slug),
     };
-    // Naming the directory is the difference between "download failed" and something the user can
-    // act on. A downloads folder pointed at a drive that is no longer mounted fails here first and
-    // fails here always, and without this it surfaces as a bare "No such file or directory" naming
-    // a file rather than the folder.
-    fs::create_dir_all(&dir).map_err(|e| {
-        format!("can't create {} — check where downloads go in Settings: {e}", dir.display())
-    })?;
+    make_dir(&dir)?;
 
     // A rom RomM keeps as its own directory gets that directory here too, as a prefix on every one
     // of its files rather than as a deeper `dir` — see [`Installed::dir`].
@@ -1066,16 +1132,7 @@ pub async fn fetch(
     let unpacks = |f: &RomFile| f.is_game() && extract::is_archive(&f.file_name) && !extract::keeps_archives(&slug);
     let total = needed.iter().map(|f| f.size()).sum::<u64>();
     let room = total + needed.iter().filter(|f| unpacks(f)).map(|f| f.size()).sum::<u64>();
-    if let Some(free) = storage::available(&dir)
-        && free < room
-    {
-        return Err(format!(
-            "not enough space on the drive for {}: it needs {}, and {} is free",
-            dir.display(),
-            human_bytes(room),
-            human_bytes(free)
-        ));
-    }
+    room_for(&dir, room)?;
 
     let total = total.max(1);
     let mut done = 0u64;
@@ -1225,6 +1282,7 @@ pub async fn fetch(
         // to, but not which one the session is on, and those have to be the same answer.
         host: String::new(),
         rom_id: item.rom_id,
+        inside: None,
         title: item.title.clone(),
         system_id: item.system_id.clone(),
         platform_id: detail.platform_id,
@@ -1241,12 +1299,55 @@ pub async fn fetch(
         formerly: existing.as_ref().map(|e| e.formerly.clone()).unwrap_or_default(),
         stamp,
         astray: false,
+        ill_fitting: false,
         installed_at: existing
             .as_ref()
             .and_then(|e| e.installed_at.clone())
             .or_else(|| Some(crate::sync::format_timestamp(std::time::SystemTime::now()))),
         played_at: existing.and_then(|e| e.played_at),
     })
+}
+
+/// Refuse a download whose id is no longer the game it was asked for: a queue resumed after RomM was
+/// rebuilt would otherwise fetch whichever game was scanned into that place.
+fn still_the_game(item: &QueueItem, detail: &RomDetail, stamp: Option<&Stamp>) -> Result<(), String> {
+    match (&item.stamp, stamp) {
+        (Some(asked), Some(now)) if !asked.same_rom(now) => Err(another_game(detail, now)),
+        _ => Ok(()),
+    }
+}
+
+fn another_game(detail: &RomDetail, now: &Stamp) -> String {
+    let other = detail.name.as_deref().unwrap_or(&now.stem);
+    format!("RomM has given this game's id to \"{other}\" since — open the game again to download it")
+}
+
+/// The folder a system's games go in, under the downloads folder.
+fn system_dir(roms_root: &Path, slug: &str) -> PathBuf {
+    // In RetroDECK's roms folder, ES-DE's name for the system: the folders it scans are its own.
+    let folder = if crate::launch::retrodeck_roms().as_deref() == Some(roms_root) { crate::launch::es_system(slug) } else { slug.to_string() };
+    roms_root.join(layout::safe_name(&folder))
+}
+
+/// Naming the directory is the difference between "download failed" and something the user can act
+/// on. A downloads folder pointed at a drive that is no longer mounted fails here first and fails
+/// here always, and without this it surfaces as a bare "No such file or directory" naming a file
+/// rather than the folder.
+fn make_dir(dir: &Path) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("can't create {} — check where downloads go in Settings: {e}", dir.display()))
+}
+
+/// Refuse a download the drive of `dir` has not got `room` bytes for.
+fn room_for(dir: &Path, room: u64) -> Result<(), String> {
+    match storage::available(dir) {
+        Some(free) if free < room => Err(format!(
+            "not enough space on the drive for {}: it needs {}, and {} is free",
+            dir.display(),
+            human_bytes(room),
+            human_bytes(free)
+        )),
+        _ => Ok(()),
+    }
 }
 
 /// Give each folder beside the game ([`layout::beside_the_game`]) an empty `noload.txt`, which ES-DE

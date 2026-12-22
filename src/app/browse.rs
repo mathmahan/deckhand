@@ -183,12 +183,15 @@ impl App {
             return Task::done(Message::SavesLoaded(rom_id, Err("not paired with a RomM server".into())));
         };
         let Some(game) = self.library.game(rom_id) else { return Task::none() };
-        let mut rom_ids: Vec<i64> = std::iter::once(rom_id).chain(game.file_stems.iter().map(|(id, _)| *id)).collect();
-        rom_ids.sort_unstable();
-        rom_ids.dedup();
+        let mut builds = game.file_stems.clone();
+        if !builds.iter().any(|(id, _)| *id == rom_id) {
+            builds.push((rom_id, game.title.clone()));
+        }
+        builds.sort_unstable();
+        builds.dedup_by_key(|(id, _)| *id);
         let client = self.client.clone();
         Task::perform(
-            async move { crate::game_saves::load(client, connection, Settings::config_dir(), rom_ids).await },
+            async move { crate::game_saves::load(client, connection, Settings::config_dir(), builds).await },
             move |result| Message::SavesLoaded(rom_id, result.map(Arc::new)),
         )
     }
@@ -322,7 +325,7 @@ impl App {
     /// Every downloaded game into Steam at once — one restart of Steam for all of them. Those in it
     /// already go in again, which brings their art up to date.
     pub(super) fn add_all_to_steam(&mut self) -> Task<Message> {
-        let mut games: Vec<i64> = self.downloads.installed_ids().into_iter().collect();
+        let mut games = self.downloads.record_ids();
         if games.is_empty() {
             self.say("Nothing is downloaded yet, so there is nothing to add to Steam.".into());
             return Task::none();
@@ -419,7 +422,10 @@ impl App {
                     game.and_then(|g| g.logo_path.as_deref()).map(|p| self.asset_url(p)),
                     game.and_then(|g| g.screenshots.first().cloned()),
                 ];
-                Some((*id, crate::steam::Shortcut::for_game(&deckhand, *id, &installed.title, system), art))
+                // Under the game's name — but a version's own for a version, or the two would be one
+                // shortcut to Steam, which goes by the name.
+                let title = if downloads::patched::is_version(*id) { installed.name() } else { installed.title.clone() };
+                Some((*id, crate::steam::Shortcut::for_game(&deckhand, *id, &title, system), art))
             })
             .collect();
         // The ids these games are in Steam under now — the same as they are about to get, unless a
@@ -489,6 +495,7 @@ impl App {
             self.say(why);
             return Task::none();
         }
+        let build = self.build_of(tile, channel, &snapshot);
         let when = crate::ui::saves::when(snapshot.created_at.as_deref());
         let holds = crate::ui::saves::holds(&snapshot);
         self.pick = Some(PendingPick {
@@ -506,7 +513,7 @@ impl App {
                 // The safe answer first under the cursor: this replaces progress.
                 cursor: 1,
             },
-            then: Then::Restore { tile, snapshot: Box::new(snapshot) },
+            then: Then::Restore { tile, build, snapshot: Box::new(snapshot) },
         });
         Task::none()
     }
@@ -520,7 +527,33 @@ impl App {
             self.say("Not paired with a RomM server.".into());
             return Task::none();
         }
-        let title = self.title_of(tile);
+        // Each build plays on in its own, so which one is starting over has to be said.
+        let builds: Vec<(i64, String)> =
+            self.downloads.installed_builds(self.builds_of(tile)).iter().map(|i| (i.rom_id, i.name())).collect();
+        match builds.as_slice() {
+            [] => {
+                self.say(format!("\"{}\" isn't on this device, so there's nothing here to start a playthrough on.", self.title_of(tile)));
+                Task::none()
+            }
+            [(build, _)] => self.name_new_playthrough(*build),
+            _ => {
+                self.pick = Some(PendingPick {
+                    picker: crate::ui::picker::Picker {
+                        title: "A new playthrough of which one?".into(),
+                        note: "More than one build of it is on this device. Each keeps playthroughs of its own.".into(),
+                        rows: builds.iter().map(|(_, name)| Row::new(name.clone(), "")).collect(),
+                        cursor: 0,
+                    },
+                    then: Then::PlaythroughOf { builds: builds.into_iter().map(|(id, _)| id).collect() },
+                });
+                Task::none()
+            }
+        }
+    }
+
+    /// Ask what to call the playthrough being started of `build`.
+    pub(super) fn name_new_playthrough(&mut self, build: i64) -> Task<Message> {
+        let title = self.downloads.installed(build).map_or_else(|| self.title_of(build), downloads::Installed::name);
         self.entry = Some(PendingEntry {
             entry: crate::ui::entry::Entry::new(
                 "Name the new playthrough",
@@ -531,7 +564,7 @@ impl App {
                 ),
                 "",
             ),
-            purpose: Typing::NewPlaythrough(tile),
+            purpose: Typing::NewPlaythrough(build),
         });
         Task::none()
     }
@@ -542,8 +575,8 @@ impl App {
     /// on is a second line from where the player is — a different route through a game they are in
     /// the middle of. Starting with nothing is playing it again from the beginning. Nothing on
     /// either side says which was meant.
-    pub(super) fn ask_how_it_starts(&mut self, tile: i64, label: String) -> Task<Message> {
-        let title = self.title_of(tile);
+    pub(super) fn ask_how_it_starts(&mut self, build: i64, label: String) -> Task<Message> {
+        let title = self.downloads.installed(build).map_or_else(|| self.title_of(build), downloads::Installed::name);
         self.pick = Some(PendingPick {
             picker: crate::ui::picker::Picker {
                 title: format!("How does \"{label}\" start?"),
@@ -558,21 +591,22 @@ impl App {
                 ],
                 cursor: 0,
             },
-            then: Then::StartPlaythrough { tile, label },
+            then: Then::StartPlaythrough { build, label },
         });
         Task::none()
     }
 
     /// Make the playthrough and move this device to it — see [`crate::sync::channels::begin`].
-    pub(super) fn start_playthrough(&mut self, tile: i64, label: String, from: crate::sync::channels::Start) -> Task<Message> {
+    pub(super) fn start_playthrough(&mut self, build: i64, label: String, from: crate::sync::channels::Start) -> Task<Message> {
         let Some(connection) = self.settings.connection.clone() else {
             self.say("Not paired with a RomM server.".into());
             return Task::none();
         };
-        let Some(installed) = self.builds_of(tile).into_iter().find_map(|id| self.downloads.installed(id)).cloned() else {
-            self.say(format!("\"{}\" isn't on this device, so there's nothing here to start a playthrough on.", self.title_of(tile)));
+        let Some(installed) = self.downloads.installed(build).cloned() else {
+            self.say(format!("\"{}\" isn't on this device, so there's nothing here to start a playthrough on.", self.title_of(build)));
             return Task::none();
         };
+        let tile = self.game_of(build).map_or(build, |g| g.rom_id);
         let (client, settings, store) = (self.client.clone(), self.settings.clone(), Settings::config_dir());
         self.say(format!("Starting \"{label}\"…"));
         Task::perform(
@@ -603,7 +637,7 @@ impl App {
     pub(super) fn switch_playthrough(&mut self, tile: i64) -> Task<Message> {
         let Some(Ok(channels)) = self.game_saves.get(&tile) else { return Task::none() };
         let Some(channel) = channels.get(self.saves_focus.channel(channels.channels.len())) else { return Task::none() };
-        if channels.on_this_device.as_deref() == Some(channel.id.as_str()) {
+        if channels.is_on(channel) {
             self.say(format!("\"{}\" is the playthrough this device is on already.", channel.label));
             return Task::none();
         }
@@ -620,6 +654,7 @@ impl App {
             return Task::none();
         };
         let (label, when) = (channel.label.clone(), crate::ui::saves::when(current.created_at.as_deref()));
+        let build = self.build_of(tile, channel, &current);
         let holds = crate::ui::saves::holds(&current);
         if let Some(why) = self.restore_refused(tile, channel, &current) {
             self.say(why);
@@ -640,9 +675,16 @@ impl App {
                 // The safe answer first under the cursor: this replaces what is on the device.
                 cursor: 1,
             },
-            then: Then::Restore { tile, snapshot: Box::new(current) },
+            then: Then::Restore { tile, build, snapshot: Box::new(current) },
         });
         Task::none()
+    }
+
+    /// The build of `tile`'s game a snapshot of `channel` is a save of: a version of it, or the rom
+    /// RomM has it under.
+    fn build_of(&self, tile: i64, channel: &crate::romm::models::Channel, snapshot: &crate::romm::models::Snapshot) -> i64 {
+        let version = self.game_saves.get(&tile).and_then(|saves| saves.as_ref().ok()).and_then(|saves| saves.version_of(channel));
+        version.map_or(snapshot.rom_id.unwrap_or(tile), |version| version.id)
     }
 
     /// Why this snapshot cannot be put on the device — None when it can.
@@ -660,12 +702,14 @@ impl App {
         if let Some(why) = crate::sync::channels::untakeable_because(channel) {
             return Some(why);
         }
-        let build = snapshot.rom_id.unwrap_or(tile);
+        let build = self.build_of(tile, channel, snapshot);
         self.downloads.installed(build).is_none().then(|| {
-            format!(
-                "\"{}\" isn't on this device. Restoring puts the save where its emulator reads it, so download it first.",
-                self.title_of(build)
-            )
+            let version = self.game_saves.get(&tile).and_then(|saves| saves.as_ref().ok()).and_then(|saves| saves.version_of(channel));
+            let name = match version {
+                Some(version) => format!("{} — {}", self.title_of(tile), version.label),
+                None => self.title_of(build),
+            };
+            format!("\"{name}\" isn't on this device. Restoring puts the save where its emulator reads it, so download it first.")
         })
     }
 
@@ -695,7 +739,7 @@ impl App {
     }
 
     /// Put a snapshot of a channel's history back on this device — see [`crate::sync::channels::restore`].
-    pub(super) fn restore_save(&mut self, tile: i64, snapshot: crate::romm::models::Snapshot) -> Task<Message> {
+    pub(super) fn restore_save(&mut self, tile: i64, build: i64, snapshot: crate::romm::models::Snapshot) -> Task<Message> {
         let Some(connection) = self.settings.connection.clone() else {
             self.say("Not paired with a RomM server.".into());
             return Task::none();
@@ -704,13 +748,12 @@ impl App {
             self.say("This save is in no playthrough, so there is none to go back to.".into());
             return Task::none();
         };
-        let build = snapshot.rom_id.unwrap_or(tile);
         let Some(installed) = self.downloads.installed(build).cloned() else { return Task::none() };
         let (client, settings, store) = (self.client.clone(), self.settings.clone(), Settings::config_dir());
         // Restoring out of the playthrough this device is on is a move to another one, not a step
         // back through this one's history — so it is not called going back.
         let moving = self.game_saves.get(&tile).and_then(|loaded| loaded.as_ref().ok()).is_some_and(|loaded| {
-            loaded.on_this_device.as_deref().is_some_and(|on| on != channel_id)
+            loaded.channels.iter().find(|c| c.id == channel_id).and_then(|c| loaded.on_beside(c)).is_some_and(|on| on != channel_id)
         });
         self.say(if moving { "Moving to that playthrough…".into() } else { "Going back to that save…".to_string() });
         Task::perform(
@@ -837,7 +880,7 @@ impl App {
                 self.client.clone(),
                 connection,
                 self.settings.clone(),
-                crate::sync::builds(&self.library),
+                crate::sync::builds(&self.library, self.downloads.installed_by_size()),
                 Settings::config_dir(),
                 changed,
             ),

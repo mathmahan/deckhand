@@ -156,12 +156,14 @@ impl App {
                     return iced::exit();
                 }
                 // The sync around the game has moved its saves; the counts and the page follow.
+                // They are kept by the game's tile, whichever build of it was played.
+                let tile = self.game_of(rom_id).map_or(rom_id, |g| g.rom_id);
                 let refresh = match &self.screen {
-                    Screen::Browsing(Route::Detail { rom_id: open, .. } | Route::Saves { rom_id: open, .. }) if *open == rom_id => {
-                        self.load_saves(rom_id)
+                    Screen::Browsing(Route::Detail { rom_id: open, .. } | Route::Saves { rom_id: open, .. }) if *open == tile => {
+                        self.load_saves(tile)
                     }
                     _ => {
-                        self.game_saves.remove(&rom_id);
+                        self.game_saves.remove(&tile);
                         Task::none()
                     }
                 };
@@ -188,7 +190,8 @@ impl App {
                         // here so it says so before the next sync.
                         if let Some(when) = session.played_at {
                             self.downloads.mark_played(rom_id, &when);
-                            Arc::make_mut(&mut self.library).mark_played(rom_id, when);
+                            let rom = self.downloads.rom_of(rom_id);
+                            Arc::make_mut(&mut self.library).mark_played(rom, when);
                             self.rebuild_shelves();
                         }
                         let mut parts = Vec::new();

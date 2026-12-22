@@ -125,14 +125,18 @@ impl App {
                 reply.send(chosen == 0);
                 Task::none()
             }
-            Then::Restore { tile, snapshot } => match chosen {
-                0 => self.restore_save(tile, *snapshot),
+            Then::Restore { tile, build, snapshot } => match chosen {
+                0 => self.restore_save(tile, build, *snapshot),
                 _ => Task::none(),
             },
-            Then::StartPlaythrough { tile, label } => match chosen {
-                0 => self.start_playthrough(tile, label, crate::sync::channels::Start::Here),
-                1 => self.start_playthrough(tile, label, crate::sync::channels::Start::Clean),
+            Then::StartPlaythrough { build, label } => match chosen {
+                0 => self.start_playthrough(build, label, crate::sync::channels::Start::Here),
+                1 => self.start_playthrough(build, label, crate::sync::channels::Start::Clean),
                 _ => Task::none(),
+            },
+            Then::PlaythroughOf { builds } => match builds.get(chosen) {
+                Some(build) => self.name_new_playthrough(*build),
+                None => Task::none(),
             },
             Then::OldRecords => {
                 self.settings.old_records_explained = true;
@@ -606,12 +610,14 @@ impl App {
                 }
                 task
             }
-            Typing::NewPlaythrough(rom_id) => {
-                let taken = self
-                    .game_saves
-                    .get(&rom_id)
-                    .and_then(|loaded| loaded.as_ref().ok())
-                    .is_some_and(|loaded| loaded.channels.iter().any(|c| c.label.eq_ignore_ascii_case(&text)));
+            Typing::NewPlaythrough(build) => {
+                let tile = self.game_of(build).map_or(build, |g| g.rom_id);
+                let version = downloads::patched::is_version(build).then_some(build);
+                let taken = self.game_saves.get(&tile).and_then(|loaded| loaded.as_ref().ok()).is_some_and(|loaded| {
+                    // Those of the same build: a hack's and the game's can go by one name.
+                    let mut beside = loaded.channels.iter().filter(|c| loaded.version_of(c).map(|v| v.id) == version);
+                    beside.any(|c| c.label.eq_ignore_ascii_case(&text))
+                });
                 // Two playthroughs of one name are two this device cannot tell apart — and two
                 // called `default` are worse, since that is the label `pick` falls back to for
                 // every device that has not chosen one.
@@ -628,7 +634,7 @@ impl App {
                         self.entry = Some(pending);
                         Task::none()
                     }
-                    None => self.ask_how_it_starts(rom_id, text),
+                    None => self.ask_how_it_starts(build, text),
                 }
             }
             Typing::LaunchCommand => match crate::launch::split_command(&text) {

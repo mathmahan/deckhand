@@ -113,7 +113,7 @@ impl App {
             );
         };
         let installed = self.downloads.installed_builds(game.builds());
-        let whole = downloads::choice::choices(&game, None, &installed).into_iter().find(|c| c.rom_id == rom_id && c.files.is_none());
+        let whole = downloads::choice::choices(&game, &[], &installed).into_iter().find(|c| c.rom_id == rom_id && c.files.is_none());
         let Some(choice) = whole else {
             return self.report_install(request.id, Outcome::Failed("RomM has no file for it on its disk".into()));
         };
@@ -153,6 +153,7 @@ impl App {
             build: None,
             stamp: detail.stamp(),
             extra: false,
+            inside: None,
         });
         self.say(format!("RomM sent \"{title}\" to this device — downloading it."));
         task

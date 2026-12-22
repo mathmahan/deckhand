@@ -77,6 +77,11 @@ pub struct Game {
     /// More than one file: a disc set, or a folder of files — so Download has discs to offer.
     #[serde(default)]
     pub multi_file: bool,
+    /// One file in a folder of its own, where RomM keeps a game with a hack or a translation beside
+    /// it — so Download may have those to offer. A library cached before this was kept says it of no
+    /// game until the game's system is read again.
+    #[serde(default)]
+    pub foldered: bool,
     /// How long the main story takes, in seconds, by HowLongToBeat's players — RomM's figure.
     #[serde(default)]
     pub beat_secs: Option<u64>,
@@ -275,6 +280,7 @@ impl Game {
             year: meta.and_then(|m| m.release_year()),
             fingerprint: Fingerprint::of(rom.fs_size_bytes, rom.md5_hash.as_deref()),
             multi_file: rom.has_multiple_files,
+            foldered: rom.has_nested_single_file,
             beat_secs: rom
                 .hltb_metadata
                 .as_ref()
@@ -870,6 +876,7 @@ mod tests {
             merged_screenshots: Vec::new(),
             md5_hash: None,
             has_multiple_files: false,
+            has_nested_single_file: false,
             hltb_metadata: None,
             missing_from_fs: false,
             has_file_on_disk: None,

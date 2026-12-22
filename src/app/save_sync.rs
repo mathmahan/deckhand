@@ -99,15 +99,18 @@ impl App {
         reveal::reveal_part(page::page_id(), page::cursor_id(), 24.0).discard()
     }
 
-    /// Name the game of each save the run only knew by name, by the library's file stems — once, as
-    /// the report comes in.
+    /// Name the game of each save the run only knew by name, by the library's file stems, and give a
+    /// version's ([`crate::downloads::patched`]) the game it is a version of — once, as the report
+    /// comes in.
     pub(super) fn name_games(&self, report: &mut crate::sync::Report) {
-        if report.events.iter().all(|e| e.rom_id.is_some()) {
-            return;
+        if report.events.iter().any(|e| e.rom_id.is_none()) {
+            let builds = crate::sync::builds(&self.library, self.downloads.installed_by_size());
+            for event in report.events.iter_mut().filter(|e| e.rom_id.is_none()) {
+                event.rom_id = crate::sync::game_of(&builds, &event.name);
+            }
         }
-        let builds = crate::sync::builds(&self.library);
-        for event in report.events.iter_mut().filter(|e| e.rom_id.is_none()) {
-            event.rom_id = crate::sync::game_of(&builds, &event.name);
+        for event in &mut report.events {
+            event.rom_id = event.rom_id.map(|id| self.downloads.rom_of(id));
         }
     }
 
@@ -123,7 +126,10 @@ impl App {
             save_sync: &self.save_sync,
             sync_before: &self.sync_before,
             synced_ago: self.save_synced_at.map(|at| at.elapsed()),
-            progress: crate::sync::progress::now(),
+            progress: crate::sync::progress::now().map(|mut progress| {
+                progress.rom_id = progress.rom_id.map(|id| self.downloads.rom_of(id));
+                progress
+            }),
             watch_saves: self.settings.watch_saves,
             back_to,
         }

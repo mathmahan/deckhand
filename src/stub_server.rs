@@ -49,8 +49,14 @@ pub async fn start(routes: Routes) -> String {
 /// was asked rather than only what came back.
 pub async fn start_recording(routes: Routes) -> (String, Requests) {
     let (host, requests, _) =
-        serve(routes.into_iter().map(|(pattern, status, body)| (pattern, vec![(status, body.into_bytes())])).collect()).await;
+        serve(routes.into_iter().map(|(pattern, status, body)| (pattern, vec![(status, body.into_bytes())])).collect(), "").await;
     (host, requests)
+}
+
+/// [`start_bytes`], recording as [`start_recording`] does, with `header` — a whole line of its own,
+/// `X-Patch-Validated: false` — on every answer: what RomM says of a file beside the file.
+pub async fn start_saying(header: &'static str, routes: Vec<(&'static str, u16, Vec<u8>)>) -> (String, Requests, Bodies) {
+    serve(routes.into_iter().map(|(pattern, status, body)| (pattern, vec![(status, body)])).collect(), header).await
 }
 
 /// [`start_recording`] with routes that answer differently each time they are called — see
@@ -61,13 +67,14 @@ pub async fn start_scripted(routes: Script) -> (String, Requests, Bodies) {
             .into_iter()
             .map(|(pattern, answers)| (pattern, answers.into_iter().map(|(s, b)| (s, b.into_bytes())).collect()))
             .collect(),
+        "",
     )
     .await
 }
 
 /// [`start`] with bodies that are bytes rather than text — an archive a download fetches.
 pub async fn start_bytes(routes: Vec<(&'static str, u16, Vec<u8>)>) -> String {
-    serve(routes.into_iter().map(|(pattern, status, body)| (pattern, vec![(status, body)])).collect()).await.0
+    serve(routes.into_iter().map(|(pattern, status, body)| (pattern, vec![(status, body)])).collect(), "").await.0
 }
 
 /// What a RomM before save channels answers `GET /api/heartbeat` with: no `SAVE_SYNC` block, which
@@ -76,7 +83,7 @@ pub async fn start_bytes(routes: Vec<(&'static str, u16, Vec<u8>)>) -> String {
 /// test for the channel engine says so by serving its own.
 const PRE_CHANNELS_HEARTBEAT: &str = r#"{"SYSTEM":{"VERSION":"5.4.0"},"FILESYSTEM":{"FS_PLATFORMS":[]}}"#;
 
-async fn serve(mut routes: Vec<(&'static str, Answers)>) -> (String, Requests, Bodies) {
+async fn serve(mut routes: Vec<(&'static str, Answers)>, header: &'static str) -> (String, Requests, Bodies) {
     assert!(routes.iter().all(|(_, answers)| !answers.is_empty()), "a route needs an answer");
     routes.push(("GET /api/heartbeat", vec![(200, PRE_CHANNELS_HEARTBEAT.as_bytes().to_vec())]));
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind an ephemeral port");
@@ -120,8 +127,9 @@ async fn serve(mut routes: Vec<(&'static str, Answers)>) -> (String, Requests, B
                     None => (404, b"{\"detail\":\"not found\"}".to_vec()),
                 };
 
+                let more = if header.is_empty() { String::new() } else { format!("{header}\r\n") };
                 let head = format!(
-                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\n{more}Content-Length: {}\r\nConnection: close\r\n\r\n",
                     body.len()
                 );
                 let _ = socket.write_all(head.as_bytes()).await;

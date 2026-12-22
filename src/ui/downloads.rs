@@ -101,7 +101,7 @@ pub fn entries<'a>(library: &'a Library, downloads: &'a Downloads) -> Vec<Entry<
             state,
             bytes: None,
             note: None,
-            cover: cover(item.rom_id),
+            cover: cover(item.rom()),
         });
     }
     for (item, why) in downloads.failures() {
@@ -112,7 +112,7 @@ pub fn entries<'a>(library: &'a Library, downloads: &'a Downloads) -> Vec<Entry<
             state: SyncState::Failed(why.to_string()),
             bytes: None,
             note: None,
-            cover: cover(item.rom_id),
+            cover: cover(item.rom()),
         });
     }
     for installed in downloads.installed_by_size() {
@@ -120,6 +120,7 @@ pub fn entries<'a>(library: &'a Library, downloads: &'a Downloads) -> Vec<Entry<
         let note = [
             installed.pinned.then_some("pinned — kept when room is made"),
             (state == SyncState::UpdateAvailable).then_some("update waiting on RomM"),
+            installed.ill_fitting.then_some("patched, but made for another copy — may not run"),
         ]
         .into_iter()
         .flatten()
@@ -132,7 +133,7 @@ pub fn entries<'a>(library: &'a Library, downloads: &'a Downloads) -> Vec<Entry<
             state: if state.is_here() { state } else { SyncState::Installed },
             bytes: Some(installed.bytes),
             note: (!note.is_empty()).then_some(note),
-            cover: cover(installed.rom_id),
+            cover: cover(installed.rom()),
         });
     }
     rows

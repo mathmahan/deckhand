@@ -34,6 +34,10 @@
 //! A standalone emulator's states are not a bank: they are files of the emulator's own naming
 //! rather than slots, and go up beside the save through [`states`].
 //!
+//! A version of a game RomM keeps inside its folder — a hack, a translation — has playthroughs of its
+//! own, by its file ([`crate::downloads::patched`]). Where its emulator would keep its save in the same
+//! place as the game's, the two take turns there: see [`places`].
+//!
 //! A conflict is put to a [`Resolver`] when one is in scope — the window's chooser, around a launch
 //! ([`with_resolver`]) — and otherwise keeps the newer side.
 
@@ -44,6 +48,7 @@ pub mod channels;
 pub mod neutral;
 pub mod device;
 pub mod hash;
+pub mod places;
 pub mod progress;
 pub mod threads;
 pub mod standalone;
@@ -104,6 +109,12 @@ pub async fn with_resolver<F: std::future::Future>(resolver: Resolver, work: F) 
     RESOLVER.scope(resolver, work).await
 }
 
+/// A resolver that keeps RomM's side of every conflict, asking nobody: for a launch of a version whose
+/// saves here are another's — see [`places::Taken::borrowed`].
+pub fn take_romms() -> Resolver {
+    std::sync::Arc::new(|_| Box::pin(async { Choice::Remote }))
+}
+
 /// Decide a conflict: the resolver in scope if there is one, else the newer side. Unknown times keep
 /// this device's — RomM holds the other in its history regardless.
 pub(crate) async fn choose(name: &str, local_time: Option<SystemTime>, remote_time: Option<SystemTime>, local_bytes: u64) -> Choice {
@@ -124,12 +135,31 @@ pub struct Build {
     pub system_id: String,
     /// When the rom entered RomM, for a tile's own rom — see [`Stamp::born`].
     pub born: Option<String>,
+    /// For a version RomM keeps inside a game's folder, the rom it is inside: `rom_id` is then this
+    /// device's own id for it, and `stem` the file here — see [`crate::downloads::patched`].
+    pub inside: Option<Inside>,
+}
+
+/// The rom a version is inside — what RomM knows it by, and what says it is still there.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Inside {
+    pub rom_id: i64,
+    pub stamp: Stamp,
 }
 
 impl Build {
-    /// Which rom this is — what a save synced as it records, and is held to after.
+    /// Which rom this is — what a save synced as it records, and is held to after. A version is that
+    /// file of its rom for as long as the rom is the same one.
     pub fn stamp(&self) -> Stamp {
-        Stamp { stem: self.stem.clone(), born: self.born.clone() }
+        match &self.inside {
+            Some(inside) => inside.stamp.clone(),
+            None => Stamp { stem: self.stem.clone(), born: self.born.clone() },
+        }
+    }
+
+    /// The rom RomM knows this by.
+    pub fn rom(&self) -> i64 {
+        self.inside.as_ref().map_or(self.rom_id, |inside| inside.rom_id)
     }
 }
 
@@ -139,8 +169,19 @@ pub fn stamp_of(builds: &[Build], rom_id: i64) -> Option<Stamp> {
 }
 
 /// Every build of every game in `library` — siblings too, since a save made with a regional build
-/// belongs to that build's rom, not the tile's.
-pub fn builds(library: &Library) -> Vec<Build> {
+/// belongs to that build's rom, not the tile's — and every version of one among `here`, what is
+/// downloaded: only this device knows of those.
+pub fn builds<'a>(library: &Library, here: impl IntoIterator<Item = &'a crate::downloads::Installed>) -> Vec<Build> {
+    let versions = here.into_iter().filter_map(|installed| {
+        Some(Build {
+            rom_id: installed.rom_id,
+            // The file here, which its saves are named after. RomM's name for it may be another's.
+            stem: crate::launch::target(installed).file_stem()?.to_str()?.to_string(),
+            system_id: installed.system_id.clone(),
+            born: None,
+            inside: Some(Inside { rom_id: installed.inside?, stamp: installed.stamp.clone()? }),
+        })
+    });
     library
         .all_games().iter()
         .flat_map(|game| {
@@ -149,8 +190,10 @@ pub fn builds(library: &Library) -> Vec<Build> {
                 stem: stem.clone(),
                 system_id: game.system_id.clone(),
                 born: game.created_at.clone().filter(|_| *rom_id == game.rom_id),
+                inside: None,
             })
         })
+        .chain(versions)
         .collect()
 }
 
@@ -403,12 +446,20 @@ pub async fn run(
     // Games whose saves no engine can be trusted with as they lie — see [`standalone::held_back`]:
     // left alone both ways, RomM not asked about them, and each a failure the player is told of.
     let mut held: Vec<(i64, String, standalone::HeldBack)> = Vec::new();
+    let mut apart: Vec<(i64, String, String)> = Vec::new();
     for game in &games {
         if let Some(why) = held_back(game) {
             held.push((game.rom_id, game.title.clone(), why));
             continue;
         }
         let stamp = matcher.stamp(game.rom_id).or_else(|| game.stamp.clone());
+        // Another version's saves are where this one's would be: not this one's to send, or to write
+        // over.
+        if let Some(why) = away(store, Ok(install), &game.game(), game.rom_id) {
+            threads.retain(|t| t.rom_id != game.rom_id);
+            apart.push((game.rom_id, game.title.clone(), why));
+            continue;
+        }
         // Through sigil, whatever runs it — see [`units`]. The engine before is what a game sigil
         // cannot take keeps.
         let found = runner(game).map(|runner| units::thread(units::Game::of(game, stamp.as_ref()), runner, Ok(install)));
@@ -486,6 +537,10 @@ pub async fn run(
     for name in &unmatched {
         report.left(None, name, false, NO_GAME.into());
     }
+    // Not of a sync after one save changed, which is about that save.
+    for (rom_id, title, why) in apart.into_iter().filter(|_| changed.is_none()) {
+        report.left(Some(rom_id), &title, false, why);
+    }
     report.unmatched = unmatched;
     report.notes.extend(notes);
     report.notes.extend(keyless);
@@ -518,10 +573,42 @@ fn banks(install: &Install, games: &[&crate::launch::Plan]) -> HashMap<i64, chan
 
 /// What runs `game`, as [`units`] takes it — None for an emulator whose saves are not synced.
 fn runner(game: &crate::launch::Plan) -> Option<units::Runner<'_>> {
-    match &game.emulator {
-        crate::launch::Emulator::Other(name) => standalone::Emulator::for_launch(&game.system, name).map(units::Runner::Standalone),
+    runs_on(&game.system, &game.emulator)
+}
+
+fn runs_on<'a>(system: &str, emulator: &'a crate::launch::Emulator) -> Option<units::Runner<'a>> {
+    match emulator {
+        crate::launch::Emulator::Other(name) => standalone::Emulator::for_launch(system, name).map(units::Runner::Standalone),
         emulator => emulator.syncs().map(units::Runner::RetroArch),
     }
+}
+
+/// A game a launch worked out, as [`units`] takes it.
+fn as_unit(game: &crate::playing::Game, rom_id: i64) -> units::Game<'_> {
+    units::Game { rom_id, rom: &game.rom, system: &game.system, title: &game.title, stamp: game.stamp.as_ref() }
+}
+
+/// Why the saves where `game` keeps its own are not this build's now — see [`places::elsewhere`].
+pub fn away(store: &Path, install: Result<&Install, &str>, game: &crate::playing::Game, rom_id: i64) -> Option<String> {
+    places::elsewhere(store, as_unit(game, rom_id), runs_on(&game.system, &game.emulator)?, install)
+}
+
+/// Put `game`'s own saves where its emulator looks for them, where another version of it has its there
+/// — see [`places::take`]. Before the game is played, and before a save of it is put back.
+pub async fn take_place(
+    store: &Path,
+    install: Result<&Install, &str>,
+    game: &crate::playing::Game,
+    rom_id: i64,
+) -> Result<places::Taken, String> {
+    let Some(runner) = runs_on(&game.system, &game.emulator) else { return Ok(places::Taken::default()) };
+    // Saves no engine can be trusted with as they lie are not moved either: the sync says so.
+    if let units::Runner::Standalone(emulator) = runner
+        && standalone::held_back(emulator, &game.rom).is_some()
+    {
+        return Ok(places::Taken::default());
+    }
+    places::take(store, as_unit(game, rom_id), runner, install, game.inside.unwrap_or(rom_id)).await
 }
 
 /// Why `game`'s saves are held back from syncing, where they are — see [`standalone::held_back`].
@@ -592,8 +679,14 @@ pub async fn restore_snapshot(
     channel_id: &str,
     snapshot: &crate::romm::models::Snapshot,
 ) -> Result<Report, String> {
+    let taken = take_place(store, install, &game.game(), game.rom_id).await?;
+    if let Some(why) = taken.unknown {
+        return Err(format!("its saves can't be told from the game's own: {why}"));
+    }
     let job = one_job(client, connection, install, game).await?;
-    channels::restore(client, connection, store, &job, channel_id, snapshot).await
+    let mut report = channels::restore(client, connection, store, &job, channel_id, snapshot).await?;
+    report.written.extend(taken.written);
+    Ok(report)
 }
 
 /// Start a playthrough of this game, from the save on this device or from nothing — see
@@ -607,8 +700,14 @@ pub async fn start_playthrough(
     label: &str,
     from: channels::Start,
 ) -> Result<Report, String> {
+    let taken = take_place(store, install, &game.game(), game.rom_id).await?;
+    if let Some(why) = taken.unknown {
+        return Err(format!("its saves can't be told from the game's own: {why}"));
+    }
     let job = one_job(client, connection, install, game).await?;
-    channels::begin(client, connection, store, &job, label, from).await
+    let mut report = channels::begin(client, connection, store, &job, label, from).await?;
+    report.written.extend(taken.written);
+    Ok(report)
 }
 
 /// The one job a page's action works on: this game's own save, the channel key it hangs off, and
@@ -837,6 +936,10 @@ async fn needs_channels(client: &RommClient, conn: &Connection) -> Result<(), St
 /// The channel key for one game, asked of RomM. None for a game RomM holds no file of and does not
 /// call physical, which has nowhere to hang a channel.
 async fn channel_key_of(client: &RommClient, conn: &Connection, rom_id: i64) -> Result<Option<ChannelKey>, String> {
+    // A version is one file, and its id says which.
+    if let Some(key) = crate::downloads::patched::key_of(rom_id) {
+        return Ok(Some(key));
+    }
     Ok(client
         .fetch_rom_detail(conn, rom_id)
         .await
@@ -1140,7 +1243,7 @@ mod tests {
     }
 
     fn build(rom_id: i64, stem: &str, system: &str) -> Build {
-        Build { rom_id, stem: stem.into(), system_id: system.into(), born: None }
+        Build { rom_id, stem: stem.into(), system_id: system.into(), born: None, inside: None }
     }
 
     fn found(matcher: &Matcher, stem: &str, folder: Option<&str>) -> Option<i64> {
@@ -1203,6 +1306,7 @@ mod tests {
     fn a_downloaded_game_is_synced_by_a_sweep_unless_its_id_holds_another_game() {
         let game = |stamp: Option<Stamp>| crate::launch::Plan {
             rom_id: 1,
+            inside: None,
             title: "Bramble Kingdom".into(),
             rom: PathBuf::from("Bramble Kingdom (USA).z64"),
             system: "n64".into(),
@@ -1371,6 +1475,7 @@ mod tests {
         let install = retroarch::read(&device.root.join("ra/retroarch.cfg")).unwrap();
         let plan = crate::launch::Plan {
             rom_id: 1,
+            inside: None,
             title: GOLDEN.into(),
             rom: roms.join(format!("{GOLDEN}.sfc")),
             system: "snes".into(),
@@ -2116,6 +2221,7 @@ mod tests {
         let install = retroarch::read(&device.root.join("ra/retroarch.cfg")).unwrap();
         let plan = crate::launch::Plan {
             rom_id: 1,
+            inside: None,
             title: GOLDEN.into(),
             rom: device.root.join("roms/snes").join(format!("{GOLDEN}.sfc")),
             system: "snes".into(),

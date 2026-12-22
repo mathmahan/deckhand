@@ -453,6 +453,33 @@ impl Memory {
         found
     }
 
+    /// Move `rom_id`'s agreements under `keys` out of the way of another build's that will be under the
+    /// same ones — see [`super::places`]. They stay in the memory, so what a page says of the game's
+    /// playthrough still holds, and [`Memory::bring_back`] undoes it.
+    pub(super) fn set_aside(&mut self, keys: &[PathBuf], rom_id: i64) {
+        for key in keys {
+            let key = memory_key(key);
+            if self.entries.get(&key).is_some_and(|a| a.rom_id == rom_id)
+                && let Some(agreed) = self.entries.remove(&key)
+            {
+                self.entries.insert(aside_key(&key, rom_id), agreed);
+            }
+        }
+        // As with any agreement that cannot be written: the next sync works it out from RomM.
+        let _ = self.write();
+    }
+
+    /// Put `rom_id`'s agreements back under `keys`, where [`Memory::set_aside`] took them from.
+    pub(super) fn bring_back(&mut self, keys: &[PathBuf], rom_id: i64) {
+        for key in keys {
+            let key = memory_key(key);
+            if let Some(agreed) = self.entries.remove(&aside_key(&key, rom_id)) {
+                self.entries.insert(key, agreed);
+            }
+        }
+        let _ = self.write();
+    }
+
     fn write(&self) -> std::io::Result<()> {
         let json = serde_json::to_vec_pretty(&self.entries).map_err(std::io::Error::other)?;
         super::write_atomic(&self.file, &json)
@@ -463,6 +490,11 @@ impl Memory {
 /// [`super::index`]'s own key.
 fn memory_key(save: &Path) -> String {
     save.components().collect::<PathBuf>().to_string_lossy().into_owned()
+}
+
+/// Where an agreement is while another build has its key — no path of a save's, which this is under.
+fn aside_key(key: &str, rom_id: i64) -> String {
+    format!("{key}#{rom_id}")
 }
 
 impl Agreed {
@@ -1168,6 +1200,10 @@ impl Engine<'_> {
     /// The save is adopted by `copy_of`, so no bytes travel and RomM keeps one row rather than a
     /// copy of it. None when RomM holds no such save, which is every channel after the first time.
     async fn seed(&mut self, channel: &Channel, rom_id: i64, name: &str) -> Option<Snapshot> {
+        // A version's channel is as old as versions here are: there is nothing from before it.
+        if crate::downloads::patched::is_version(rom_id) {
+            return None;
+        }
         let saves = match self.client.fetch_saves(self.conn, Some(rom_id)).await {
             Ok(saves) => saves,
             // Not a failure of the sync: without the seed the push below still goes, and the

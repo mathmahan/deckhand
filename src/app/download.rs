@@ -3,14 +3,16 @@
 use super::*;
 
 impl App {
-    /// The game a rom id is — its tile's own rom, or one of the builds under it.
+    /// The game a rom id is — its tile's own rom, one of the builds under it, or a version inside one
+    /// of those ([`downloads::patched`]).
     pub(super) fn game_of(&self, rom_id: i64) -> Option<&Game> {
-        self.library.game_of_build(rom_id)
+        self.library.game_of_build(self.downloads.rom_of(rom_id))
     }
 
-    /// Every build of the game a rom id belongs to — just the id, when the library does not know it.
+    /// Every build of the game a rom id belongs to, with the versions inside them that this device has
+    /// or is fetching — just the id, when the library does not know it.
     pub(super) fn builds_of(&self, rom_id: i64) -> Vec<i64> {
-        self.game_of(rom_id).map_or_else(|| vec![rom_id], |g| g.builds().collect())
+        self.game_of(rom_id).map_or_else(|| vec![rom_id], |g| self.downloads.with_versions(g.builds()))
     }
 
     /// The state to draw for the game a rom id belongs to — across every build of it.
@@ -87,28 +89,38 @@ impl App {
         }
         if downloads::choice::may_ask(&game) {
             let (client, connection, tile) = (self.client.clone(), self.settings.connection.clone(), game.rom_id);
+            let builds: Vec<i64> = game.builds().collect();
             self.say(format!("Looking at what RomM has of \"{}\"…", game.title));
             return Task::perform(
                 async move {
-                    let Some(connection) = connection else { return Err("not paired".to_string()) };
-                    client.fetch_rom_detail(&connection, tile).await.map(Box::new).map_err(|e| e.to_string())
+                    use iced::futures::StreamExt;
+                    let Some(connection) = connection else { return Vec::new() };
+                    // Every build's, since a hack can be in the folder of any of them. One RomM will not
+                    // say is still offered as a build, just without what is inside it.
+                    let (client, connection) = (&client, &connection);
+                    iced::futures::stream::iter(builds)
+                        .map(|build| async move { client.fetch_rom_detail(connection, build).await.ok() })
+                        .buffered(crate::romm::FETCH_PARALLELISM)
+                        .filter_map(|detail| async move { detail })
+                        .collect()
+                        .await
                 },
-                move |result| Message::DownloadChoices(tile, result),
+                move |details| Message::DownloadChoices(tile, details),
             );
         }
         let installed = self.downloads.installed_builds(game.builds());
-        let choices = downloads::choice::choices(&game, None, &installed);
+        let choices = downloads::choice::choices(&game, &[], &installed);
         self.enqueue_choice(&game, &choices[0])
     }
 
-    /// What Download offers, now RomM has said what the game's rom holds — straight to the queue
-    /// when there is only one thing, the picker otherwise.
-    pub(super) fn offer_choices(&mut self, tile: i64, result: Result<Box<crate::romm::models::RomDetail>, String>) -> Task<Message> {
+    /// What Download offers, now RomM has said what each build of the game holds — straight to the
+    /// queue when there is only one thing, the picker otherwise.
+    pub(super) fn offer_choices(&mut self, tile: i64, details: Vec<crate::romm::models::RomDetail>) -> Task<Message> {
         let Some(game) = self.game_of(tile).cloned() else { return Task::none() };
-        // Without the detail the builds can still be offered; only the discs need it.
-        let detail = result.ok();
+        // Without the details the builds can still be offered; only the discs, and the versions inside a
+        // build, need them.
         let installed = self.downloads.installed_builds(game.builds());
-        let choices = downloads::choice::choices(&game, detail.as_deref(), &installed);
+        let choices = downloads::choice::choices(&game, &details, &installed);
         self.banner = None;
         match choices.len() {
             0 => {
@@ -143,6 +155,8 @@ impl App {
     /// Queue one of the choices Download offered for `game`.
     pub(super) fn enqueue_choice(&mut self, game: &Game, choice: &downloads::choice::Choice) -> Task<Message> {
         let own = choice.rom_id == game.rom_id;
+        // A version is a build, named as one: its files are the whole of it, not a part.
+        let part = choice.files.is_some() && choice.inside.is_none();
         let item = QueueItem {
             // Stamped by `Downloads::enqueue`, which is the only thing that knows the server.
             host: String::new(),
@@ -150,11 +164,12 @@ impl App {
             system_id: game.system_id.clone(),
             title: game.title.clone(),
             files: choice.files.clone(),
-            label: choice.files.as_ref().map(|_| choice.label.clone()),
+            label: part.then(|| choice.label.clone()),
             build: (!own).then(|| choice.label.clone()),
             bytes: choice.bytes.or_else(|| game.size_bytes.and_then(|b| u64::try_from(b).ok()).filter(|_| own && choice.files.is_none())),
-            stamp: self.library.stamp(choice.rom_id),
+            stamp: self.library.stamp(choice.inside.as_ref().map_or(choice.rom_id, |i| i.rom_id)),
             extra: false,
+            inside: choice.inside.clone(),
         };
         self.enqueue_item(item)
     }
@@ -195,6 +210,7 @@ impl App {
             bytes: None,
             stamp: record.stamp,
             extra: false,
+            inside: None,
         })
     }
 
@@ -299,6 +315,7 @@ impl App {
             Action::Pin => self.toggle_pin(rom_id),
             Action::Steam => self.press_steam(rom_id),
             Action::Saves => self.update(Message::OpenSaves(rom_id)),
+            Action::Versions => self.download_game(rom_id),
             Action::Extras => self.press_extras(rom_id),
             Action::Favourite => self.toggle_favourite(rom_id),
         }

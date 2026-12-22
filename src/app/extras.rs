@@ -1,6 +1,7 @@
-//! A game's extras: what RomM keeps beside it — a manual, a hack, a translation — and puts on this
+//! A game's extras: what RomM keeps beside it — a manual, a soundtrack, a demo — and puts on this
 //! device only when asked. Its update and DLC are not among them: those come with the game (see
-//! [`crate::romm::models::Part`]).
+//! [`crate::romm::models::Part`]). Nor is a hack or a translation that can be played, which is a
+//! version of the game ([`crate::downloads::patched`]).
 
 use super::*;
 use crate::romm::models::{Part, RomDetail};
@@ -12,6 +13,8 @@ impl App {
     pub(super) fn extras_build(&self, rom_id: i64) -> Option<&downloads::Installed> {
         self.builds_of(rom_id)
             .into_iter()
+            // A version's folder is its own, and holds nothing else of the game's.
+            .filter(|id| !downloads::patched::is_version(*id))
             .filter_map(|id| self.downloads.installed(id))
             .find(|record| record.files.iter().any(|f| f.contains('/')))
     }
@@ -29,25 +32,44 @@ impl App {
         !self.extras_of(rom_id).is_empty()
     }
 
-    /// The actions the page on screen draws, in order — what its cursor moves along.
-    pub(super) fn detail_actions(&self) -> Vec<crate::ui::detail::Action> {
-        let extras = match &self.screen {
-            Screen::Browsing(Route::Detail { rom_id, .. }) => self.has_extras(*rom_id),
-            _ => false,
-        };
-        crate::ui::detail::Action::shown(extras)
+    /// Whether `rom_id`'s game is here and RomM has others of it to put beside it: another build, or a
+    /// version inside one that RomM has told of — see [`crate::ui::detail::Action::Versions`].
+    pub(super) fn has_versions(&self, rom_id: i64) -> bool {
+        let Some(game) = self.game_of(rom_id) else { return false };
+        self.game_state(rom_id).is_here()
+            && (game.builds().count() > 1
+                || self.rom_files.get(&game.rom_id).is_some_and(|d| !downloads::patched::versions(d, &game.file_stems).is_empty()))
     }
 
-    /// Ask RomM what the build of `rom_id`'s game on this device holds — every time its page opens,
-    /// since an extra may have been added on RomM since. What was known stays shown meanwhile.
+    /// The actions the page on screen draws, in order — what its cursor moves along.
+    pub(super) fn detail_actions(&self) -> Vec<crate::ui::detail::Action> {
+        let (extras, versions) = match &self.screen {
+            Screen::Browsing(Route::Detail { rom_id, .. }) => (self.has_extras(*rom_id), self.has_versions(*rom_id)),
+            _ => (false, false),
+        };
+        crate::ui::detail::Action::shown(extras, versions)
+    }
+
+    /// Ask RomM what the build of `rom_id`'s game on this device holds, and what is in the game's own
+    /// folder — every time its page opens, since an extra or a hack may have been added on RomM since.
+    /// What was known stays shown meanwhile.
     pub(super) fn load_files(&self, rom_id: i64) -> Task<Message> {
         let Some(connection) = self.settings.connection.clone() else { return Task::none() };
-        let Some(build) = self.extras_build(rom_id).map(|record| record.rom_id) else { return Task::none() };
-        let client = self.client.clone();
-        Task::perform(
-            async move { client.fetch_rom_detail(&connection, build).await.map(Box::new).map_err(|e| e.to_string()) },
-            move |result| Message::FilesLoaded(build, result),
-        )
+        let mut asked: Vec<i64> = self.extras_build(rom_id).map(|record| record.rom_id).into_iter().collect();
+        if let Some(game) = self.game_of(rom_id)
+            && (game.foldered || game.multi_file)
+            && self.game_state(rom_id).is_here()
+            && !asked.contains(&game.rom_id)
+        {
+            asked.push(game.rom_id);
+        }
+        Task::batch(asked.into_iter().map(|build| {
+            let (client, connection) = (self.client.clone(), connection.clone());
+            Task::perform(
+                async move { client.fetch_rom_detail(&connection, build).await.map(Box::new).map_err(|e| e.to_string()) },
+                move |result| Message::FilesLoaded(build, result),
+            )
+        }))
     }
 
     /// RomM's answer about a build's files. The Extras button may come in ahead of where the cursor
@@ -115,6 +137,7 @@ impl App {
             build: record.build.clone(),
             stamp: record.stamp.clone(),
             extra: true,
+            inside: None,
         })
     }
 
@@ -136,10 +159,13 @@ impl App {
 /// offers them.
 fn extras(detail: &RomDetail, record: &downloads::Installed) -> Vec<Extra> {
     let places = downloads::layout::Places::of(detail);
+    let played: std::collections::HashSet<i64> = downloads::patched::versions(detail, &[]).into_iter().flat_map(|v| v.files).collect();
     detail
         .files
         .iter()
         .filter(|f| f.part() == Part::Extra)
+        // One put here as an extra, before versions were, can still be taken off as one.
+        .filter(|f| !played.contains(&f.id) || record.files.contains(&places.path(f)))
         .map(|f| {
             let path = places.path(f);
             Extra { id: f.id, here: record.files.contains(&path), path, label: f.category_label(), name: f.file_name.clone(), bytes: f.size() }

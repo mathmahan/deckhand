@@ -254,11 +254,11 @@ impl Context {
             .library();
         Ok(Self {
             client: RommClient::new().map_err(|e| e.to_string())?,
-            connection,
-            builds: sync::builds(&library),
+            builds: sync::builds(&library, &crate::downloads::installed(&Settings::config_dir(), &connection.host)),
             install: sync::retroarch::locate(settings.retroarch_config.as_deref())?
                 .with_content_dirs(crate::downloads::content_dirs(&Settings::config_dir())),
             store: Settings::config_dir(),
+            connection,
         })
     }
 }
@@ -280,13 +280,48 @@ async fn game(rom: PathBuf, core: Option<String>, system: Option<String>, stage:
         Stage::Post => crate::playing::take(&ctx.store, &rom),
         Stage::Pre => None,
     };
+    // Told the system, ES-DE's own configuration says what runs the game — a core RetroArch files
+    // saves by, or a standalone emulator with saves of its own. A core named outright wins.
+    let emulator = match (&core, &system, crate::launch::RetroDeck::detect()) {
+        (None, Some(system), Some(rd)) => rd.emulator(system, &rom),
+        _ => Emulator::RetroArch,
+    };
+    let build = rom_id.and_then(|rom_id| ctx.builds.iter().find(|b| b.rom_id == rom_id));
+    // What finishing this game's saves needs, for its marker: the same as this run works out.
+    let game = build.map(|build| crate::playing::Game {
+        title: rom.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+        rom: rom.clone(),
+        system: system.clone().unwrap_or_else(|| crate::launch::es_system(&build.system_id)),
+        emulator: match (&emulator, &core) {
+            (Emulator::RetroArch, Some(core)) => Emulator::Core(core.clone()),
+            (emulator, _) => emulator.clone(),
+        },
+        stamp: Some(build.stamp()),
+        inside: build.inside.as_ref().map(|inside| inside.rom_id),
+    });
+    // This build's own saves where the emulator will look for them, where another version of the game
+    // left its there. First of all: it needs no RomM, and the game may be started before the rest is
+    // done.
+    let mut borrowed = false;
+    if stage == Stage::Pre
+        && let (Some(game), Some(rom_id)) = (&game, rom_id)
+    {
+        match sync::take_place(&ctx.store, Ok(&ctx.install), game, rom_id).await {
+            Ok(taken) => {
+                borrowed = taken.borrowed;
+                for note in taken.notes.into_iter().chain(taken.unknown) {
+                    eprintln!("deckhand pre: {note}");
+                }
+            }
+            Err(why) => eprintln!("deckhand pre: its saves could not be kept apart from another version's: {why}"),
+        }
+    }
     // The game as the library the window last read has it, which may be days old — held to RomM
     // before anything goes there under its id. A RomM rebuilt since keeps another game there, and
     // this one's save and playtime would land on it.
-    if let Some(rom_id) = rom_id
-        && let Some(stamp) = sync::stamp_of(&ctx.builds, rom_id)
-    {
-        sync::still_holds(&ctx.client, &ctx.connection, rom_id, &|now| stamp.same_rom(now)).await?;
+    let known = build.map(|build| (build.rom(), build.stamp()));
+    if let Some((rom, stamp)) = &known {
+        sync::still_holds(&ctx.client, &ctx.connection, *rom, &|now| stamp.same_rom(now)).await?;
     }
     ctx.register().await;
     // A game an earlier launch never saw close — before `pre` writes this one's marker over the game's
@@ -302,47 +337,44 @@ async fn game(rom: PathBuf, core: Option<String>, system: Option<String>, stage:
         eprintln!("deckhand: synced the saves and playtime of {finished} game(s) an earlier launch never saw close");
     }
     // It goes to RomM with the sync that follows the game.
-    let plays: Vec<PlaySession> = taken.as_ref().and_then(|t| t.session(rom_id)).into_iter().collect();
-    // Told the system, ES-DE's own configuration says what runs the game — a core RetroArch files
-    // saves by, or a standalone emulator with saves of its own. A core named outright wins.
-    let emulator = match (&core, &system, crate::launch::RetroDeck::detect()) {
-        (None, Some(system), Some(rd)) => rd.emulator(system, &rom),
-        _ => Emulator::RetroArch,
-    };
-    // What finishing this game's saves needs, for its marker: the same as this run works out.
-    let game = rom_id.map(|rom_id| crate::playing::Game {
-        title: rom.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-        rom: rom.clone(),
-        system: system.clone().unwrap_or_else(|| {
-            let slug = ctx.builds.iter().find(|b| b.rom_id == rom_id).map(|b| b.system_id.as_str()).unwrap_or_default();
-            crate::launch::es_system(slug)
-        }),
-        emulator: match (&emulator, &core) {
-            (Emulator::RetroArch, Some(core)) => Emulator::Core(core.clone()),
-            (emulator, _) => emulator.clone(),
-        },
-        stamp: sync::stamp_of(&ctx.builds, rom_id),
-    });
+    let plays: Vec<PlaySession> =
+        taken.as_ref().and_then(|t| t.session(known.as_ref().map(|(rom, _)| *rom))).into_iter().collect();
+    // Started without this having handed it its place, which is another version's still.
+    let away = game.as_ref().zip(rom_id).and_then(|(game, rom_id)| sync::away(&ctx.store, Ok(&ctx.install), game, rom_id));
     let (client, connection, install, builds, store) = (&ctx.client, &ctx.connection, &ctx.install, &ctx.builds, &ctx.store);
     // An emulator whose saves this build does not sync has none to owe.
     let mut syncable = true;
-    let result = match emulator {
-        Emulator::Core(id) => sync::sync_game(client, connection, install, builds, store, &rom, Some(&id)).await,
-        Emulator::RetroArch => sync::sync_game(client, connection, install, builds, store, &rom, core.as_deref()).await,
-        Emulator::Other(label) => match sync::standalone::Emulator::for_launch(&system.unwrap_or_default(), &label) {
-            None => {
-                syncable = false;
-                Err(format!("it runs on {label}, whose saves this build doesn't sync"))
-            }
-            Some(standalone) => match sync::find_rom(builds, &rom) {
-                Ok(rom_id) => {
-                    let title = rom.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
-                    let stamp = sync::stamp_of(builds, rom_id);
-                    sync::standalone::sync(client, connection, store, standalone, &rom, &title, rom_id, stamp.as_ref()).await
+    let synced = async {
+        if let Some(why) = away {
+            syncable = false;
+            let mut report = Report::default();
+            report.left(rom_id, &rom.file_name().unwrap_or_default().to_string_lossy(), false, why);
+            return Ok(report);
+        }
+        match emulator {
+            Emulator::Core(id) => sync::sync_game(client, connection, install, builds, store, &rom, Some(&id)).await,
+            Emulator::RetroArch => sync::sync_game(client, connection, install, builds, store, &rom, core.as_deref()).await,
+            Emulator::Other(label) => match sync::standalone::Emulator::for_launch(&system.unwrap_or_default(), &label) {
+                None => {
+                    syncable = false;
+                    Err(format!("it runs on {label}, whose saves this build doesn't sync"))
                 }
-                Err(why) => Err(why),
+                Some(standalone) => match sync::find_rom(builds, &rom) {
+                    Ok(rom_id) => {
+                        let title = rom.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                        let stamp = sync::stamp_of(builds, rom_id);
+                        sync::standalone::sync(client, connection, store, standalone, &rom, &title, rom_id, stamp.as_ref()).await
+                    }
+                    Err(why) => Err(why),
+                },
             },
-        },
+        }
+    };
+    // What is here is another version's, left on a card it could not be taken off: what RomM has of
+    // this one wins over it.
+    let result = match borrowed {
+        true => sync::with_resolver(sync::take_romms(), synced).await,
+        false => synced.await,
     };
     let saves_owed = syncable && result.as_ref().map_or(true, |r| !r.failed.is_empty());
     // The playtime goes on its own: a save goes up as a playthrough's snapshot now, which opens no

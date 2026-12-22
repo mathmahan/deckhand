@@ -63,6 +63,10 @@ pub struct Game {
     pub emulator: crate::launch::Emulator,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<Stamp>,
+    /// For a version RomM keeps inside a game's folder, that game: whose time played it is — see
+    /// [`crate::downloads::patched`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inside: Option<i64>,
 }
 
 /// What a marker says. A build before these markers wrote the start alone, as seconds; that still
@@ -227,9 +231,9 @@ pub struct Taken {
 }
 
 impl Taken {
-    /// The play session it was, under `rom_id` when the marker does not say.
+    /// The play session it was, under `rom_id` — a rom of RomM's — when the marker does not say.
     pub fn session(&self, rom_id: Option<i64>) -> Option<PlaySession> {
-        session(self.rom_id.or(rom_id)?, self.start, self.end)
+        session(self.game.as_ref().and_then(|g| g.inside).or(self.rom_id).or(rom_id)?, self.start, self.end)
     }
 }
 
@@ -324,7 +328,8 @@ impl Left {
         if self.note.sent {
             return None;
         }
-        session(self.note.rom_id?, at(self.note.start), self.end)
+        let inside = self.note.game.as_ref().and_then(|g| g.inside);
+        session(inside.or(self.note.rom_id)?, at(self.note.start), self.end)
     }
 
     /// Finished: the marker goes.
@@ -429,6 +434,7 @@ mod tests {
             system: "snes".into(),
             emulator: crate::launch::Emulator::Core("snes9x".into()),
             stamp: Some(Stamp { stem: "Some Game (USA)".into(), born: None }),
+            inside: None,
         }
     }
 
