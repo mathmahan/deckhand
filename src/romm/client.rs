@@ -19,7 +19,7 @@ use serde_json::Value;
 use super::models::{
     Channel, ChannelKey, Collection, Firmware, InstallRequest, Manifest, PairedToken,
     Platform, PlaySession, Rom, RomDetail, RomFile, RomPage, SaveAsset, SaveSync, Snapshot, SnapshotConflict,
-    UserInfo, VirtualCollection,
+    Suggestion, UserInfo, VirtualCollection,
 };
 use crate::config::Connection;
 use crate::library::Stamp;
@@ -389,6 +389,21 @@ impl RommClient {
     /// No `limit`: the server caps the list at whatever is passed.
     pub async fn fetch_virtual_collections(&self, conn: &Connection) -> Result<Vec<VirtualCollection>> {
         let value: Value = self.get_json(conn, "/api/collections/virtual?type=all").await?;
+        Ok(decode_list(&value))
+    }
+
+    /// RomM's picks for this user, best first (`GET /api/recommendations`), from the games they
+    /// have played, rated and marked. RomM keeps its answer for a quarter of an hour; `refresh` has
+    /// it pick again. From RomM 5.5 on.
+    pub async fn fetch_recommendations(&self, conn: &Connection, refresh: bool) -> Result<Vec<Suggestion>> {
+        let value: Value = self.get_json(conn, &format!("/api/recommendations?limit=20&refresh={refresh}")).await?;
+        Ok(decode_list(&value))
+    }
+
+    /// The games on the server most like this one, best first (`GET /api/roms/{id}/similar`). From
+    /// RomM 5.5 on.
+    pub async fn fetch_similar(&self, conn: &Connection, rom_id: i64) -> Result<Vec<Suggestion>> {
+        let value: Value = self.get_json(conn, &format!("/api/roms/{rom_id}/similar?limit=12")).await?;
         Ok(decode_list(&value))
     }
 
@@ -1457,6 +1472,33 @@ mod tests {
         let played = RommClient::new().unwrap().fetch_played(&conn).await.unwrap();
         assert_eq!(played.len(), 260);
         assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn romms_picks_and_the_games_like_one_are_read_with_what_had_them_picked() {
+        let picks = serde_json::json!([
+            { "rom": { "id": 5, "name": "Golden Tactics" }, "score": 0.8, "reasons": [{ "facet": "genre", "value": "Tactical" }],
+              "seed_rom_id": 2, "seed_rom_name": "Lantern Legend" },
+            // Someone who has played nothing gets the best-reviewed, which no game had picked.
+            { "rom": { "id": 9 }, "score": 0.0, "reasons": [{ "facet": "top_rated", "value": "" }], "seed_rom_id": null, "seed_rom_name": null },
+        ]);
+        let similar = serde_json::json!([{ "rom": { "id": 7 }, "score": 0.5, "reasons": [] }]);
+        let (host, requests) = crate::stub_server::start_recording(vec![
+            ("GET /api/recommendations", 200, picks.to_string()),
+            ("GET /api/roms/5/similar", 200, similar.to_string()),
+        ])
+        .await;
+        let conn = Connection { host, token: "t".into(), insecure: false, token_id: None, token_name: None, device_id: None };
+        let client = RommClient::new().unwrap();
+        let read = client.fetch_recommendations(&conn, true).await.unwrap();
+        assert_eq!(
+            read.iter().map(|p| (p.rom.id, p.seed_rom_id, p.seed_rom_name.as_deref())).collect::<Vec<_>>(),
+            [(5, Some(2), Some("Lantern Legend")), (9, None, None)]
+        );
+        assert_eq!(client.fetch_similar(&conn, 5).await.unwrap().iter().map(|s| s.rom.id).collect::<Vec<_>>(), [7]);
+        assert!(requests.lock().unwrap()[0].contains("refresh=true"));
+        // A RomM from before it made picks has no such page.
+        assert_eq!(client.fetch_similar(&conn, 6).await.unwrap_err().status, 404);
     }
 
     #[tokio::test]

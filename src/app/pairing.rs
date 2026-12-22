@@ -106,6 +106,9 @@ impl App {
         self.covers = Covers::default();
         self.backdrop = Default::default();
         self.awarded = None;
+        self.for_you.clear();
+        self.similar.clear();
+        self.last_random = None;
         self.say("Signed out locally. The token is still valid in RomM — revoke it there. Downloaded games are left on disk.".into());
         self.screen = Screen::Login(LoginState::new("https://".into()));
         Task::none()

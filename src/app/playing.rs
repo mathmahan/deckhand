@@ -181,6 +181,7 @@ impl App {
                 }
                 let no_emulator = matches!(&result, Err(why) if why == crate::launch::NO_EMULATOR);
                 let no_switch_emulator = matches!(&result, Err(why) if why == crate::launch::NO_SWITCH_EMULATOR);
+                let mut for_you = Task::none();
                 let words = match result {
                     Err(why) => format!("\"{title}\" could not be launched: {why}."),
                     Ok(session) => {
@@ -190,6 +191,8 @@ impl App {
                             self.downloads.mark_played(rom_id, &when);
                             Arc::make_mut(&mut self.library).mark_played(rom_id, when);
                             self.rebuild_shelves();
+                            // And so do RomM's picks.
+                            for_you = self.load_for_you(true);
                         }
                         let mut parts = Vec::new();
                         if !session.exit.success {
@@ -221,7 +224,7 @@ impl App {
                 let pictures = if pictureless { self.offer_state_pictures() } else { Task::none() };
                 let old = self.explain_old_records();
                 // Back to the front for the result. A compositor may refuse; then it is one click away.
-                Task::batch([iced::window::latest().and_then(iced::window::gain_focus), refresh, retrodeck, pictures, old])
+                Task::batch([iced::window::latest().and_then(iced::window::gain_focus), refresh, for_you, retrodeck, pictures, old])
             }
         }
     }
@@ -254,7 +257,18 @@ impl App {
     /// Needed because a shelf holds *cloned* games rather than borrowing them, so "On this device"
     /// cannot follow a download finishing on its own.
     pub(super) fn rebuild_shelves(&mut self) {
-        self.shelves = home_shelves(&self.library, &self.collections, &self.downloads.installed_ids());
+        let was = self.focus.shelf_pos();
+        // Where the page opens is whichever card leads it, until the player moves from there. From
+        // anywhere else the cursor stays on its shelf, whatever comes or goes above it.
+        let on = self.shelves.get(was).filter(|shelf| was > 0 || self.focus.index_of(shelf) > 0).map(|shelf| shelf.id.clone());
+        self.shelves = home_shelves(&self.library, &self.collections, &self.downloads.installed_ids(), &self.for_you);
+        if let Some(on) = on {
+            self.focus.follow(&on, &self.shelves);
+            if self.focus.shelf_pos() != was {
+                // There at once, not slid to: the shelf has only got another number.
+                self.glide.jump(self.focus.shelf_pos());
+            }
+        }
         self.focus.reconcile(&self.shelves);
         // A refresh may have rewritten what a game says about itself.
         self.spotlight_text.borrow_mut().clear();

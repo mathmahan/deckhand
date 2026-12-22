@@ -595,8 +595,26 @@ pub struct Shelf {
     pub games: Vec<Game>,
 }
 
-/// The full Home shelf list: Continue playing, On this device, Recently added, then a shelf per
-/// collection.
+/// The id of the shelf of RomM's picks.
+pub const FOR_YOU: &str = "for-you";
+
+/// A game RomM picked for this user, and the game of theirs that had it picked, if one did.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Pick {
+    pub rom_id: i64,
+    pub seed: Option<i64>,
+    pub seed_name: Option<String>,
+}
+
+/// The tiles `rom_ids` belong to, in their order, each once: RomM may name any of a game's builds.
+/// A game the library does not hold is left out, and so is one RomM has no file for.
+pub fn tiles(library: &Library, rom_ids: impl Iterator<Item = i64>) -> Vec<&Game> {
+    let mut seen = std::collections::HashSet::new();
+    rom_ids.filter_map(|id| library.game_of_build(id)).filter(|game| !game.missing() && seen.insert(game.rom_id)).collect()
+}
+
+/// The full Home shelf list: Continue playing, On this device, For you, what is marked in RomM,
+/// Recently added, then a shelf per collection.
 ///
 /// `installed` is the set of rom ids actually on disk. It is a parameter rather than something read
 /// off the games because what is downloaded is live state that changes while Home is open — see
@@ -608,6 +626,7 @@ pub fn home_shelves(
     library: &Library,
     collections: &[Collection],
     installed: &std::collections::HashSet<i64>,
+    for_you: &[Pick],
 ) -> Vec<Shelf> {
     let mut shelves = Vec::new();
 
@@ -630,6 +649,15 @@ pub fn home_shelves(
             .filter(|g| g.builds().any(|id| installed.contains(&id)))
             .cloned()
             .collect(),
+    });
+
+    // After what is under way and what is at hand, something new. Empty until RomM has answered, and
+    // for good with a RomM from before it made picks.
+    shelves.push(Shelf {
+        id: FOR_YOU.into(),
+        title: "For you".into(),
+        note: "Picked by RomM".into(),
+        games: tiles(library, for_you.iter().map(|pick| pick.rom_id)).into_iter().cloned().collect(),
     });
 
     // What this user marked in RomM, which is where the marking is done: playing now, and the
@@ -749,7 +777,7 @@ mod tests {
         games[4].status = Some(PlayStatus::Finished);
         games[5].status = Some(PlayStatus::Retired);
         library = Library::new(library.systems.clone(), games.clone());
-        let shelves = home_shelves(&library, &[], &std::collections::HashSet::new());
+        let shelves = home_shelves(&library, &[], &std::collections::HashSet::new(), &[]);
         let ids: Vec<&str> = shelves.iter().map(|s| s.id.as_str()).collect();
         let at = |id: &str| ids.iter().position(|s| *s == id).unwrap_or_else(|| panic!("{id} in {ids:?}"));
         assert!(at("now-playing") < at("backlog") && at("backlog") < at("recent") && at("recent") < at("finished"));
@@ -830,7 +858,7 @@ mod tests {
             game(2, "Newest", Some("2026-03-01T00:00:00"), Some("2026-03-01")),
             game(3, "Never played", None, Some("2026-02-01")),
         ]);
-        let shelves = home_shelves(&lib, &[], &HashSet::new());
+        let shelves = home_shelves(&lib, &[], &HashSet::new(), &[]);
         let continuing = shelves.iter().find(|s| s.id == "continue").expect("continue shelf");
         assert_eq!(
             continuing.games.iter().map(|g| g.rom_id).collect::<Vec<_>>(),
@@ -846,7 +874,7 @@ mod tests {
     fn a_library_with_nothing_played_has_no_continue_shelf() {
         let lib = library(vec![game(1, "Fresh", None, Some("2026-01-01"))]);
         assert!(lib.hero().is_none());
-        let shelves = home_shelves(&lib, &[], &HashSet::new());
+        let shelves = home_shelves(&lib, &[], &HashSet::new(), &[]);
         assert!(shelves.iter().all(|s| s.id != "continue"), "an empty shelf is not drawn");
         assert_eq!(shelves.len(), 1);
     }
@@ -859,7 +887,7 @@ mod tests {
             Collection { id: 2, name: Some("RPGs".into()), rom_count: 2, rom_ids: vec![1, 99], is_favorite: false, is_virtual: false, is_smart: false },
             Collection { id: 3, name: Some("Elsewhere".into()), rom_count: 1, rom_ids: vec![99], is_favorite: false, is_virtual: false, is_smart: false },
         ];
-        let shelves = home_shelves(&lib, &collections, &HashSet::new());
+        let shelves = home_shelves(&lib, &collections, &HashSet::new(), &[]);
         let names: Vec<&str> = shelves.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(names, vec!["Recently added", "RPGs"]);
         // The rom that is in the collection but not in the library is dropped, not rendered blank.

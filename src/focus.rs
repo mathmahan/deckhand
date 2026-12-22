@@ -50,6 +50,15 @@ impl HomeFocus {
         }
     }
 
+    /// Go on standing on the shelf `id`, wherever a rebuild moved it: a shelf that came or went above
+    /// it shifted it a row. On one that is gone, the cursor stays at its row. Call before
+    /// [`Self::reconcile`].
+    pub fn follow(&mut self, id: &str, shelves: &[Shelf]) {
+        if let Some(at) = shelves.iter().position(|shelf| shelf.id == id) {
+            self.shelf_pos = at;
+        }
+    }
+
     /// Put the cursor back where the page opens: the first card of the first shelf — the game
     /// played last, under the cursor with the spotlight on it.
     pub fn reset_to_top(&mut self, shelves: &[Shelf]) {

@@ -118,7 +118,13 @@ impl App {
                 self.browse_focus.focus_index(at, &packing);
             }
         }
-        Task::batch([self.load_saves(rom_id), self.load_achievements(rom_id), self.load_files(rom_id), self.fetch_art()])
+        Task::batch([
+            self.load_saves(rom_id),
+            self.load_achievements(rom_id),
+            self.load_files(rom_id),
+            self.load_similar(rom_id),
+            self.fetch_art(),
+        ])
     }
 }
 

@@ -177,6 +177,9 @@ impl App {
         Task::batch([
             scroll_to(crate::ui::browse::grid_id(), zero),
             scroll_to(crate::ui::detail::detail_id(), zero),
+            // One game's page opened from another's is the same rows, scrolled along where they were.
+            scroll_to(crate::ui::detail::shots_strip_id(), zero),
+            scroll_to(crate::ui::detail::similar_strip_id(), zero),
             scroll_to(crate::ui::collections::page_id(), zero),
             scroll_to(crate::ui::downloads::downloads_id(), zero),
             scroll_to(crate::ui::settings::settings_id(), zero),
@@ -201,6 +204,7 @@ impl App {
             now: std::time::Instant::now(),
             hovered: self.hovered,
             earned,
+            because: self.picked_because(),
             title,
             summary,
             this_year: crate::library::this_year(),
@@ -556,6 +560,8 @@ impl App {
                     in_steam: game.builds().any(|id| self.steam_bindings.get(self.host(), id).is_some()),
                     favourite: game.builds().any(|id| self.favourites.contains(&id)),
                     extras: self.has_extras(*rom_id),
+                    similar: self.similar_games(*rom_id),
+                    library: &self.library,
                     achievements_open: self.achievements_open,
                     this_year: crate::library::this_year(),
                 };

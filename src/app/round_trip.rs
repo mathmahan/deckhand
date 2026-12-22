@@ -243,7 +243,7 @@ async fn a_library_load_builds_the_home_shelves_from_romm_shaped_json() {
     assert_eq!(hero.marquee_path.as_deref(), Some("/assets/romm/resources/roms/1/10/marquee/m.png"));
 
     let collections = client.fetch_collections(&connection).await.unwrap();
-    let shelves = home_shelves(&library, &collections, &Default::default());
+    let shelves = home_shelves(&library, &collections, &Default::default(), &[]);
     let titles: Vec<&str> = shelves.iter().map(|s| s.title.as_str()).collect();
     // Continue playing leads with the one game played. Favourites is skipped; RPGs becomes a shelf.
     assert_eq!(titles, vec!["Continue playing", "Recently added", "RPGs"]);
