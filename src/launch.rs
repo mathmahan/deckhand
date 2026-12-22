@@ -663,6 +663,8 @@ fn strip_comments(xml: &str) -> String {
 #[derive(Debug, Clone)]
 pub struct Plan {
     pub rom_id: i64,
+    /// For a version RomM keeps inside a game's folder, that game — see [`Installed::inside`].
+    pub inside: Option<i64>,
     pub title: String,
     pub rom: PathBuf,
     pub system: String,
@@ -686,7 +688,13 @@ impl Plan {
             system: self.system.clone(),
             emulator: self.emulator.clone(),
             stamp: self.stamp.clone(),
+            inside: self.inside,
         }
+    }
+
+    /// The rom RomM knows this by — see [`Installed::rom`].
+    pub fn rom(&self) -> i64 {
+        self.inside.unwrap_or(self.rom_id)
     }
 
     /// Reads ES-DE's tables, so off the UI thread.
@@ -700,6 +708,7 @@ impl Plan {
         };
         Plan {
             rom_id: installed.rom_id,
+            inside: installed.inside,
             title: installed.title.clone(),
             rom,
             system,
@@ -736,7 +745,7 @@ pub async fn ready(ctx: &Context, plan: &Plan) -> Vec<String> {
     // so that costs one request for the rom's own.
     let platform_id = match plan.platform_id {
         Some(id) => Some(id),
-        None => ctx.client.fetch_rom_detail(conn, plan.rom_id).await.ok().and_then(|d| d.platform_id),
+        None => ctx.client.fetch_rom_detail(conn, plan.rom()).await.ok().and_then(|d| d.platform_id),
     };
     // A RetroArch without a BIOS folder, or a RomM with no firmware, is the common case and not news.
     let bios = sync::retroarch::bios_dir(ctx.retroarch_config.as_deref());
@@ -773,6 +782,12 @@ pub async fn ready(ctx: &Context, plan: &Plan) -> Vec<String> {
     said(notes)
 }
 
+/// Hand the place the game keeps its saves in over to it — see [`sync::places`].
+async fn take_place(ctx: &Context, plan: &Plan) -> Result<sync::places::Taken, String> {
+    let install = sync::retroarch::locate(ctx.retroarch_config.as_deref());
+    sync::take_place(&ctx.store, install.as_ref().map_err(String::as_str), &plan.game(), plan.rom_id).await
+}
+
 /// Step 4: the save the session wrote, up to RomM, with the play session it ends.
 pub async fn settle(ctx: &Context, plan: &Plan) -> Synced {
     match &ctx.connection {
@@ -795,6 +810,14 @@ pub struct Synced {
 /// The game's saves, whichever emulator keeps them: RetroArch's battery saves and states, or a
 /// standalone emulator's own. `before` says so once, before play, for one this build cannot sync.
 async fn sync_any(ctx: &Context, conn: &Connection, rom_id: i64, game: &crate::playing::Game, before: bool) -> Synced {
+    // A download is not a launch, and one more version of a game played here takes nothing from the one
+    // that was: its save comes down when it is played.
+    let install = sync::retroarch::locate(ctx.retroarch_config.as_deref());
+    if let Some(why) = sync::away(&ctx.store, install.as_ref().map_err(String::as_str), game, rom_id) {
+        let mut report = Report::default();
+        report.left(Some(rom_id), &game.title, false, why);
+        return Synced { notes: Vec::new(), whole: true, report: Some(Box::new(report)) };
+    }
     if let Some(core) = game.emulator.syncs() {
         return sync_save(ctx, conn, rom_id, game, core).await;
     }
@@ -1016,7 +1039,7 @@ pub async fn play(ctx: Context, settings: Settings, installed: Installed, stop: 
     // played, not for how long, all of which would land on that other game.
     let mut notes = Vec::new();
     let ctx = match &ctx.connection {
-        Some(conn) => match sync::still_holds(&ctx.client, conn, plan.rom_id, &|now| plan.is(now)).await {
+        Some(conn) => match sync::still_holds(&ctx.client, conn, plan.rom(), &|now| plan.is(now)).await {
             Ok(()) => ctx,
             Err(why) => {
                 notes.push(why);
@@ -1028,7 +1051,19 @@ pub async fn play(ctx: Context, settings: Settings, installed: Installed, stop: 
     // A game an earlier launch never saw close — Deckhand ended along with it, or RomM out of reach
     // as it closed. Before this one's marker can take the place of the game's own.
     finish_left(&ctx).await;
-    notes.extend(ready(&ctx, &plan).await);
+    // Its own saves where it will look for them, RomM or not: another version of the game may have
+    // left its there. What it had to leave is no progress of this one's, so what RomM has of this one
+    // wins over it unasked.
+    //
+    // Not started when that fails: it would play on another version's saves, and write over them.
+    let taken = take_place(&ctx, &plan).await.map_err(|why| format!("its saves could not be kept apart from another version's: {why}"))?;
+    notes.extend(taken.notes);
+    notes.extend(taken.unknown.map(|why| format!("its saves can't be told from the game's own, so they aren't synced: {why}")));
+    let borrowed = taken.borrowed;
+    notes.extend(match borrowed {
+        true => sync::with_resolver(sync::take_romms(), ready(&ctx, &plan)).await,
+        false => ready(&ctx, &plan).await,
+    });
     // Into the newest state when asked to, from the start when not, whatever RetroArch's own Auto
     // Load State says — see [`start_in`]. The save sync has just brought down any newer state from
     // elsewhere.
@@ -1077,7 +1112,7 @@ pub async fn play(ctx: Context, settings: Settings, installed: Installed, stop: 
         let pid = pid.clone();
         move || run(&command, &pid)
     });
-    let exit = match while_playing(&ctx, plan.rom_id, held.as_ref(), unless_stopped(&stop, &pid, GRACE, game)).await {
+    let exit = match while_playing(&ctx, plan.rom(), held.as_ref(), unless_stopped(&stop, &pid, GRACE, game)).await {
         Some(ran) => match ran.map_err(|e| e.to_string()).and_then(|ran| ran) {
             Ok(exit) => exit,
             Err(why) => {
@@ -1108,7 +1143,7 @@ pub async fn play(ctx: Context, settings: Settings, installed: Installed, stop: 
             held.auto_load_put_back();
         }
     }
-    let play = play_session(plan.rom_id, start, SystemTime::now());
+    let play = play_session(plan.rom(), start, SystemTime::now());
     if ctx.connection.is_some() {
         tell(Stage::Saving);
     }
@@ -2236,6 +2271,7 @@ mod tests {
             system: "snes".into(),
             emulator: Emulator::Core("snes9x".into()),
             stamp: None,
+            inside: None,
         };
         let context = |host: String| Context {
             client: RommClient::new().unwrap(),

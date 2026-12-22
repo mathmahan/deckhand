@@ -182,7 +182,14 @@ pub async fn sync(
 
     // Save states: one file per slot, each a save of its own, uploaded under its own name — the
     // Kotlin app's `SerialStateHandler`.
-    if let Some(states) = state_files(emulator, rom) {
+    //
+    // Not a version's ([`crate::downloads::patched`]): RomM keeps these by rom, and a version's would
+    // go up as the game's own.
+    if crate::downloads::patched::is_version(rom_id) {
+        if states_on_disk(emulator, rom).is_some_and(|(_, names)| !names.is_empty()) {
+            report.notes.push(format!("{title}: this version's save states stay on this device, since RomM would keep them as the game's own"));
+        }
+    } else if let Some(states) = state_files(emulator, rom) {
         match states {
             Ok((dir, local, id)) => {
                 let remote: Vec<SaveAsset> = client
@@ -321,6 +328,13 @@ fn state_files(emulator: Emulator, rom: &Path) -> Option<Result<StateFiles, Stri
         ours.sort();
         Ok((dir, ours, None))
     }))
+}
+
+/// The game's save states on this device: the folder they are in, and their names there. None for an
+/// emulator whose states Deckhand does not know, or a game with none it can tell.
+pub(super) fn states_on_disk(emulator: Emulator, rom: &Path) -> Option<(PathBuf, Vec<String>)> {
+    let (dir, names, _) = state_files(emulator, rom)?.ok()?;
+    Some((dir, names))
 }
 
 /// The serials on the game's discs — `SLUS-29464` for PCSX2's names, `ULUS01234` for PPSSPP's,

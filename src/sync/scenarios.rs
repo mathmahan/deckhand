@@ -655,8 +655,8 @@ async fn the_settings_sweep_syncs_every_game_through_its_own_channel() {
     fs::write(deck.root.join("ra/saves/Sunken Harbour (USA).srm"), "harbour progress").unwrap();
     fs::write(deck.root.join("ra/saves/Homebrew Thing.srm"), "homebrew").unwrap();
     let builds = vec![
-        super::Build { rom_id: ROM_ID, stem: GAME.into(), system_id: "snes".into(), born: None },
-        super::Build { rom_id: 2, stem: "Sunken Harbour (USA)".into(), system_id: "snes".into(), born: None },
+        super::Build { rom_id: ROM_ID, stem: GAME.into(), system_id: "snes".into(), born: None, inside: None },
+        super::Build { rom_id: 2, stem: "Sunken Harbour (USA)".into(), system_id: "snes".into(), born: None, inside: None },
     ];
     let install = retroarch::read(&deck.root.join("ra/retroarch.cfg")).unwrap();
     let report = super::run(&RommClient::new().unwrap(), &deck.conn, &install, &builds, &deck.store(), &[], None).await.unwrap();
@@ -677,8 +677,8 @@ async fn a_sync_for_one_changed_save_sends_only_that_game() {
     let harbour = deck.root.join("ra/saves/Sunken Harbour (USA).srm");
     fs::write(&harbour, "harbour progress").unwrap();
     let builds = vec![
-        super::Build { rom_id: ROM_ID, stem: GAME.into(), system_id: "snes".into(), born: None },
-        super::Build { rom_id: 2, stem: "Sunken Harbour (USA)".into(), system_id: "snes".into(), born: None },
+        super::Build { rom_id: ROM_ID, stem: GAME.into(), system_id: "snes".into(), born: None, inside: None },
+        super::Build { rom_id: 2, stem: "Sunken Harbour (USA)".into(), system_id: "snes".into(), born: None, inside: None },
     ];
     let install = retroarch::read(&deck.root.join("ra/retroarch.cfg")).unwrap();
     let report =
@@ -698,6 +698,7 @@ async fn the_sweep_brings_down_the_saves_of_games_downloaded_here() {
     // The PC has the game downloaded and has never played it: no save on disk to find by name.
     let game = crate::launch::Plan {
         rom_id: ROM_ID,
+        inside: None,
         title: GAME.into(),
         rom: pc.root.join("roms/snes").join(format!("{GAME}.sfc")),
         system: "snes".into(),
@@ -794,4 +795,146 @@ async fn a_games_states_travel_inside_its_moments() {
     assert_eq!(report.pulled.len(), 1, "{report:?}");
     assert_eq!(fs::read_to_string(state_of(&pc, ".state")).unwrap(), "slot zero");
     assert_eq!(fs::read_to_string(state_of(&pc, ".state1")).unwrap(), "slot one");
+}
+
+/// A WiiWare game and a hack of it on one device, whose files both say they are the game — so the two
+/// are one title to Dolphin, which keeps its saves in one folder.
+struct Twins {
+    device: Device,
+}
+
+/// The hack: a file in the game's folder on RomM, which its playthroughs are keyed by.
+const HACK_FILE: i64 = 71;
+
+impl Twins {
+    fn new(name: &str, server: &FakeRomm) -> Self {
+        let device = Device::new(name, server);
+        // A WAD's header, which says how long its parts are, and the title id in its ticket.
+        let mut wad = vec![0u8; 0x400];
+        wad[3] = 0x20;
+        wad[4..6].copy_from_slice(b"Is");
+        wad[0x12] = 0x02;
+        wad[0x40 + 0x1DC..0x40 + 0x1E4].copy_from_slice(b"\x00\x01\x00\x01WQQE");
+        fs::create_dir_all(device.root.join("roms/wii")).unwrap();
+        for name in [GAME, "Golden Tactics (Redux)"] {
+            fs::write(device.root.join("roms/wii").join(format!("{name}.wad")), &wad).unwrap();
+        }
+        Self { device }
+    }
+
+    /// The game, or its hack, as a launch works it out.
+    fn plan(&self, hack: bool) -> crate::launch::Plan {
+        let name = if hack { "Golden Tactics (Redux)" } else { GAME };
+        crate::launch::Plan {
+            rom_id: if hack { crate::downloads::patched::id_of(HACK_FILE) } else { ROM_ID },
+            inside: hack.then_some(ROM_ID),
+            title: GAME.into(),
+            rom: self.device.root.join("roms/wii").join(format!("{name}.wad")),
+            system: "wii".into(),
+            platform_id: None,
+            launcher: Err("not needed to sync".into()),
+            emulator: crate::launch::Emulator::Core("dolphin".into()),
+            stamp: None,
+            names: Vec::new(),
+        }
+    }
+
+    fn save(&self) -> PathBuf {
+        self.device.root.join("ra/saves/User/Wii/title/00010001/57515145/data/progress.bin")
+    }
+
+    fn progress(&self) -> Option<String> {
+        fs::read_to_string(self.save()).ok()
+    }
+
+    async fn sync(&self, plan: &crate::launch::Plan) -> Report {
+        let install = retroarch::read(&self.device.root.join("ra/retroarch.cfg")).unwrap();
+        sync_rom(
+            &RommClient::new().unwrap(),
+            &self.device.conn,
+            &install,
+            &self.device.store(),
+            &plan.rom,
+            "wii",
+            Some("dolphin"),
+            plan.rom_id,
+            None,
+        )
+        .await
+        .unwrap()
+    }
+
+    /// Up to the game being on screen: its place taken, and what RomM has of it brought down.
+    async fn open(&self, hack: bool) -> Report {
+        let plan = self.plan(hack);
+        let install = retroarch::read(&self.device.root.join("ra/retroarch.cfg")).unwrap();
+        super::take_place(&self.device.store(), Ok(&install), &plan.game(), plan.rom_id).await.unwrap();
+        self.sync(&plan).await
+    }
+
+    /// Play until `progress` is saved, and close.
+    async fn play(&self, hack: bool, progress: &str) -> Report {
+        fs::create_dir_all(self.save().parent().unwrap()).unwrap();
+        fs::write(self.save(), progress).unwrap();
+        self.sync(&self.plan(hack)).await
+    }
+
+    /// The Settings page's sweep, over both.
+    async fn sweep(&self) -> Report {
+        let install = retroarch::read(&self.device.root.join("ra/retroarch.cfg")).unwrap();
+        let games = [self.plan(false), self.plan(true)];
+        super::run(&RommClient::new().unwrap(), &self.device.conn, &install, &[], &self.device.store(), &games, None).await.unwrap()
+    }
+}
+
+#[tokio::test]
+async fn a_hack_and_its_game_keep_saves_of_their_own_where_the_emulator_tells_no_difference() {
+    let server = FakeRomm::start().await;
+    let deck = Twins::new("twins-deck", &server);
+    deck.open(false).await;
+    let report = deck.play(false, "the game, chapter 4").await;
+    assert_eq!(report.pushed.len(), 1, "{report:?}");
+
+    // The hack starts with nothing, and what it saves is a playthrough of its own.
+    let report = deck.open(true).await;
+    assert_eq!(deck.progress(), None, "not the game's to start from — {report:?}");
+    assert!(report.pushed.is_empty() && report.failed.is_empty(), "{report:?}");
+    let report = deck.play(true, "the hack, chapter 1").await;
+    assert_eq!(report.pushed.len(), 1, "{report:?}");
+    assert_eq!((server.channels(ROM_ID).len(), server.channels(HACK_FILE).len()), (1, 1));
+    let (game, hack) = (server.current_save(ROM_ID).unwrap(), server.current_save(HACK_FILE).unwrap());
+    assert_ne!(game, hack);
+
+    // A sweep takes neither for the other: the hack's is what is here, and the game's waits.
+    let report = deck.sweep().await;
+    assert!(report.pushed.is_empty() && report.pulled.is_empty() && report.failed.is_empty(), "{report:?}");
+    assert_eq!((server.current_save(ROM_ID).unwrap(), server.current_save(HACK_FILE).unwrap()), (game, hack));
+
+    // Back to the game, and to the hack again: in sync as they were left, with nothing to settle.
+    let report = deck.open(false).await;
+    assert_eq!(deck.progress().as_deref(), Some("the game, chapter 4"));
+    assert_eq!((report.in_sync, report.conflicts.len()), (1, 0), "{report:?}");
+    let report = deck.open(true).await;
+    assert_eq!(deck.progress().as_deref(), Some("the hack, chapter 1"));
+    assert_eq!((report.in_sync, report.conflicts.len()), (1, 0), "{report:?}");
+    assert_eq!((server.channels(ROM_ID).len(), server.channels(HACK_FILE).len()), (1, 1), "and no playthrough more");
+    assert!(deck.device.backups().is_empty());
+
+    // Another device takes each from its own playthrough.
+    let pc = Twins::new("twins-pc", &server);
+    let report = pc.open(true).await;
+    assert_eq!(pc.progress().as_deref(), Some("the hack, chapter 1"), "{report:?}");
+    pc.open(false).await;
+    assert_eq!(pc.progress().as_deref(), Some("the game, chapter 4"));
+}
+
+#[tokio::test]
+async fn a_version_never_played_here_is_not_given_the_games_save_by_a_sweep() {
+    let server = FakeRomm::start().await;
+    let deck = Twins::new("twins-sweep", &server);
+    fs::create_dir_all(deck.save().parent().unwrap()).unwrap();
+    fs::write(deck.save(), "the game, chapter 4").unwrap();
+    let report = deck.sweep().await;
+    assert_eq!(report.pushed.len(), 1, "{report:?}");
+    assert_eq!((server.channels(ROM_ID).len(), server.channels(HACK_FILE).len()), (1, 0), "{report:?}");
 }

@@ -113,6 +113,10 @@ impl App {
                     .and_then(|(item, _)| item.label.clone());
                 self.say(match (&result, &extra) {
                     (Ok(_), Some(label)) => format!("\"{title}\" — {label} is on this device."),
+                    (Ok(installed), None) if installed.ill_fitting => format!(
+                        "\"{}\" is on this device, but the patch says it was made for another copy of the game, so it may not run.",
+                        installed.name()
+                    ),
                     (Ok(installed), None) => format!(
                         "\"{}\" is on this device — {}.",
                         installed.name(),

@@ -185,8 +185,18 @@ pub struct RommClient {
     insecure: reqwest::Client,
 }
 
+/// How long RomM may stay quiet while it patches a game. Nothing of the answer comes before the
+/// whole game is patched, which RomM gives itself two minutes for — after waiting its turn, since it
+/// patches two at a time.
+const PATCHING: Duration = Duration::from_secs(10 * 60);
+
 impl RommClient {
     pub fn new() -> reqwest::Result<Self> {
+        Self::waiting(Duration::from_secs(60))
+    }
+
+    /// A client that gives a connection up once it has been quiet for `quiet`.
+    fn waiting(quiet: Duration) -> reqwest::Result<Self> {
         let base = || {
             reqwest::Client::builder()
                 .connect_timeout(Duration::from_secs(10))
@@ -195,7 +205,7 @@ impl RommClient {
                 // larger than the link can carry in a minute. This fails a connection that has gone
                 // quiet for a minute instead, which is what a stall actually looks like — and it
                 // suits a 250-item library page for the same reason.
-                .read_timeout(Duration::from_secs(60))
+                .read_timeout(quiet)
                 .user_agent(concat!("Deckhand/", env!("CARGO_PKG_VERSION"), " (rust)"))
         };
         Ok(Self {
@@ -540,6 +550,63 @@ impl RommClient {
             .push(&file.file_name);
         url.query_pairs_mut().append_pair("file_ids", &file.id.to_string());
         self.fetch_to_file(conn, url, dest, Some(file.size()).filter(|s| *s > 0), &mut progress).await
+    }
+
+    /// `POST /api/roms/{file}/patch` — have RomM put `patch`, a patch it keeps with a game, on `file`,
+    /// that game's own, and stream what comes of it to `dest`. RomM keeps nothing of it.
+    ///
+    /// Answers whether the patch was made for this very file. A patch that names what it goes on and
+    /// finds something else is applied all the same, and what comes of it may not run.
+    ///
+    /// Both are RomM's file ids. No attempt carries on from an earlier one: each asks for the game to
+    /// be patched again, and a half of one is not known to be the start of the other.
+    pub async fn download_patched(
+        &self,
+        conn: &Connection,
+        file: i64,
+        patch: i64,
+        dest: &Path,
+        mut progress: impl FnMut(u64),
+    ) -> Result<bool> {
+        if let Some(parent) = dest.parent() {
+            tokio::fs::create_dir_all(parent)
+                .await
+                .map_err(|e| ApiError::new(-1, format!("Could not create {}: {e}", parent.display())))?;
+        }
+        let form = reqwest::multipart::Form::new().text("patch_file_id", patch.to_string());
+        let patient = Self::waiting(PATCHING).map_err(|e| ApiError::new(-1, format!("Could not ask RomM to patch it: {e}")))?;
+        let response = patient
+            .post(conn, &format!("/api/roms/{file}/patch"))
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|_| ApiError::new(-1, "Could not reach the server."))?;
+        let status = response.status();
+        if !status.is_success() {
+            let body = response.text().await.unwrap_or_default();
+            let said = serde_json::from_str::<Value>(&body).ok().and_then(|v| v["detail"].as_str().map(str::to_string));
+            // FastAPI's own words for a route it does not have, which RomM's are not.
+            let message = match (status.as_u16(), said.as_deref()) {
+                (404, None | Some("Not Found")) | (405, _) => "this RomM can't patch games — it needs a newer one".to_string(),
+                (401 | 403, _) => friendly_error(status.as_u16()),
+                (_, Some(said)) => format!("RomM couldn't patch it: {said}"),
+                (code, None) => format!("RomM couldn't patch it (HTTP {code})"),
+            };
+            return Err(ApiError { status: status.as_u16() as i32, message, detail: said });
+        }
+        let made_for_it = response.headers().get("X-Patch-Validated").is_none_or(|v| v.as_bytes() != b"false");
+        let part = part_path(dest);
+        let mut guard = PartGuard(Some(part.clone()));
+        match stream_to_file(response, &part, 0, &mut progress).await {
+            Ok(_) => {
+                tokio::fs::rename(&part, dest)
+                    .await
+                    .map_err(|e| ApiError::new(-1, format!("Could not write {}: {e}", dest.display())))?;
+                guard.0 = None;
+                Ok(made_for_it)
+            }
+            Err(Stream::Interrupted(e) | Stream::Disk(e)) => Err(e),
+        }
     }
 
     /// `POST /api/play-sessions` — one session, so RomM bumps the rom's `last_played` and counts its

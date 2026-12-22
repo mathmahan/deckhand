@@ -587,7 +587,7 @@ impl App {
                 Task::none()
             }
             Message::Download(rom_id) => self.download_game(rom_id),
-            Message::DownloadChoices(tile, result) => self.offer_choices(tile, result),
+            Message::DownloadChoices(tile, details) => self.offer_choices(tile, details),
             Message::FilesLoaded(build, result) => self.files_loaded(build, result),
             Message::ExtraRemoved(build, label, result) => self.extra_removed(build, label, result),
             Message::ClaimInstalls => self.claim_installs(),

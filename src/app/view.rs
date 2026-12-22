@@ -88,7 +88,7 @@ impl App {
     fn handover_view(&self, handover: &Handover) -> Element<'_, Message> {
         use crate::theme::alpha;
         const COVER_H: f32 = 340.0;
-        let game = self.library.game_of_build(handover.rom_id);
+        let game = self.game_of(handover.rom_id);
         let title = self.title_of(handover.rom_id);
         let (tag, status) = match (handover.closing, self.settings.connection.is_some()) {
             (true, _) => ("SAVING", "Syncing its saves to RomM…"),
@@ -557,9 +557,11 @@ impl App {
                     position,
                     saves: self.game_saves.get(rom_id).and_then(|r| r.as_ref().ok()).map(Arc::as_ref),
                     achievements: self.achievements.get(rom_id),
-                    in_steam: game.builds().any(|id| self.steam_bindings.get(self.host(), id).is_some()),
+                    in_steam: self.downloads.with_versions(game.builds()).into_iter().any(|id| self.steam_bindings.get(self.host(), id).is_some()),
                     favourite: game.builds().any(|id| self.favourites.contains(&id)),
                     extras: self.has_extras(*rom_id),
+                    versions: self.has_versions(*rom_id),
+                    main_version: self.has_main_version(*rom_id),
                     similar: self.similar_games(*rom_id),
                     library: &self.library,
                     achievements_open: self.achievements_open,
@@ -609,7 +611,7 @@ impl App {
                     retrodeck: self.retrodeck,
                     retrodeck_setup: self.retrodeck_progress().map(|words| (words, matches!(self.retrodeck_setup, RetroDeckSetup::Installing(_)))),
                     steam: self.steam_found.then(|| {
-                        let here = self.downloads.installed_ids();
+                        let here = self.downloads.record_ids();
                         let host = self.host();
                         (here.iter().filter(|id| self.steam_bindings.get(host, **id).is_some()).count(), here.len())
                     }),

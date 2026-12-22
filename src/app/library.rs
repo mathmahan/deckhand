@@ -366,13 +366,12 @@ impl App {
         if self.settings.connection.is_none() {
             return Task::none();
         }
-        let here = self.downloads.installed_ids();
         let wanted: Vec<downloads::detect::Wanted> = self
             .library
             .all_games().iter()
             // A game being fetched, or whose fetch failed, has files of its own in the folder that
-            // are not a game yet.
-            .filter(|game| !game.builds().any(|id| here.contains(&id) || self.downloads.state(id) != downloads::SyncState::RemoteOnly))
+            // are not a game yet. One with only a hack of it here is still looked for.
+            .filter(|game| game.builds().all(|id| self.downloads.state(id) == downloads::SyncState::RemoteOnly))
             .flat_map(|game| {
                 game.file_stems.iter().map(move |(rom_id, stem)| downloads::detect::Wanted {
                     rom_id: *rom_id,

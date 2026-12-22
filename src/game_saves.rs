@@ -13,14 +13,18 @@
 //!
 //! A game's channels can sit on more than its tile's rom: a multi-disc set's channel hangs off
 //! whichever file is the set's canonical one, and a sibling build has channels of its own. So they
-//! are gathered across the tile's rom and every sibling the library knows.
+//! are gathered across the tile's rom and every sibling the library knows — and across the hacks and
+//! translations RomM keeps inside them ([`patched`]), each with playthroughs of its own.
 
 use std::path::PathBuf;
 
+use iced::futures::StreamExt;
+
 use crate::app::Direction;
 use crate::config::Connection;
+use crate::downloads::patched;
 use crate::romm::RommClient;
-use crate::romm::models::{Channel, Snapshot};
+use crate::romm::models::{Channel, ChannelKey, Snapshot};
 use crate::sync::parse_timestamp;
 
 /// How many snapshots a page of history asks for. RomM's own ceiling is 100; a channel's retention
@@ -42,11 +46,41 @@ pub struct GameChannels {
     /// and taken from [`crate::sync::channels::pick`] itself so that what a page says and what a
     /// sync does cannot drift apart.
     pub on_this_device: Option<String>,
+    /// The hacks and translations RomM keeps with the game, whose playthroughs are apart from the
+    /// game's own.
+    pub versions: Vec<VersionSaves>,
+}
+
+/// A version of the game ([`crate::downloads::patched`]), as its playthroughs are told from the others.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct VersionSaves {
+    /// This device's id for it.
+    pub id: i64,
+    /// "Hack · Redux".
+    pub label: String,
+    /// The playthrough of it this device is on.
+    pub on_this_device: Option<String>,
 }
 
 impl GameChannels {
     pub fn get(&self, index: usize) -> Option<&Channel> {
         self.channels.get(index)
+    }
+
+    /// The version `channel` is a playthrough of — None for one of the game's own.
+    pub fn version_of(&self, channel: &Channel) -> Option<&VersionSaves> {
+        let id = crate::downloads::patched::id_of(channel.rom_file_id?);
+        self.versions.iter().find(|v| v.id == id)
+    }
+
+    /// The playthrough this device is on of what `channel` is one of: the game, or a version of it.
+    pub fn on_beside(&self, channel: &Channel) -> Option<&str> {
+        self.version_of(channel).map_or(self.on_this_device.as_deref(), |v| v.on_this_device.as_deref())
+    }
+
+    /// Whether `channel` is the playthrough this device is on, of what it is one of.
+    pub fn is_on(&self, channel: &Channel) -> bool {
+        self.on_beside(channel) == Some(channel.id.as_str())
     }
 
     /// The playthrough this device is on, where the game has one.
@@ -60,9 +94,10 @@ impl GameChannels {
     /// Nothing where the game has one playthrough: which it is was never chosen, and a page that
     /// names it says a word about a choice nobody has made — the count already says there is one.
     /// Nothing, too, where the playthrough this device would take cannot be named: a game with no
-    /// playthrough of this user's, or one RomM labelled with nothing.
+    /// playthrough of this user's, or one RomM labelled with nothing. A version's are not counted: no
+    /// choice was made between the game's and its hack's.
     pub fn playthrough_to_name(&self) -> Option<&str> {
-        if self.channels.len() < 2 {
+        if self.channels.iter().filter(|c| self.version_of(c).is_none()).count() < 2 {
             return None;
         }
         let label = self.playthrough()?.label.trim();
@@ -78,7 +113,8 @@ pub struct History {
     pub more: bool,
 }
 
-/// Fetch a game's channels: the key for each of `roms` from RomM, then the channels on each key.
+/// Fetch a game's channels: the key for each of `builds` from RomM, then the channels on each key, and
+/// on each version inside one — a rom id and file name for each build.
 ///
 /// One request per rom to learn its key, which is what `GET /api/channels` needs and only
 /// `GET /api/roms/{id}` says. That is a handful of requests on a page the person asked for, not a
@@ -87,14 +123,19 @@ pub struct History {
 /// `store` is where this device's channel agreements are kept, read to say which of the
 /// playthrough's the device is on. Nothing is asked of RomM for that: which playthrough a device
 /// syncs is this device's own, and a page says it with the server down.
-pub async fn load(client: RommClient, connection: Connection, store: PathBuf, roms: Vec<i64>) -> Result<GameChannels, String> {
+pub async fn load(client: RommClient, connection: Connection, store: PathBuf, builds: Vec<(i64, String)>) -> Result<GameChannels, String> {
     let mut channels: Vec<Channel> = Vec::new();
     let mut without = Vec::new();
     let mut failed: Option<String> = None;
-    for rom_id in &roms {
+    let mut details = Vec::new();
+    for (rom_id, _) in &builds {
         let rom_id = *rom_id;
         let key = match client.fetch_rom_detail(&connection, rom_id).await {
-            Ok(detail) => detail.channel_key(),
+            Ok(detail) => {
+                let key = detail.channel_key();
+                details.push(detail);
+                key
+            }
             // One sibling RomM would not describe should not empty the page: remember why and
             // carry on, and only report it if nothing at all came back.
             Err(e) => {
@@ -113,6 +154,24 @@ pub async fn load(client: RommClient, connection: Connection, store: PathBuf, ro
             }
         }
     }
+    // One question a version: RomM takes several files in one, and answers none of them when it has
+    // lost any.
+    let found = patched::of_game(&details, &builds);
+    let (asker, from) = (&client, &connection);
+    let keys: Vec<ChannelKey> = found.iter().filter_map(|v| patched::key_of(v.id)).collect();
+    let theirs: Vec<Result<Vec<Channel>, String>> = iced::futures::stream::iter(keys)
+        .map(|key| async move { asker.fetch_channels(from, key).await.map_err(|e| crate::sync::describe(&e)) })
+        .buffered(crate::romm::FETCH_PARALLELISM)
+        .collect()
+        .await;
+    for answer in theirs {
+        match answer {
+            Ok(theirs) => channels.extend(theirs),
+            Err(why) => {
+                failed.get_or_insert(why);
+            }
+        }
+    }
     if channels.is_empty() && let Some(why) = failed {
         // A RomM too old for save channels answers 404 for every one of them, which tells the
         // player nothing they can act on. One question settles which kind of failure it is, and it
@@ -128,14 +187,25 @@ pub async fn load(client: RommClient, connection: Connection, store: PathBuf, ro
     channels.dedup_by(|a, b| a.id == b.id);
     newest_first(&mut channels);
     let device = connection.device_id.clone();
-    let on_this_device = {
-        let memory = crate::sync::channels::Memory::load(store.join(crate::sync::channels::MEMORY_FILE));
-        // A game's builds key to one channel, so the first of them that has agreed with one answers
-        // for the game.
-        let last = roms.iter().find_map(|rom| memory.channel_of(*rom, device.as_deref()));
-        crate::sync::channels::pick(&channels, last).map(|c| c.id.clone())
-    };
-    Ok(GameChannels { channels, device_id: device, without, on_this_device })
+    let memory = crate::sync::channels::Memory::load(store.join(crate::sync::channels::MEMORY_FILE));
+    let last = |id: i64| memory.channel_of(id, device.as_deref());
+    let taken = |of: &[Channel], last| crate::sync::channels::pick(of, last).map(|c| c.id.clone());
+    let versions: Vec<VersionSaves> = found
+        .into_iter()
+        .map(|version| {
+            let of: Vec<Channel> = channels.iter().filter(|c| c.rom_file_id.map(patched::id_of) == Some(version.id)).cloned().collect();
+            VersionSaves { id: version.id, on_this_device: taken(&of, last(version.id)), label: version.label }
+        })
+        .collect();
+    let own: Vec<Channel> = channels
+        .iter()
+        .filter(|c| !c.rom_file_id.is_some_and(|file| versions.iter().any(|v| v.id == patched::id_of(file))))
+        .cloned()
+        .collect();
+    // A game's builds key to one channel, so the first of them that has agreed with one answers for
+    // the game.
+    let on_this_device = taken(&own, builds.iter().find_map(|(rom, _)| last(*rom)));
+    Ok(GameChannels { channels, device_id: device, without, on_this_device, versions })
 }
 
 /// Channels by when they last moved, newest first; a channel RomM gave no time for goes last. The
@@ -277,8 +347,62 @@ mod tests {
             device_id: Some("deck".into()),
         };
         let store = std::env::temp_dir().join(format!("deckhand-saves-page-{}", std::process::id()));
-        let why = load(RommClient::new().unwrap(), conn, store, vec![1]).await.unwrap_err();
+        let why = load(RommClient::new().unwrap(), conn, store, vec![(1, "Golden Tactics".into())]).await.unwrap_err();
         assert_eq!(why, crate::sync::NEEDS_5_5, "{why}");
+    }
+
+    /// A hack in the game's folder has playthroughs of its own, on its own file, which the page asks
+    /// for and keeps apart from the game's.
+    #[tokio::test]
+    async fn a_hacks_playthroughs_are_gathered_with_its_games_and_told_apart() {
+        let file = |id: i64, folder: &str, name: &str| {
+            serde_json::json!({
+                "id": id, "file_name": name, "file_size_bytes": 4, "category": if folder.is_empty() { "game" } else { folder },
+                "file_path": format!("roms/snes/Golden Tactics (USA)/{folder}").trim_end_matches('/'),
+            })
+        };
+        let detail = serde_json::json!({
+            "id": 5, "fs_name": "Golden Tactics (USA)", "fs_path": "roms/snes", "platform_slug": "snes",
+            "files": [file(50, "", "Golden Tactics (USA).sfc"), file(51, "hack", "Redux.sfc"), file(52, "hack", "Hard.sfc")],
+        });
+        let channels = |file: i64, ids: &[(&str, &str)]| {
+            let of = |(id, moved): &(&str, &str)| {
+                serde_json::json!({
+                    "id": id, "label": "default", "is_own": true, "rom_id": 5, "rom_file_id": file,
+                    "updated_at": moved, "created_at": moved,
+                })
+            };
+            serde_json::Value::from(ids.iter().map(of).collect::<Vec<_>>()).to_string()
+        };
+        let (host, requests) = crate::stub_server::start_recording(vec![
+            ("GET rom_file_id=50", 200, channels(50, &[("game", "2026-09-10T12:00:00Z")])),
+            ("GET rom_file_id=51", 200, channels(51, &[("redux", "2026-09-20T12:00:00Z")])),
+            ("GET rom_file_id=52", 200, channels(52, &[])),
+            ("GET /api/roms/5", 200, detail.to_string()),
+        ])
+        .await;
+        let conn = Connection {
+            host,
+            token: "rmm_test".into(),
+            insecure: false,
+            token_id: None,
+            token_name: None,
+            device_id: Some("deck".into()),
+        };
+        let store = std::env::temp_dir().join(format!("deckhand-saves-versions-{}", std::process::id()));
+        let builds = vec![(5, "Golden Tactics (USA)".to_string())];
+        let found = load(RommClient::new().unwrap(), conn, store, builds).await.unwrap();
+        assert_eq!(found.channels.iter().map(|c| c.id.as_str()).collect::<Vec<_>>(), ["redux", "game"], "newest first");
+        let labels: Vec<&str> = found.versions.iter().map(|v| v.label.as_str()).collect();
+        assert_eq!(labels, ["Hack · Hard", "Hack · Redux"]);
+        assert_eq!(found.version_of(&found.channels[0]).map(|v| v.label.as_str()), Some("Hack · Redux"));
+        assert_eq!(found.version_of(&found.channels[1]), None, "the game's own");
+
+        // Each is on a playthrough of its own, and there is no choice between them for a page to name.
+        assert_eq!(found.on_this_device.as_deref(), Some("game"));
+        assert!(found.channels.iter().all(|c| found.is_on(c)));
+        assert_eq!(found.playthrough_to_name(), None);
+        assert_eq!(requests.lock().unwrap().iter().filter(|r| r.contains("/api/channels")).count(), 3, "one question a file");
     }
 
     #[test]

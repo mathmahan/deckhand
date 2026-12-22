@@ -265,10 +265,10 @@ fn a_game_s_extras_on_romm_get_a_button_that_comes_in_without_moving_the_cursor(
     record.files = vec!["Game/Game.sfc".into()];
     app.downloads.finish(game.rom_id, Ok(record));
     let _ = app.update(Message::OpenDetail(game.rom_id));
-    assert_eq!(app.detail_actions(), Action::shown(false, false), "nothing known of its extras yet");
+    assert_eq!(app.detail_actions(), Action::shown(false, false, false), "nothing known of its extras yet");
 
     // On Favourite, past where Extras comes in, as RomM answers.
-    let favourite = Action::shown(false, false).iter().position(|a| *a == Action::Favourite).unwrap();
+    let favourite = Action::shown(false, false, false).iter().position(|a| *a == Action::Favourite).unwrap();
     for _ in 0..favourite {
         let _ = app.update(Message::Nav(Direction::Right));
     }
@@ -974,6 +974,24 @@ mod render {
         snapshot(&app, "detail-viewer");
     }
 
+    /// The versions of a game: what Download offers, the page of one that is here, and its playthroughs.
+    #[test]
+    #[ignore = "draws pages to PNGs for a person to look at"]
+    fn render_versions() {
+        let (mut app, game) = with_a_hack(&[1, HACK]);
+        app.banner = None;
+        snapshot(&app, "detail-versions");
+        let details = its_folder(&app, &game);
+        let _ = app.offer_choices(game.rom_id, details);
+        snapshot(&app, "versions-picker");
+        app.pick = None;
+        a_games_and_its_hacks_playthroughs(&mut app, &game);
+        let _ = app.update(Message::DetailAction(crate::ui::detail::Action::Saves));
+        snapshot(&app, "saves-versions");
+        let _ = app.update(Message::TabSelected(Tab::Downloads));
+        snapshot(&app, "downloads-versions");
+    }
+
     /// What Download offers for a three-disc game with another build — and the drive picker.
     #[test]
     #[ignore = "draws pages to PNGs for a person to look at"]
@@ -995,7 +1013,7 @@ mod render {
         };
         let detail = RomDetail { id: tile, files: vec![disc(1, 1), disc(2, 2), disc(3, 3)], ..Default::default() };
         let _ = app.update(Message::OpenDetail(tile));
-        let _ = app.offer_choices(tile, Ok(Box::new(detail)));
+        let _ = app.offer_choices(tile, vec![detail]);
         snapshot(&app, "download-picker");
         app.pick = None;
         let _ = app.update(Message::TabSelected(Tab::Settings));
@@ -1754,7 +1772,7 @@ fn download_asks_which_build_and_queues_the_one_picked() {
     games[0].file_stems = vec![(tile, "Game (USA)".into()), (777, "Game (Japan)".into())];
     app.library = Arc::new(Library::new(app.library.systems.clone(), games));
 
-    let _ = app.offer_choices(tile, Err("no detail".into()));
+    let _ = app.offer_choices(tile, Vec::new());
     let pick = app.pick.as_ref().expect("a choice to make");
     let labels: Vec<&str> = pick.picker.rows.iter().map(|r| r.label.as_str()).collect();
     assert_eq!(labels, ["USA", "Japan"]);
@@ -4505,6 +4523,219 @@ fn the_state_pictures_row_turns_them_on_or_names_the_override_that_turns_them_of
     assert!(app.banner.as_deref().is_some_and(|b| b.contains("left off: RetroArch is running")), "{:?}", app.banner);
 }
 
+/// RomM's id for the hack's file, which its playthroughs are keyed by.
+const HACK_FILE: i64 = 71;
+/// This device's id for the hack, as a version of the game.
+const HACK: i64 = -HACK_FILE;
+
+/// A game RomM keeps in a folder with a hack of it, its page open once `here` is on this device —
+/// the game, the hack, both or neither.
+fn with_a_hack(here: &[i64]) -> (App, Game) {
+    use crate::romm::models::{RomDetail, RomFile};
+    let mut app = paired_fixtures(12);
+    let mut games: Vec<Game> = app.library.all_games().to_vec();
+    games[2].foldered = true;
+    games[2].multi_file = false;
+    games[2].sibling_ids = Vec::new();
+    games[2].file_stems = vec![(games[2].rom_id, "Golden Tactics (USA)".into())];
+    let game = games[2].clone();
+    app.library = Arc::new(Library::new(app.library.systems.clone(), games));
+    for id in here {
+        let id = if *id == HACK { HACK } else { game.rom_id };
+        let mut record = installed(id, &game.title, 1 << 20);
+        if id == HACK {
+            (record.inside, record.build) = (Some(game.rom_id), Some("Hack · Redux".into()));
+        }
+        app.downloads.finish(id, Ok(record));
+    }
+    let _ = app.update(Message::OpenDetail(game.rom_id));
+    let file = |id: i64, folder: &str, name: &str, size: i64| RomFile {
+        id,
+        file_name: name.into(),
+        file_size_bytes: size,
+        file_path: format!("roms/snes/Golden Tactics (USA){folder}"),
+        category: Some(if folder.is_empty() { "game" } else { &folder[1..] }.into()),
+        ..Default::default()
+    };
+    let detail = RomDetail {
+        id: game.rom_id,
+        fs_name: Some("Golden Tactics (USA)".into()),
+        fs_path: Some("roms/snes".into()),
+        files: vec![
+            file(70, "", "Golden Tactics (USA).sfc", 2 << 20),
+            file(HACK_FILE, "/hack", "Golden Tactics (USA) (Redux).sfc", 3 << 20),
+            file(72, "/translation", "Golden Tactics (USA) [T+Fre].sfc", 2 << 20),
+        ],
+        ..Default::default()
+    };
+    let _ = app.update(Message::FilesLoaded(game.rom_id, Ok(Box::new(detail))));
+    (app, game)
+}
+
+/// What RomM said of the folder, as Download is answered it.
+fn its_folder(app: &App, game: &Game) -> Vec<crate::romm::models::RomDetail> {
+    vec![(**app.rom_files.get(&game.rom_id).expect("RomM's answer")).clone()]
+}
+
+/// The game's two playthroughs and one of its hack's — the device on the first of each.
+fn a_games_and_its_hacks_playthroughs(app: &mut App, game: &Game) {
+    let (mut channels, _) = a_games_channels(game.rom_id, "01a26600-0000-7000-8000-00000000000f", &[1, 2]);
+    channels.channels.push(another_playthrough("01a26600-0000-7000-8000-000000000010", "Second run", game.rom_id, Some(9)));
+    for (id, label, snapshot) in
+        [("01a26600-0000-7000-8000-000000000020", "default", 11), ("01a26600-0000-7000-8000-000000000021", "Hard run", 12)]
+    {
+        let mut channel = another_playthrough(id, label, game.rom_id, Some(snapshot));
+        channel.rom_file_id = Some(HACK_FILE);
+        channels.channels.push(channel);
+    }
+    channels.versions = vec![crate::game_saves::VersionSaves {
+        id: HACK,
+        label: "Hack · Redux".into(),
+        on_this_device: Some("01a26600-0000-7000-8000-000000000020".into()),
+    }];
+    let _ = app.update(Message::SavesLoaded(game.rom_id, Ok(Arc::new(channels))));
+}
+
+#[test]
+fn a_hack_in_the_games_folder_is_offered_as_a_version_and_queued_as_one() {
+    let (mut app, game) = with_a_hack(&[]);
+    let details = its_folder(&app, &game);
+    let _ = app.offer_choices(game.rom_id, details);
+    let picker = &app.pick.as_ref().expect("which one to fetch").picker;
+    let labels: Vec<&str> = picker.rows.iter().map(|r| r.label.as_str()).collect();
+    assert_eq!(labels, ["USA", "Hack · Redux", "Translation · T+Fre"]);
+    let _ = app.view();
+
+    let _ = app.update(Message::Nav(Direction::Down));
+    let _ = app.update(Message::Activate);
+    let queued: Vec<QueueItem> = app.downloads.in_progress().map(|(item, _)| item.clone()).collect();
+    assert_eq!(queued.len(), 1);
+    assert_eq!((queued[0].rom_id, queued[0].rom()), (HACK, game.rom_id), "RomM is asked for the game it is in");
+    assert_eq!((queued[0].build.as_deref(), queued[0].label.as_deref()), (Some("Hack · Redux"), None));
+    assert_eq!((queued[0].files.clone(), queued[0].bytes), (Some(vec![HACK_FILE]), Some(3 << 20)));
+    assert_eq!(app.game_state(game.rom_id), crate::downloads::SyncState::Downloading(0.0), "and the one cover says so");
+}
+
+#[test]
+fn a_game_here_offers_its_other_versions_and_no_hack_among_its_extras() {
+    use crate::ui::detail::Action;
+    let (app, _) = with_a_hack(&[]);
+    assert!(!app.detail_actions().contains(&Action::Versions), "Download asks, while nothing of it is here");
+    let (mut app, game) = with_a_hack(&[1]);
+    assert!(app.detail_actions().contains(&Action::Versions));
+    assert!(!app.detail_actions().contains(&Action::Extras), "a hack is played, not kept beside the game");
+    assert!(app.update(Message::DetailAction(Action::Versions)).units() > 0, "RomM is asked what there is");
+    let details = its_folder(&app, &game);
+    let _ = app.offer_choices(game.rom_id, details);
+    let marks: Vec<bool> = app.pick.as_ref().unwrap().picker.rows.iter().map(|r| r.mark.is_some()).collect();
+    assert_eq!(marks, [true, false, false], "the one that is here is marked");
+}
+
+#[test]
+fn play_asks_which_when_a_game_and_its_hack_are_here_and_starts_the_one_picked() {
+    use crate::ui::detail::Action;
+    let (mut app, _) = with_a_hack(&[1, HACK]);
+    let _ = app.update(Message::DetailAction(Action::Download));
+    let picker = &app.pick.as_ref().expect("which one").picker;
+    let at = picker.rows.iter().position(|r| r.label.contains("Hack · Redux")).expect("the hack among them");
+    let _ = app.update(Message::Picked(at));
+    assert_eq!(app.playing, Some(HACK));
+    let _ = app.view();
+
+    // With the hack alone here there is nothing to ask.
+    let (mut app, game) = with_a_hack(&[HACK]);
+    assert!(app.game_state(game.rom_id).is_here(), "the one cover says the game is here");
+    let _ = app.update(Message::DetailAction(Action::Download));
+    assert!(app.pick.is_none());
+    assert_eq!(app.playing, Some(HACK));
+}
+
+#[test]
+fn a_played_hack_puts_its_game_at_the_head_of_home() {
+    let (mut app, game) = with_a_hack(&[1, HACK]);
+    app.playing = Some(HACK);
+    let session = crate::launch::Session {
+        exit: crate::launch::Exit { success: true, code: Some(0), last_line: None },
+        played_at: Some("2999-01-01T00:00:00Z".into()),
+        notes: Vec::new(),
+        report: None,
+    };
+    let _ = app.update(Message::LaunchEvent(crate::launch::Event::Ended(HACK, Ok(session))));
+    assert_eq!(app.shelves.first().and_then(|s| s.games.first()).map(|g| g.rom_id), Some(game.rom_id));
+    assert_eq!(app.downloads.installed(HACK).unwrap().played_at.as_deref(), Some("2999-01-01T00:00:00Z"));
+    assert_eq!(app.downloads.installed(game.rom_id).unwrap().played_at, None, "the game itself was not");
+}
+
+#[test]
+fn a_new_playthrough_says_which_it_is_of_when_both_are_here() {
+    use crate::ui::detail::Action;
+    let (mut app, game) = with_a_hack(&[1, HACK]);
+    a_games_and_its_hacks_playthroughs(&mut app, &game);
+    let _ = app.update(Message::DetailAction(Action::NewPlaythrough));
+    let picker = &app.pick.as_ref().expect("of which one").picker;
+    let at = picker.rows.iter().position(|r| r.label.contains("Hack · Redux")).expect("the hack among them");
+    let _ = app.update(Message::Picked(at));
+    assert!(app.entry.as_ref().expect("asks what to call it").entry.note.contains("Hack · Redux"));
+
+    // A name only the game has is free for the hack; one of its own is not.
+    app.entry.as_mut().unwrap().entry.text = "hard run".into();
+    let _ = app.finish_entry();
+    assert!(app.entry.as_ref().expect("still open").entry.error.as_deref().is_some_and(|e| e.contains("already has")));
+    app.entry.as_mut().unwrap().entry.text = "Second run".into();
+    let _ = app.finish_entry();
+    assert!(app.entry.is_none());
+    assert!(matches!(&app.pick.as_ref().expect("asks how it starts").then, Then::StartPlaythrough { build: HACK, .. }));
+
+    // One of them here is the one meant.
+    let (mut app, _) = with_a_hack(&[HACK]);
+    let _ = app.update(Message::DetailAction(Action::NewPlaythrough));
+    assert!(app.pick.is_none() && app.entry.is_some());
+}
+
+#[test]
+fn a_hacks_save_goes_back_to_the_hack_and_never_to_the_game() {
+    let (mut app, game) = with_a_hack(&[1, HACK]);
+    a_games_and_its_hacks_playthroughs(&mut app, &game);
+    let _ = app.update(Message::DetailAction(crate::ui::detail::Action::Saves));
+    let _ = app.view();
+    // Down to the hack's own second playthrough: the game's two, then the hack's two.
+    for _ in 0..3 {
+        let _ = app.update(Message::Nav(Direction::Down));
+    }
+    let _ = app.update(Message::PinSnapshot(game.rom_id));
+    let pick = app.pick.as_ref().expect("asks first");
+    assert_eq!(pick.picker.title, "Play on in \"Hard run\"?");
+    assert!(matches!(&pick.then, Then::Restore { build: HACK, tile, .. } if *tile == game.rom_id));
+    let _ = app.update(Message::Picked(1));
+
+    // The one it is on is the hack's, whichever of the game's this device is on.
+    let _ = app.update(Message::Nav(Direction::Up));
+    let _ = app.update(Message::PinSnapshot(game.rom_id));
+    assert!(app.banner.as_deref().unwrap().contains("is on already"), "{:?}", app.banner);
+
+    // With only the game here there is nowhere to put it — least of all the game's place.
+    let (mut app, game) = with_a_hack(&[1]);
+    a_games_and_its_hacks_playthroughs(&mut app, &game);
+    let _ = app.update(Message::DetailAction(crate::ui::detail::Action::Saves));
+    for _ in 0..3 {
+        let _ = app.update(Message::Nav(Direction::Down));
+    }
+    let _ = app.update(Message::PinSnapshot(game.rom_id));
+    assert!(app.pick.is_none());
+    let banner = app.banner.clone().unwrap();
+    assert!(banner.contains("Hack · Redux") && banner.contains("isn't on this device"), "{banner}");
+}
+
+#[test]
+fn a_sync_of_a_hack_is_told_under_its_game() {
+    use crate::sync::{Event, Happened, Report};
+    let (app, game) = with_a_hack(&[HACK]);
+    let event = |rom_id| Event { rom_id: Some(rom_id), name: "a.srm".into(), state: false, happened: Happened::LeftAlone("as it was".into()) };
+    let mut report = Report { events: vec![event(HACK), event(game.rom_id)], ..Default::default() };
+    app.name_games(&mut report);
+    assert_eq!(report.events.iter().map(|e| e.rom_id).collect::<Vec<_>>(), [Some(game.rom_id); 2]);
+}
+
 // ---- Choosing a game's main version ------------------------------------------------------------
 
 /// A paired app on the page of a game with three builds — `USA`, `Europe` and `Japan · Rev 1` — whose
@@ -4660,4 +4891,26 @@ fn a_main_version_romm_refuses_leaves_the_game_as_it_was() {
     assert!(app.library.game(game.rom_id).is_some());
     assert!(!app.system_counts.contains_key(&game.system_id));
     let _ = app.view();
+}
+
+#[test]
+fn a_hack_of_the_build_that_was_the_main_version_stays_with_the_game() {
+    use crate::ui::detail::Action;
+    let (mut app, game) = on_a_game_of_three_versions();
+    let mut hack = installed(HACK, &game.title, 1 << 20);
+    (hack.inside, hack.build) = (Some(game.rom_id), Some("Hack · Redux".into()));
+    app.downloads.finish(HACK, Ok(hack));
+    let actions = app.detail_actions();
+    assert!(actions.contains(&Action::Versions) && actions.contains(&Action::MainVersion), "{actions:?}");
+    // Main version is about RomM's builds, which a hack in a game's folder is not.
+    let _ = app.update(Message::DetailAction(Action::MainVersion));
+    assert_eq!(app.pick.take().expect("the picker").picker.rows.len(), 3);
+
+    let version = crate::downloads::choice::versions(&game).remove(1);
+    let rom = rom_answer(9_001, "Lantern Legend", "Lantern Legend (Europe)", &[(game.rom_id, "Lantern Legend (USA)")]);
+    let _ = app.update(Message::MainVersionSet { version, result: Ok(Some(rom)) });
+    assert_eq!(app.game_of(HACK).map(|g| g.rom_id), Some(9_001), "the hack is of the game under its new tile");
+    assert_eq!(app.game_state(9_001), crate::downloads::SyncState::Installed);
+    let _ = app.update(Message::DetailAction(Action::Download));
+    assert_eq!(app.playing, Some(HACK), "and Play starts it");
 }

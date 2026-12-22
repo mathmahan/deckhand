@@ -314,6 +314,10 @@ pub struct Rom {
     /// More than one file: a multi-disc set, or a game kept as a folder of files.
     #[serde(default)]
     pub has_multiple_files: bool,
+    /// One file of its own, in a folder of its own — which RomM says of a game however many files are
+    /// in the folders below that one, a hack or a manual among them.
+    #[serde(default)]
+    pub has_nested_single_file: bool,
     /// HowLongToBeat's figures, when RomM has matched the game there.
     #[serde(default)]
     pub hltb_metadata: Option<HltbMetadata>,

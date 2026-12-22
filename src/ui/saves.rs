@@ -208,7 +208,7 @@ fn hints(ctx: &SavesContext<'_>) -> Vec<(&'static str, String)> {
                 let cursor = ctx.focus.channel(saves.channels.len());
                 if let Some(channel) = saves.get(cursor)
                     && crate::sync::channels::takeable(channel)
-                    && saves.on_this_device.as_deref() != Some(channel.id.as_str())
+                    && !saves.is_on(channel)
                 {
                     hints.push(("X", "Play on in it".to_string()));
                 }
@@ -314,7 +314,9 @@ fn label_of(channel: &Channel) -> String {
 /// A channel as a glass row: what it is called, how much is in it, and when it last moved.
 fn channel_row<'a>(index: usize, channel: &Channel, ctx: &SavesContext<'a>, lit: bool) -> Element<'a, Message> {
     let mine = channel.current.as_ref().is_some_and(|c| ctx.here(c));
+    let version = ctx.loaded().and_then(|c| c.version_of(channel)).map(|v| truncate(&v.label, 30));
     let detail = [
+        version,
         Some(how_much(channel)),
         (!channel.is_own).then(|| format!("{}'s", channel.owner_username)),
         channel.is_hardcore.then(|| "hardcore".to_string()),
@@ -506,6 +508,9 @@ fn channel_card<'a>(channel: &Channel, ctx: &SavesContext<'a>) -> Element<'a, Me
             }
         }
         None => cells.push(("NEWEST HOLDS", "nothing yet".into())),
+    }
+    if let Some(version) = ctx.loaded().and_then(|c| c.version_of(channel)) {
+        cells.push(("OF", version.label.clone()));
     }
     if !channel.is_own {
         cells.push(("OWNER", channel.owner_username.clone()));

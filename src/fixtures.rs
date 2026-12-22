@@ -92,6 +92,7 @@ pub fn library(count: usize) -> Library {
                 year: Some(1990 + (i % 20) as i32),
                 fingerprint: None,
                 multi_file: false,
+                foldered: false,
                 // Most matched on HowLongToBeat, some not — the detail page says N/A for those.
                 beat_secs: (i % 4 != 0).then_some(1800 + 5400 * (i as u64 % 9)),
                 // Nothing marked, hidden or missing: a fixture library is what Home's layout and its

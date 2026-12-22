@@ -337,6 +337,14 @@ pub fn thread(game: Game<'_>, runner: Runner<'_>, install: Result<&Install, &str
     assemble(game, request, tag, old)
 }
 
+/// What sigil is asked about `game`'s saves — see [`thread`], and [`super::places`].
+pub(super) fn request(game: Game<'_>, runner: Runner<'_>, install: Result<&Install, &str>) -> Result<sigil::Request, String> {
+    match runner {
+        Runner::RetroArch(core) => retroarch(game, core, install?).map(|(request, ..)| request),
+        Runner::Standalone(emulator) => standalone::sigil_request(emulator, game.rom),
+    }
+}
+
 /// The thread for `request`: what sigil resolves it to, named so it never takes a name of `old` —
 /// the engine before sigil's threads for the same game — that held another shape.
 fn assemble(game: Game<'_>, request: sigil::Request, tag: String, old: Vec<Thread>) -> Result<Thread, String> {

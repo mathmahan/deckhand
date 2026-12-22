@@ -5,25 +5,27 @@
 //!
 //! - **Builds** — a region, a revision, a hack, a translation. RomM keeps each as a rom of its own,
 //!   linked as *siblings*, with its own files and its own saves; the library shows one tile for all
-//!   of them.
+//!   of them. Or it keeps a hack or a translation as a file inside the game's folder, which is a
+//!   build all the same — see [`super::patched`].
 //! - **Discs** — a multi-disc game is several files on *one* rom, fetched together and collapsed
 //!   into a generated `.m3u` so the emulator can swap between them.
 //!
 //! So Download asks — when there is anything to ask. The rom's own files come first: the whole set
 //! (what the queue has always fetched, and the only thing that yields a working `.m3u`), then each
 //! disc on its own, for the "I only want disc 1" or "I deleted disc 3" case. Then the other builds,
-//! each fetched whole. All pure: the choices are built from RomM's detail of the rom and what is
-//! already on disk, so the interesting cases are unit tests.
+//! each fetched whole, the ones inside a build's folder last. All pure: the choices are built from
+//! RomM's detail of each build and what is already on disk, so the interesting cases are unit tests.
 
 use crate::library::Game;
 use crate::romm::models::{RomDetail, RomFile};
 
-use super::Installed;
+use super::{patched, Installed};
 
 /// One thing Download can fetch.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Choice {
-    /// The rom to fetch — the game's own, or a sibling build's.
+    /// The rom to fetch — the game's own, or a sibling build's — or this device's id for a version
+    /// inside it ([`patched::id_of`]).
     pub rom_id: i64,
     /// "All 3 discs", "Disc 2", "Europe · Rev 1".
     pub label: String,
@@ -35,11 +37,15 @@ pub struct Choice {
     pub bytes: Option<u64>,
     /// Already on this device: marked rather than hidden, so the set stays legible.
     pub installed: bool,
+    /// For a version RomM keeps inside the game's folder, where that is.
+    pub inside: Option<patched::Inside>,
 }
 
 /// One disc of a multi-disc game: its entry point and the files that travel with it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Disc {
+    /// RomM's id for its entry point.
+    pub id: i64,
     pub label: String,
     /// The file an emulator is pointed at — `Lantern Legend VII (USA) (Disc 2).cue`.
     pub entry: String,
@@ -55,7 +61,7 @@ fn extension(name: &str) -> String {
     super::layout::extension(name)
 }
 
-fn stem(name: &str) -> &str {
+pub(super) fn stem(name: &str) -> &str {
     name.rsplit_once('.').map_or(name, |(stem, _)| stem)
 }
 
@@ -65,7 +71,12 @@ fn stem(name: &str) -> &str {
 /// after the cue with a `(Track N)` tag, ride along. An image a `.cue` of the same name points at
 /// (a CloneCD `.img`) is that cue's track, not a disc of its own.
 pub fn discs(files: &[RomFile]) -> Vec<Disc> {
-    let game: Vec<&RomFile> = files.iter().filter(|f| f.is_game()).collect();
+    let discs = images(&files.iter().filter(|f| f.is_game()).collect::<Vec<_>>());
+    if discs.len() < 2 { Vec::new() } else { discs }
+}
+
+/// The disc images among `game`, each with what is filed with it, in disc order — see [`discs`].
+pub(super) fn images(game: &[&RomFile]) -> Vec<Disc> {
     let cues: Vec<&str> = game.iter().filter(|f| extension(&f.file_name) == "cue").map(|f| stem(&f.file_name)).collect();
     let entries: Vec<&RomFile> = game
         .iter()
@@ -75,9 +86,6 @@ pub fn discs(files: &[RomFile]) -> Vec<Disc> {
             DISC_IMAGES.contains(&ext.as_str()) && (ext == "cue" || !cues.contains(&stem(&f.file_name)))
         })
         .collect();
-    if entries.len() < 2 {
-        return Vec::new();
-    }
     let mut discs: Vec<Disc> = entries
         .iter()
         .enumerate()
@@ -96,6 +104,7 @@ pub fn discs(files: &[RomFile]) -> Vec<Disc> {
                 })
                 .collect();
             Disc {
+                id: entry.id,
                 label: disc_label(&entry.file_name).unwrap_or_else(|| format!("Disc {}", i + 1)),
                 entry: entry.file_name.clone(),
                 files: members.iter().map(|f| f.id).collect(),
@@ -123,7 +132,7 @@ fn disc_label(name: &str) -> Option<String> {
 }
 
 /// A name with its numbers padded, so "Disc 10" sorts after "Disc 9".
-fn natural(name: &str) -> String {
+pub(super) fn natural(name: &str) -> String {
     let mut out = String::new();
     let mut digits = String::new();
     for c in name.chars().chain(std::iter::once('\0')) {
@@ -152,9 +161,10 @@ pub fn build_label(name: &str) -> String {
     if groups.is_empty() { "Original".to_string() } else { groups.join(" · ") }
 }
 
-/// What Download offers for `game`, given RomM's detail of its own rom (`detail`, when fetched) and
-/// what is on this device (`installed`, every build's record that exists).
-pub fn choices(game: &Game, detail: Option<&RomDetail>, installed: &[&Installed]) -> Vec<Choice> {
+/// What Download offers for `game`, given RomM's detail of its builds (`details`, those that were
+/// fetched) and what is on this device (`installed`, every build's record that exists).
+pub fn choices(game: &Game, details: &[RomDetail], installed: &[&Installed]) -> Vec<Choice> {
+    let detail = details.iter().find(|d| d.id == game.rom_id);
     let record = |rom_id: i64| installed.iter().find(|i| i.rom_id == rom_id);
     let versions = versions(game);
     let mut out = Vec::new();
@@ -175,6 +185,7 @@ pub fn choices(game: &Game, detail: Option<&RomDetail>, installed: &[&Installed]
             files: None,
             bytes: total,
             installed: own.is_some_and(|i| i.subset.is_none()),
+            inside: None,
         });
     } else {
         out.push(Choice {
@@ -184,6 +195,7 @@ pub fn choices(game: &Game, detail: Option<&RomDetail>, installed: &[&Installed]
             files: None,
             bytes: total,
             installed: own.is_some_and(|i| i.subset.is_none()),
+            inside: None,
         });
         for disc in &discs {
             let here = own.is_some_and(|i| i.subset.is_none() || disc.files.iter().all(|f| i.source_files.contains(f)));
@@ -194,6 +206,7 @@ pub fn choices(game: &Game, detail: Option<&RomDetail>, installed: &[&Installed]
                 files: Some(disc.files.clone()),
                 bytes: Some(disc.bytes),
                 installed: here,
+                inside: None,
             });
         }
     }
@@ -205,6 +218,18 @@ pub fn choices(game: &Game, detail: Option<&RomDetail>, installed: &[&Installed]
             detail: version.name,
             files: None,
             bytes: None,
+            inside: None,
+        });
+    }
+    for version in patched::of_game(details, &game.file_stems) {
+        out.push(Choice {
+            rom_id: version.id,
+            label: version.label,
+            detail: version.detail,
+            files: Some(version.files),
+            bytes: Some(version.bytes).filter(|b| *b > 0),
+            installed: record(version.id).is_some(),
+            inside: Some(version.inside),
         });
     }
     out
@@ -245,9 +270,10 @@ pub fn versions(game: &Game) -> Vec<Version> {
 }
 
 /// Whether pressing Download has a question to ask before fetching anything: another build to
-/// choose, or files that may be discs — which needs RomM's detail of the rom to answer.
+/// choose, or a folder of files, which may be discs or hold a hack — which needs RomM's detail of
+/// the rom to answer.
 pub fn may_ask(game: &Game) -> bool {
-    !game.sibling_ids.is_empty() || game.multi_file
+    !game.sibling_ids.is_empty() || game.multi_file || game.foldered
 }
 
 #[cfg(test)]
@@ -311,7 +337,7 @@ mod tests {
             files: vec![file(1, "Embers (USA) (Disc 1).chd", 10), file(2, "Embers (USA) (Disc 2).chd", 20)],
             ..Default::default()
         };
-        let all = choices(&game(), Some(&detail), &[]);
+        let all = choices(&game(), std::slice::from_ref(&detail), &[]);
         let labels: Vec<&str> = all.iter().map(|c| c.label.as_str()).collect();
         assert_eq!(labels, ["All 2 discs", "Disc 1", "Disc 2", "Europe"]);
         assert_eq!((all[0].files.clone(), all[0].bytes), (None, Some(30)));
@@ -330,7 +356,7 @@ mod tests {
         let mut solo = game();
         solo.sibling_ids.clear();
         solo.file_stems.truncate(1);
-        let all = choices(&solo, Some(&detail), &[]);
+        let all = choices(&solo, std::slice::from_ref(&detail), &[]);
         assert_eq!(all.len(), 1, "an update is no disc, so there is nothing to ask");
         assert_eq!((all[0].files.clone(), all[0].bytes), (None, Some(125)));
     }
@@ -339,11 +365,11 @@ mod tests {
     fn romm_s_own_name_for_a_build_wins_and_a_build_it_lost_is_not_offered() {
         let mut named = game();
         named.build = Some("USA · Rev 1".into());
-        let labels: Vec<String> = choices(&named, None, &[]).into_iter().map(|c| c.label).collect();
+        let labels: Vec<String> = choices(&named, &[], &[]).into_iter().map(|c| c.label).collect();
         assert_eq!(labels, ["USA · Rev 1", "Europe"]);
 
         named.unavailable = true;
-        let left: Vec<i64> = choices(&named, None, &[]).into_iter().map(|c| c.rom_id).collect();
+        let left: Vec<i64> = choices(&named, &[], &[]).into_iter().map(|c| c.rom_id).collect();
         assert_eq!(left, [11], "only the build RomM still has a file for");
         assert!(!named.missing(), "there is still something to download");
         named.sibling_ids.clear();

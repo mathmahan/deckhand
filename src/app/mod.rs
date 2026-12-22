@@ -275,8 +275,9 @@ pub enum Message {
     /// Remove whatever the Downloads cursor is on. Delete, the one key in this app that takes
     /// something away — which is why the page spells it out rather than leaving it to be found.
     RemoveFocusedDownload,
-    /// RomM's detail of a game's own rom, for what Download offers — keyed by the tile's rom id.
-    DownloadChoices(i64, Result<Box<crate::romm::models::RomDetail>, String>),
+    /// RomM's detail of each build of a game it would describe, for what Download offers — keyed by
+    /// the tile's rom id.
+    DownloadChoices(i64, Vec<crate::romm::models::RomDetail>),
     /// RomM's detail of a downloaded build, for the extras its game's page offers — see
     /// [`App::load_files`].
     FilesLoaded(i64, Result<Box<crate::romm::models::RomDetail>, String>),
@@ -1501,13 +1502,16 @@ enum Then {
     ShareNewSlots { reply: crate::launch::SharerReply },
     /// Put this snapshot back on this device — its save and every state in its bank: the first row
     /// says yes.
-    Restore { tile: i64, snapshot: Box<crate::romm::models::Snapshot> },
-    /// Start the playthrough named `label` of the game whose tile is `tile`: the first row carries
-    /// on from the save here, the second starts with nothing, and the last changes nothing.
-    StartPlaythrough { tile: i64, label: String },
+    /// `build` is whose save it is: a build of the game whose tile is `tile`.
+    Restore { tile: i64, build: i64, snapshot: Box<crate::romm::models::Snapshot> },
+    /// Start the playthrough named `label` of the build `build`: the first row carries on from the
+    /// save here, the second starts with nothing, and the last changes nothing.
+    StartPlaythrough { build: i64, label: String },
     /// Close Steam, put these games in its library (or take them out), and open it again: the first
     /// row says yes.
     Steam { games: Vec<i64>, add: bool },
+    /// The build chosen is the one to start a playthrough of.
+    PlaythroughOf { builds: Vec<i64> },
     /// Put the extra chosen of the build `rom_id` on this device, or take it off when it is here.
     Extras { rom_id: i64, extras: Vec<Extra> },
     /// Have the version chosen stand for its game.
@@ -1669,7 +1673,7 @@ enum Typing {
     /// The login screen's two fields, from the pad.
     LoginUrl,
     LoginCode,
-    /// What to call the playthrough being started of the game `rom_id`.
+    /// What to call the playthrough being started of the build this is.
     NewPlaythrough(i64),
 }
 
