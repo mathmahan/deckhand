@@ -572,12 +572,13 @@ mod tests {
             let store = store.0.clone();
             std::thread::spawn(move || keep(&store, Path::new(ROM)))
         };
-        // Held, and rewritten to say so: the keeper takes the lock before it rewrites the note, so a
-        // look between the two finds the lock taken and the note as it was.
+        // Rewritten to say it is kept, and held. The note is looked at first: the keeper has the lock by
+        // the time it rewrites it. Trying the lock any sooner takes it for a moment, and a keeper that
+        // finds it held leaves.
         let deadline = Instant::now() + Duration::from_secs(5);
         let held = || OpenOptions::new().read(true).open(store.marker()).is_ok_and(|f| f.try_lock().is_err());
         let note = || fs::read_to_string(store.marker()).ok().and_then(|text| Note::read(&text));
-        while !(held() && note().is_some_and(|note| note.kept)) {
+        while !(note().is_some_and(|note| note.kept) && held()) {
             assert!(Instant::now() < deadline, "the keeper never took hold");
             std::thread::sleep(Duration::from_millis(20));
         }
