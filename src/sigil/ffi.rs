@@ -1,5 +1,5 @@
 //! The C API of argosy-sigil, as `third_party/argosy-sigil/include/sigil.h` declares it at the
-//! pinned commit — only the parts this app calls, and every struct those parts pass by pointer laid
+//! pinned release — only the parts this app calls, and every struct those parts pass by pointer laid
 //! out field for field, since sigil reads and writes them in place. `sizes.c` holds the layouts to
 //! the header's own (see the tests in `super`).
 
@@ -11,7 +11,9 @@ pub const SIGIL_RESULT_V4: u32 = 4;
 pub const SIGIL_SUPPORT_V1: u32 = 1;
 pub const SIGIL_OPTIONS_V1: u32 = 1;
 pub const SIGIL_SAVE_REQUEST_V1: u32 = 1;
-pub const SIGIL_SYNC_REQUEST_V1: u32 = 1;
+/// The one layout of [`sigil_sync_request`] this sigil takes: its sync calls refuse any other.
+pub const SIGIL_SYNC_REQUEST_V5: u32 = 5;
+pub const SIGIL_SYNC_RESULT_V4: u32 = 4;
 
 pub const SIGIL_OK: c_int = 0;
 pub const SIGIL_ERR_UNSUPPORTED_FORMAT: c_int = -4;
@@ -23,8 +25,6 @@ pub const SIGIL_SAVE_SHAPE_NONE: c_int = 0;
 pub const SIGIL_SAVE_SHAPE_SINGLE: c_int = 1;
 pub const SIGIL_SAVE_SHAPE_MULTI: c_int = 2;
 pub const SIGIL_SAVE_SHAPE_FOLDER: c_int = 3;
-
-pub const SIGIL_SYNC_UNMANAGED: c_int = 1;
 
 pub const SIGIL_SOURCE_BINARY: c_int = 0;
 
@@ -159,6 +159,7 @@ pub struct sigil_save_request {
     pub open_ctx: *mut c_void,
     pub root_path: *const c_char,
     pub profile: *const c_char,
+    pub n64_goodname: *const c_char,
 }
 
 #[repr(C)]
@@ -201,22 +202,23 @@ pub struct sigil_layout_info {
 pub type sigil_save_write_fn =
     Option<unsafe extern "C" fn(ctx: *mut c_void, relative_path: *const c_char, data: *const u8, len: usize) -> c_int>;
 pub type sigil_save_remove_fn = Option<unsafe extern "C" fn(ctx: *mut c_void, relative_path: *const c_char) -> c_int>;
+pub type sigil_save_write_at_fn =
+    Option<unsafe extern "C" fn(ctx: *mut c_void, relative_path: *const c_char, offset: u64, data: *const u8, len: usize) -> c_int>;
+pub type sigil_save_write_from_fn =
+    Option<unsafe extern "C" fn(ctx: *mut c_void, relative_path: *const c_char, src: *const sigil_io) -> c_int>;
+pub type sigil_save_rename_fn = Option<unsafe extern "C" fn(ctx: *mut c_void, from: *const c_char, to: *const c_char) -> c_int>;
+pub type sigil_save_make_dir_fn = Option<unsafe extern "C" fn(ctx: *mut c_void, relative_path: *const c_char) -> c_int>;
 
 #[repr(C)]
 pub struct sigil_sync_companion {
     pub game_ids: *const *const c_char,
     pub game_id_count: usize,
-    pub unit: *const u8,
-    pub unit_len: usize,
 }
 
 #[repr(C)]
-pub struct sigil_sync_companion_result {
-    pub data: *mut u8,
-    pub len: usize,
-    pub content_hash: [c_char; 33],
-    pub identity_hash: [c_char; 33],
-    pub changed: c_int,
+pub struct sigil_sync_other_id {
+    pub id: [c_char; SIGIL_CARD_OWNER_MAX],
+    pub saves: usize,
 }
 
 #[repr(C)]
@@ -225,7 +227,6 @@ pub struct sigil_sync_request {
     pub save: sigil_save_request,
     pub game_ids: *const *const c_char,
     pub game_id_count: usize,
-    pub mode: c_int,
     pub state: *const u8,
     pub state_len: usize,
     pub overwrite_local: c_int,
@@ -237,6 +238,11 @@ pub struct sigil_sync_request {
     pub companions: *const sigil_sync_companion,
     pub companion_count: usize,
     pub repair: c_int,
+    pub write_at: sigil_save_write_at_fn,
+    pub write_from: sigil_save_write_from_fn,
+    pub unit_name: *const c_char,
+    pub rename: sigil_save_rename_fn,
+    pub make_dir: sigil_save_make_dir_fn,
 }
 
 #[repr(C)]
@@ -252,13 +258,9 @@ pub struct sigil_sync_result {
     pub conflict: c_int,
     pub state: *mut u8,
     pub state_len: usize,
-    pub holding: *mut u8,
-    pub holding_len: usize,
     pub unowned: *mut [c_char; SIGIL_CARD_NAME_MAX],
     pub unowned_count: usize,
     pub restore_again: c_int,
-    pub companions: *mut sigil_sync_companion_result,
-    pub companion_count: usize,
     pub problem: [c_char; SIGIL_SAVE_PATH_MAX],
     pub blocks_short: u32,
     pub profiles: *mut sigil_save_profile,
@@ -268,6 +270,10 @@ pub struct sigil_sync_result {
     pub alternate_count: usize,
     pub hardcore_marker: c_int,
     pub unowned_changed: usize,
+    pub maker_profile: [c_char; SIGIL_PROFILE_ID_MAX],
+    pub unit_size: u64,
+    pub other_ids: *mut sigil_sync_other_id,
+    pub other_id_count: usize,
 }
 
 unsafe extern "C" {
@@ -283,6 +289,7 @@ unsafe extern "C" {
     pub fn sigil_save_resolve(req: *const sigil_save_request, out: *mut *mut sigil_save_unit) -> c_int;
     pub fn sigil_save_unit_free(unit: *mut sigil_save_unit);
     pub fn sigil_save_layout_subdirs(layout: *const c_char, out: *mut *const c_char, cap: usize) -> usize;
+    pub fn sigil_save_layout_top(layout: *const c_char) -> *const c_char;
     pub fn sigil_layouts(platform: *const c_char, out: *mut *mut sigil_layout_info, count: *mut usize) -> c_int;
     pub fn sigil_layouts_free(layouts: *mut sigil_layout_info);
 
@@ -307,8 +314,13 @@ unsafe extern "C" {
     pub fn deckhand_sigil_sizeof_sync_result() -> usize;
     pub fn deckhand_sigil_sizeof_card_entry() -> usize;
     pub fn deckhand_sigil_sizeof_card_listing() -> usize;
-    pub fn deckhand_sigil_offsetof_sync_result_unowned_changed() -> usize;
-    pub fn deckhand_sigil_offsetof_sync_request_repair() -> usize;
+    pub fn deckhand_sigil_sizeof_sync_companion() -> usize;
+    pub fn deckhand_sigil_sizeof_sync_other_id() -> usize;
+    pub fn deckhand_sigil_offsetof_sync_result_problem() -> usize;
+    pub fn deckhand_sigil_offsetof_sync_result_other_id_count() -> usize;
+    pub fn deckhand_sigil_offsetof_sync_request_remove() -> usize;
+    pub fn deckhand_sigil_offsetof_sync_request_make_dir() -> usize;
+    pub fn deckhand_sigil_offsetof_save_request_n64_goodname() -> usize;
     pub fn deckhand_sigil_offsetof_save_unit_alternate_count() -> usize;
     pub fn deckhand_sigil_offsetof_result_n64_md5_n64() -> usize;
 }

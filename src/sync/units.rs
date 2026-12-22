@@ -63,8 +63,11 @@ pub enum Runner<'a> {
 #[derive(Debug, Clone)]
 pub struct Unit {
     pub request: sigil::Request,
-    /// The name sigil gives the unit: `Golden Tactics (USA).srm`, `ULUS01234.zip`.
+    /// The name sigil gives the unit: `Golden Tactics (USA).srm`, `ULUS01234.zip`, or `eeprom` for an
+    /// N64 game that keeps nothing else — see [`Unit::label`].
     pub artifact: String,
+    /// How the game's files are kept here, which is not always how they travel: an N64 core's one
+    /// `.srm` goes up as a zip when it holds several types of save. See [`Packed::shape`].
     pub shape: Shape,
     /// The game's files that are here, and where the ones not here yet would go.
     members: Vec<PathBuf>,
@@ -83,6 +86,16 @@ pub struct Packed {
     pub bytes: Vec<u8>,
     /// RomM's content hash of `bytes` — see [`super::hash::of_upload`].
     pub hash: String,
+    /// RomM's hashes of this very save in the other forms it has gone up in: the emulator's file as
+    /// it is on disk, from before sigil had a form for the system, and a one-file unit zipped, as
+    /// sigil packed one before 2.0. An agreement or a snapshot under any of them is still this save.
+    pub before: Vec<String>,
+    /// How `bytes` hold the save, as RomM names it. RomM checks it against them — a `SINGLE` save
+    /// goes raw, a `MULTI` or `FOLDER` one as a zip — and refuses a push where the two disagree.
+    pub shape: SaveShape,
+    /// The file name the save goes up under, where it is not its thread's. RomM holds a unit of one
+    /// file to the name its platform's form gives it, which names no game.
+    pub name: Option<String>,
     pub modified: Option<SystemTime>,
     /// The form `bytes` are in, as a snapshot's save declares it — see [`super::neutral`].
     pub format: SaveFormat,
@@ -91,7 +104,30 @@ pub struct Packed {
     pub disagreement: Option<String>,
 }
 
+impl Packed {
+    /// Whether RomM's `hash` is of this save, in the form it goes up in now or an earlier one.
+    pub fn is(&self, hash: &str) -> bool {
+        self.hash == hash || self.before.iter().any(|before| before == hash)
+    }
+}
+
 impl Unit {
+    /// Whether the unit's name is one every game's has — see [`super::neutral::names_no_game`].
+    fn is_unnamed(&self, artifact: &str) -> bool {
+        self.request.platform.as_deref().is_some_and(|platform| super::neutral::names_no_game(platform, artifact))
+    }
+
+    /// The content's name, for a save that has none of its own.
+    fn stem(&self) -> String {
+        self.request.content.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+    }
+
+    /// What to call the unit where a person reads it — a report, a backup's file name:
+    /// `Cavern Runner 64 (USA).eeprom` rather than `eeprom`.
+    pub fn label(&self) -> String {
+        if self.is_unnamed(&self.artifact) { format!("{}.{}", self.stem(), self.artifact) } else { self.artifact.clone() }
+    }
+
     /// One file, of its own: what the save is keyed on, and the same index entry the engine before
     /// sigil kept for a core's `.srm`.
     pub fn file(&self) -> Option<&Path> {
@@ -105,8 +141,21 @@ impl Unit {
     pub fn key(&self) -> PathBuf {
         match self.file() {
             Some(file) => file.to_path_buf(),
-            None => self.request.root.join(".deckhand-sigil").join(&self.artifact),
+            // Under the game's name whichever one the unit has today: `eeprom` is every N64 game's,
+            // and a game that starts using a controller pak as well goes from it to a zip.
+            None if self.is_unnamed(&self.artifact) => self.keyed(&format!("{}.zip", self.stem())),
+            None => self.keyed(&self.artifact),
         }
+    }
+
+    /// The key an agreement for this save may still be under from when the unit's name alone was it.
+    /// Games shared one then, so what is there is only this save's when it says so.
+    pub fn former_key(&self) -> Option<PathBuf> {
+        (self.file().is_none() && self.is_unnamed(&self.artifact)).then(|| self.keyed(&self.artifact))
+    }
+
+    fn keyed(&self, name: &str) -> PathBuf {
+        self.request.root.join(".deckhand-sigil").join(name)
     }
 
     /// Every file this save is held in, as far as is known.
@@ -144,14 +193,34 @@ impl Unit {
     /// through it: a caller that wants the hash *and* the bytes — a channel push decides from the
     /// one and carries the other — would otherwise pack the game's saves twice.
     pub fn content(&self) -> Result<Option<Packed>, String> {
-        let unit = self.request.collect(None).map_err(|e| e.to_string())?;
-        let located = unit.located;
-        let artifact = unit.artifact.clone();
-        let Some(data) = unit.data else { return Ok(None) };
+        let sigil::Collected { artifact, shape, data, content_hash: hash, located } = self.request.collect(None).map_err(|e| e.to_string())?;
+        let Some(bytes) = data else { return Ok(None) };
+        let shape = match shape {
+            Shape::Single => SaveShape::Single,
+            Shape::Folder => SaveShape::Folder,
+            Shape::Multi => SaveShape::Multi,
+            Shape::None => return Err("sigil packed it in no shape it has a name for".into()),
+        };
         let files = if self.members.is_empty() { &self.shared } else { &self.members };
         let modified = files.iter().filter_map(|p| fs::metadata(p).and_then(|m| m.modified()).ok()).max();
-        let (format, disagreement) = self.form_of(&data, &artifact, located);
-        Ok(Some(Packed { bytes: data, hash: unit.content_hash, modified, format, disagreement }))
+        let (format, disagreement) = self.form_of(&bytes, &artifact, shape, located);
+        let unnamed = self.is_unnamed(&artifact);
+        let mut before = Vec::new();
+        if !located {
+            before.extend(self.raw().filter(|raw| *raw != hash));
+        }
+        let bytes = if unnamed && shape == SaveShape::Single {
+            let zipped = [(artifact.clone(), bytes)];
+            before.push(super::hash::set(&zipped));
+            let [(_, bytes)] = zipped;
+            bytes
+        } else {
+            bytes
+        };
+        // The unit's own name where it is not the one this save was found under: a save not here yet
+        // is named for the file it would be, before there is one to say how it is packed.
+        let name = (unnamed || artifact != self.artifact).then_some(artifact);
+        Ok(Some(Packed { bytes, hash, before, shape, name, modified, format, disagreement }))
     }
 
     /// Which form the unit is in, and why it is not the neutral one where sigil collected it.
@@ -159,12 +228,11 @@ impl Unit {
     /// Sigil collecting the unit is what makes it neutral: a system it syncs is packed into its own
     /// cross-emulator form, and one it only locates keeps the emulator's file names. RomM's rule
     /// over those names is then a cross-check, not the decision — see [`super::neutral`].
-    fn form_of(&self, bytes: &[u8], artifact: &str, located: bool) -> (SaveFormat, Option<String>) {
+    fn form_of(&self, bytes: &[u8], artifact: &str, shape: SaveShape, located: bool) -> (SaveFormat, Option<String>) {
         if located {
             return (SaveFormat::Native, None);
         }
         let Some(platform) = self.request.platform.as_deref() else { return (SaveFormat::Native, None) };
-        let shape = self.travels_as(bytes);
         let members = match super::hash::zip_entries(bytes) {
             Some(entries) => entries.into_iter().map(|(name, _)| name).collect(),
             None => vec![artifact.to_string()],
@@ -172,17 +240,6 @@ impl Unit {
         match super::neutral::accepts(platform, shape, &members) {
             Ok(()) => (SaveFormat::Neutral, None),
             Err(why) => (SaveFormat::Native, Some(why)),
-        }
-    }
-
-    /// The shape RomM would read `bytes` as — [`super::threads::Thread::shape`] for a unit.
-    fn travels_as(&self, bytes: &[u8]) -> SaveShape {
-        match self.shape {
-            Shape::Single => SaveShape::Single,
-            Shape::Multi => SaveShape::Multi,
-            Shape::Folder => SaveShape::Folder,
-            Shape::None if super::hash::zip_entries(bytes).is_some() => SaveShape::Multi,
-            Shape::None => SaveShape::Single,
         }
     }
 
@@ -213,7 +270,7 @@ impl Unit {
     /// it has, they stay, and RomM's copy is not taken as theirs.
     pub fn put(&self, bytes: &[u8], made: Option<SystemTime>, server_name: &str) -> Result<(String, Vec<PathBuf>), String> {
         let unit = self.adapt(bytes, server_name);
-        let restored = match self.request.restore(&unit, None) {
+        let restored = match self.request.restore(&unit, Some(server_name)) {
             Ok(restored) => restored,
             Err(e) if e.is_not_found() && self.held()?.is_none() => sigil::Restored::default(),
             Err(e) if e.is_not_found() => {
@@ -285,8 +342,8 @@ pub fn thread(game: Game<'_>, runner: Runner<'_>, install: Result<&Install, &str
 fn assemble(game: Game<'_>, request: sigil::Request, tag: String, old: Vec<Thread>) -> Result<Thread, String> {
     let mut resolved = request.resolve().map_err(|e| format!("sigil could not find its saves: {e}"))?;
     // The name is what collecting packs, which is not always what resolving names: an N64 game's
-    // `.srm` resolves as itself and goes up as a zip of its save types — under its own name, never
-    // as a zip called `.srm` that another client would load as the save.
+    // `.srm` resolves as itself and goes up as a zip of its save types — or the one it holds — and
+    // never as a zip called `.srm` that another client would load as the save.
     if !resolved.members.is_empty() || !resolved.shared.is_empty() {
         let packed = request.collect(None).map_err(|e| format!("sigil could not read its saves: {e}"))?;
         if !packed.artifact.is_empty() {
@@ -310,11 +367,6 @@ fn assemble(game: Game<'_>, request: sigil::Request, tag: String, old: Vec<Threa
     // ever a version of this save. A core's `.srm` from before it does read — a libretro `.srm` is
     // what RomM's web player keeps too — and it stays one.
     let legacy_names: Vec<String> = legacy.iter().filter(|t| matches!(t.place, Place::Set(_))).map(|t| t.name.clone()).collect();
-    let name = if legacy_names.iter().any(|n| n.eq_ignore_ascii_case(&resolved.artifact)) {
-        format!("sigil {}", resolved.artifact)
-    } else {
-        resolved.artifact.clone()
-    };
     let unit = Unit {
         request,
         artifact: resolved.artifact,
@@ -324,6 +376,8 @@ fn assemble(game: Game<'_>, request: sigil::Request, tag: String, old: Vec<Threa
         shared: resolved.shared,
         legacy,
     };
+    let label = unit.label();
+    let name = if legacy_names.iter().any(|n| n.eq_ignore_ascii_case(&label)) { format!("sigil {label}") } else { label };
     Ok(Thread {
         rom_id: game.rom_id,
         stamp: game.stamp.cloned(),
@@ -463,14 +517,14 @@ mod tests {
     fn a_unit_never_goes_up_under_a_name_the_old_shape_gave_another_and_reads_that_shape_back() {
         let root = temp("collide");
         fs::create_dir_all(root.join("PSP/SAVEDATA/ULUS01234")).unwrap();
-        fs::write(root.join("PSP/SAVEDATA/ULUS01234/SD.BIN"), b"dj max, here").unwrap();
+        fs::write(root.join("PSP/SAVEDATA/ULUS01234/SD.BIN"), b"beat runner, here").unwrap();
         let folders = unit(psp(&root));
         assert_eq!(folders.artifact, "ULUS01234.zip");
 
         // The Kotlin app's zip of the folder: its files at the top.
-        let old = standalone::pack(&[("SD.BIN".to_string(), b"dj max, from the tv".to_vec())]).unwrap();
+        let old = standalone::pack(&[("SD.BIN".to_string(), b"beat runner, from the tv".to_vec())]).unwrap();
         let (hash, written) = folders.put(&old, None, "ULUS01234 [2026-08-06_11-11-06].zip").unwrap();
-        assert_eq!(fs::read(root.join("PSP/SAVEDATA/ULUS01234/SD.BIN")).unwrap(), b"dj max, from the tv");
+        assert_eq!(fs::read(root.join("PSP/SAVEDATA/ULUS01234/SD.BIN")).unwrap(), b"beat runner, from the tv");
         assert!(!root.join("PSP/SAVEDATA/ULUS01234/ULUS01234").exists(), "not a folder inside the folder");
         assert!(written.contains(&root.join("PSP/SAVEDATA/ULUS01234/SD.BIN")));
         assert_eq!(hash, folders.held().unwrap().unwrap().0);
@@ -652,88 +706,297 @@ mod tests {
         }
     }
 
-    #[test]
-    fn an_n64_save_goes_up_as_the_zip_sigil_packs_and_a_cores_srm_from_before_is_still_it() {
-        let dir = temp("n64");
+    const EEPROM: usize = 0;
+    const SRAM: usize = 0x20800;
+
+    /// An N64 core's `.srm`, every kind of save at its own place, holding `parts` and nothing else.
+    fn n64_srm(parts: &[(usize, &[u8])]) -> Vec<u8> {
+        let mut srm = vec![0u8; 0x48800];
+        for (at, bytes) in parts {
+            srm[*at..*at + bytes.len()].copy_from_slice(bytes);
+        }
+        srm
+    }
+
+    /// An N64 game under `dir`, and its save as mupen64plus-next keeps it in `saves`.
+    fn n64(dir: &Path) -> (sigil::Request, PathBuf) {
         let mut rom = vec![0u8; 0x1000];
         rom[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
         rom[0x20..0x34].copy_from_slice(b"CAVERN RUNNER 64    ");
         rom[0x3B..0x3F].copy_from_slice(b"NCRE");
-        let rom_path = dir.join("Cavern Runner 64 (USA).z64");
-        fs::write(&rom_path, &rom).unwrap();
+        let content = dir.join("Cavern Runner 64 (USA).z64");
+        fs::write(&content, &rom).unwrap();
         fs::create_dir_all(dir.join("saves")).unwrap();
-        let mut srm = vec![0u8; 0x48800];
-        srm[..8].copy_from_slice(b"PROGRESS");
-        fs::write(dir.join("saves/Cavern Runner 64 (USA).srm"), &srm).unwrap();
-        let identity = sigil::identify(&rom_path, Some("n64")).unwrap();
+        let identity = sigil::identify(&content, Some("n64")).unwrap();
         let request = sigil::Request {
             layout: "mupen64plus_next".into(),
             platform: Some("n64".into()),
-            content: rom_path.clone(),
+            content,
             identity: Some(identity),
             options: Vec::new(),
             root: dir.join("saves"),
             profile: None,
             game_ids: vec![identity.title_id()],
         };
+        (request, dir.join("saves/Cavern Runner 64 (USA).srm"))
+    }
+
+    /// A GBA game with an SRAM chip under `dir`, and its save as mGBA's core keeps it in `saves`.
+    fn gba(dir: &Path) -> (sigil::Request, PathBuf) {
+        let mut rom = vec![0u8; 0x1000];
+        rom[0xA0..0xAC].copy_from_slice(b"CAVERNRUNNER");
+        rom[0xAC..0xB2].copy_from_slice(b"ACRE01");
+        rom[0xB2] = 0x96;
+        rom[0xBD] = rom[0xA0..0xBD].iter().fold(0u8, |sum, b| sum.wrapping_sub(*b)).wrapping_sub(0x19);
+        rom[0x200..0x20A].copy_from_slice(b"SRAM_V113\0");
+        let content = dir.join("Cavern Runner (USA).gba");
+        fs::write(&content, &rom).unwrap();
+        fs::create_dir_all(dir.join("saves")).unwrap();
+        let request = sigil::Request {
+            layout: "mgba".into(),
+            platform: Some("gba".into()),
+            identity: Some(sigil::identify(&content, Some("gba")).unwrap()),
+            content,
+            options: Vec::new(),
+            root: dir.join("saves"),
+            profile: None,
+            game_ids: Vec::new(),
+        };
+        (request, dir.join("saves/Cavern Runner (USA).srm"))
+    }
+
+    /// The file mGBA's core writes for a 32 KiB chip holding `progress`: 128 KiB, 0xFF past it.
+    fn mgba_srm(progress: &[u8]) -> Vec<u8> {
+        let mut srm = vec![0xFFu8; 0x20000];
+        srm[..0x8000].fill(0);
+        srm[..progress.len()].copy_from_slice(progress);
+        srm
+    }
+
+    /// The game's thread as a sync finds it, the engine before sigil's `.srm` among what it knows.
+    fn thread_of(request: &sigil::Request, srm: &Path) -> Thread {
+        let stem = request.content.file_stem().unwrap().to_string_lossy().into_owned();
         let old = super::super::retroarch_thread(
-            7,
+            ROM,
             None,
-            &super::super::retroarch::LocalSave {
-                path: dir.join("saves/Cavern Runner 64 (USA).srm"),
-                stem: "Cavern Runner 64 (USA)".into(),
-                content_folder: None,
-                emulator: "mupen64plus_next".into(),
-            },
+            &super::super::retroarch::LocalSave { path: srm.into(), stem, content_folder: None, emulator: request.layout.clone() },
         );
-        let game = Game { rom_id: 7, rom: &rom_path, system: "n64", title: "Cavern Runner 64", stamp: None };
-        let thread = assemble(game, request, "mupen64plus_next".into(), vec![old]).unwrap();
-        assert_eq!(thread.name, "Cavern Runner 64 (USA).zip", "the zip sigil packs, under a zip's name");
+        let game = Game { rom_id: ROM, rom: &request.content, system: "x", title: "x", stamp: None };
+        assemble(game, request.clone(), request.layout.clone(), vec![old]).unwrap()
+    }
+
+    fn names_in(bytes: &[u8]) -> Vec<String> {
+        super::super::hash::zip_entries(bytes).expect("a zip").into_iter().map(|(name, _)| name).collect()
+    }
+
+    #[test]
+    fn an_n64_save_of_one_type_goes_up_as_it_is_and_is_called_by_its_games_name() {
+        let dir = temp("n64");
+        let (request, srm) = n64(&dir);
+        fs::write(&srm, n64_srm(&[(EEPROM, b"PROGRESS")])).unwrap();
+        let thread = thread_of(&request, &srm);
+        assert_eq!(thread.name, "Cavern Runner 64 (USA).eeprom", "every N64 game's is `eeprom`");
         let Place::Sigil(unit) = &thread.place else { unreachable!() };
         assert_eq!(unit.legacy.len(), 1, "the .srm before is settled first");
-        let (body, _) = unit.body().unwrap();
-        assert!(super::super::hash::zip_entries(&body).is_some());
-        // A zip of save types put back is not taken for a save folder.
-        let (_, written) = unit.put(&body, None, "Cavern Runner 64 (USA).zip").unwrap();
-        assert!(written.iter().all(|p| !p.to_string_lossy().contains("Cavern Runner 64 (USA)/")), "{written:?}");
-        assert_eq!(&fs::read(dir.join("saves/Cavern Runner 64 (USA).srm")).unwrap()[..8], b"PROGRESS");
+
+        let packed = unit.content().unwrap().expect("a unit");
+        assert_eq!((packed.format, &packed.disagreement), (SaveFormat::Neutral, &None));
+        assert_eq!(packed.shape, SaveShape::Single, "one file, as RomM checks it is");
+        assert_eq!(packed.name.as_deref(), Some("eeprom"), "the one name RomM takes such a unit under");
+        assert_eq!((packed.bytes.len(), &packed.bytes[..8]), (0x200, &b"PROGRESS"[..]), "the chip, and no zip around it");
+
+        let (_, written) = unit.put(&packed.bytes, None, "eeprom").unwrap();
+        assert!(written.iter().all(|p| *p == srm), "{written:?}");
+        assert_eq!(&fs::read(&srm).unwrap()[..8], b"PROGRESS");
         let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn an_n64_units_zip_of_save_types_goes_up_as_the_neutral_form_it_is() {
+    fn an_n64_save_of_several_types_goes_up_as_a_zip_of_them() {
         let dir = temp("n64-format");
-        let mut rom = vec![0u8; 0x1000];
-        rom[0..4].copy_from_slice(&[0x80, 0x37, 0x12, 0x40]);
-        rom[0x20..0x34].copy_from_slice(b"CAVERN RUNNER 64    ");
-        rom[0x3B..0x3F].copy_from_slice(b"NCRE");
-        let rom_path = dir.join("Cavern Runner 64 (USA).z64");
-        fs::write(&rom_path, &rom).unwrap();
-        fs::create_dir_all(dir.join("saves")).unwrap();
-        let mut srm = vec![0u8; 0x48800];
-        srm[..8].copy_from_slice(b"PROGRESS");
-        fs::write(dir.join("saves/Cavern Runner 64 (USA).srm"), &srm).unwrap();
-        let identity = sigil::identify(&rom_path, Some("n64")).unwrap();
-        let unit = unit(
-            sigil::Request {
-                layout: "mupen64plus_next".into(),
-                platform: Some("n64".into()),
-                content: rom_path.clone(),
-                identity: Some(identity),
-                options: Vec::new(),
-                root: dir.join("saves"),
-                profile: None,
-                game_ids: vec![identity.title_id()],
-        });
-
+        let (request, srm) = n64(&dir);
+        fs::write(&srm, n64_srm(&[(EEPROM, b"PROGRESS"), (SRAM, b"AND MORE")])).unwrap();
+        let thread = thread_of(&request, &srm);
+        assert_eq!(thread.name, "Cavern Runner 64 (USA).zip");
+        let Place::Sigil(unit) = &thread.place else { unreachable!() };
         let packed = unit.content().unwrap().expect("a unit");
-        assert_eq!(packed.format, SaveFormat::Neutral, "{:?}", packed.disagreement);
-        assert_eq!(packed.disagreement, None);
-        // And the names in it are the save types RomM's rule names, not the core's file.
-        let entries: Vec<String> = super::super::hash::zip_entries(&packed.bytes).unwrap().into_iter().map(|(n, _)| n).collect();
-        assert!(entries.iter().all(|n| !n.contains(".srm")), "{entries:?}");
-        assert_eq!(super::super::neutral::accepts("n64", SaveShape::Multi, &entries), Ok(()), "{entries:?}");
+        assert_eq!((packed.format, &packed.disagreement), (SaveFormat::Neutral, &None));
+        // The core keeps it in one file all the same, which is not what it goes up as.
+        assert_eq!((unit.shape, packed.shape), (Shape::Single, SaveShape::Multi));
+        assert_eq!(names_in(&packed.bytes), ["eeprom", "sram"]);
+        assert_eq!(packed.name, None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn an_n64_save_another_emulator_sent_is_read_by_the_name_romm_keeps_it_under() {
+        let dir = temp("n64-named");
+        let (request, srm) = n64(&dir);
+        fs::write(&srm, n64_srm(&[(SRAM, b"PROGRESS")])).unwrap();
+        let thread = thread_of(&request, &srm);
+        let Place::Sigil(unit) = &thread.place else { unreachable!() };
+        // The cartridge's order, which is what a unit is in, and the words turned round in a `.sra`.
+        let mut sram = vec![0u8; 0x8000];
+        sram[..8].copy_from_slice(b"CHAPTER2");
+        let sra: Vec<u8> = sram.chunks(4).flat_map(|word| word.iter().rev().copied()).collect();
+        for (bytes, stored_as) in [(&sram, "sram"), (&sra, "Cavern Runner 64 (USA).sra")] {
+            unit.put(bytes, None, stored_as).unwrap();
+            assert!(unit.content().unwrap().unwrap().bytes == sram, "{stored_as}");
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn an_n64_game_goes_from_one_device_to_another_through_its_channel() {
+        let server = FakeRomm::start().await;
+        let (deck, pc) = (Device::new("n64-deck", &server), Device::new("n64-pc", &server));
+        let ((on_deck, deck_srm), (on_pc, pc_srm)) = (n64(&deck.root), n64(&pc.root));
+
+        fs::write(&deck_srm, n64_srm(&[(EEPROM, b"PROGRESS")])).unwrap();
+        let report = deck.sync(vec![thread_of(&on_deck, &deck_srm)]).await;
+        assert_eq!((report.pushed.len(), report.failed.len()), (1, 0), "{report:?}");
+        assert_eq!(server.rows(ROM)[0].file_name, "eeprom");
+        let report = pc.sync(vec![thread_of(&on_pc, &pc_srm)]).await;
+        assert_eq!((report.pulled.len(), report.failed.len()), (1, 0), "{report:?}");
+        assert_eq!(&fs::read(&pc_srm).unwrap()[..8], b"PROGRESS");
+
+        // A second kind of save makes it a zip, and the agreement is about the same save still.
+        fs::write(&pc_srm, n64_srm(&[(EEPROM, b"PROGRESS"), (SRAM, b"AND MORE")])).unwrap();
+        let report = pc.sync(vec![thread_of(&on_pc, &pc_srm)]).await;
+        assert_eq!((report.pushed.len(), report.failed.len()), (1, 0), "{report:?}");
+        assert_eq!(names_in(&server.current_save(ROM).unwrap()), ["eeprom", "sram"]);
+        let report = deck.sync(vec![thread_of(&on_deck, &deck_srm)]).await;
+        assert_eq!((report.pulled.len(), report.conflicts.len()), (1, 0), "{report:?}");
+        assert_eq!(&fs::read(&deck_srm).unwrap()[SRAM..SRAM + 8], b"AND MORE");
+    }
+
+    /// Make `device`'s agreement about `save` say `hash`, as a version of this app that packed the
+    /// save another way would have left it.
+    fn agreed_before(device: &Device, save: &Path, hash: String) {
+        use super::super::channels::{Agreed, MEMORY_FILE, Memory};
+        let mut memory = Memory::load(device.root.join("store").join(MEMORY_FILE));
+        let agreed = Agreed { hash, ..memory.get(save).expect("an agreement").clone() };
+        memory.set(save, agreed).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_save_sigil_now_packs_another_way_is_not_taken_for_progress() {
+        let server = FakeRomm::start().await;
+        let deck = Device::new("repacked", &server);
+        let (request, srm) = n64(&deck.root);
+        // One type of save in a zip of its own, as sigil packed one before 2.0.
+        let zipped = |progress: &[u8]| {
+            let mut eeprom = vec![0u8; 0x200];
+            eeprom[..progress.len()].copy_from_slice(progress);
+            standalone::pack(&[("eeprom".to_string(), eeprom)]).unwrap()
+        };
+        let first = zipped(b"CHAPTER1");
+        server.played_elsewhere(ROM, &first);
+        let report = deck.sync(vec![thread_of(&request, &srm)]).await;
+        assert_eq!((report.pulled.len(), report.failed.len()), (1, 0), "{report:?}");
+        let before = super::super::hash::of_upload(&first);
+
+        agreed_before(&deck, &srm, before.clone());
+        let report = deck.sync(vec![thread_of(&request, &srm)]).await;
+        assert_eq!((report.in_sync, report.pushed.len()), (1, 0), "nothing was played: {report:?}");
+
+        // Another device moved on, so this one is behind it and has nothing to be asked about.
+        agreed_before(&deck, &srm, before);
+        server.moved_on(ROM, &zipped(b"CHAPTER2"));
+        let report = deck.sync(vec![thread_of(&request, &srm)]).await;
+        assert_eq!((report.pulled.len(), report.conflicts.len()), (1, 0), "{report:?}");
+        assert_eq!(&fs::read(&srm).unwrap()[..8], b"CHAPTER2");
+
+        // Nor has a device that remembers nothing: the playthrough's history knows the save.
+        fs::remove_dir_all(deck.root.join("store")).unwrap();
+        server.moved_on(ROM, &zipped(b"CHAPTER3"));
+        let report = deck.sync(vec![thread_of(&request, &srm)]).await;
+        assert_eq!((report.pulled.len(), report.conflicts.len()), (1, 0), "{report:?}");
+        assert_eq!(&fs::read(&srm).unwrap()[..8], b"CHAPTER3");
+    }
+
+    #[tokio::test]
+    async fn a_gba_save_sent_before_sigil_had_a_form_for_it_is_the_same_save_in_one() {
+        let server = FakeRomm::start().await;
+        let deck = Device::new("gba-before", &server);
+        let (request, srm) = gba(&deck.root);
+        fs::write(&srm, mgba_srm(b"chapter 1")).unwrap();
+        // Named to sigil without its system, a cartridge's file goes up as the emulator keeps it.
+        let before = sigil::Request { platform: None, ..request.clone() };
+        let report = deck.sync(vec![thread_of(&before, &srm)]).await;
+        assert_eq!(report.pushed.len(), 1, "{report:?}");
+        assert_eq!(server.current_save(ROM).unwrap().len(), 0x20000);
+
+        let report = deck.sync(vec![thread_of(&request, &srm)]).await;
+        assert_eq!((report.in_sync, report.pushed.len()), (1, 0), "nothing was played: {report:?}");
+
+        // Played on, it goes up as the chip holds it, for any emulator to take.
+        fs::write(&srm, mgba_srm(b"chapter 2")).unwrap();
+        let report = deck.sync(vec![thread_of(&request, &srm)]).await;
+        assert_eq!((report.pushed.len(), report.failed.len()), (1, 0), "{report:?}");
+        assert_eq!(server.current_save(ROM).unwrap().len(), 0x8000);
+        assert_eq!(server.rows(ROM).last().unwrap().file_name, "Cavern Runner (USA).srm");
+
+        // And comes down in the form the core here keeps.
+        let mut chip = vec![0u8; 0x8000];
+        chip[..9].copy_from_slice(b"chapter 3");
+        server.moved_on(ROM, &chip);
+        let report = deck.sync(vec![thread_of(&request, &srm)]).await;
+        assert_eq!((report.pulled.len(), report.conflicts.len()), (1, 0), "{report:?}");
+        assert!(fs::read(&srm).unwrap() == mgba_srm(b"chapter 3"), "padded as mGBA's core pads it");
+    }
+
+    #[tokio::test]
+    async fn a_chip_no_game_has_written_is_no_save_to_send_or_to_ask_about() {
+        let server = FakeRomm::start().await;
+        let deck = Device::new("blank", &server);
+        let (request, srm) = gba(&deck.root);
+        let blank = vec![0xFFu8; 0x20000];
+        // A core writes this as soon as a game starts, before anything is saved in it.
+        fs::write(&srm, &blank).unwrap();
+        let report = deck.sync(vec![thread_of(&request, &srm)]).await;
+        assert_eq!((report.pushed.len(), report.failed.len()), (0, 0), "{report:?}");
+        assert!(server.channels(ROM).is_empty(), "nothing to start a playthrough with");
+
+        server.played_elsewhere(ROM, &mgba_srm(b"chapter 1"));
+        let report = deck.sync(vec![thread_of(&request, &srm)]).await;
+        assert_eq!((report.pulled.len(), report.conflicts.len()), (1, 0), "{report:?}");
+        assert!(fs::read(&srm).unwrap() == mgba_srm(b"chapter 1"));
+
+        // One that went up from an older version is taken once and not again at every sync.
+        server.moved_on(ROM, &blank);
+        let report = deck.sync(vec![thread_of(&request, &srm)]).await;
+        assert_eq!((report.pulled.len(), report.failed.len()), (1, 0), "{report:?}");
+        let report = deck.sync(vec![thread_of(&request, &srm)]).await;
+        assert_eq!((report.in_sync, report.pulled.len(), report.pushed.len()), (1, 0, 0), "{report:?}");
+    }
+
+    #[test]
+    fn a_save_on_a_volume_games_share_is_remembered_under_its_own_games_name() {
+        let on_shared = |game: &str, artifact: &str| Unit {
+            request: sigil::Request {
+                layout: "yabause".into(),
+                platform: Some("saturn".into()),
+                content: PathBuf::from(format!("/roms/saturn/{game}.chd")),
+                identity: None,
+                options: Vec::new(),
+                root: PathBuf::from("/saves"),
+                profile: None,
+                game_ids: Vec::new(),
+            },
+            artifact: artifact.into(),
+            shape: Shape::None,
+            members: Vec::new(),
+            expected: Vec::new(),
+            shared: vec![PathBuf::from("/saves/backup.bin")],
+            legacy: Vec::new(),
+        };
+        let (one, two) = (on_shared("Sunken Harbour (USA)", "backup.ram"), on_shared("Starfarer (USA)", "backup.ram"));
+        assert_ne!(one.key(), two.key());
+        assert_eq!(one.label(), "Sunken Harbour (USA).backup.ram");
+        assert_eq!(one.former_key(), Some(PathBuf::from("/saves/.deckhand-sigil/backup.ram")), "where both were before");
+        let both_volumes = on_shared("Sunken Harbour (USA)", "Sunken Harbour (USA).zip");
+        assert_eq!((both_volumes.key(), both_volumes.former_key()), (one.key(), None), "saving to the cartridge as well moves nothing");
     }
 
     #[test]

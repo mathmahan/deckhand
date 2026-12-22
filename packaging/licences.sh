@@ -48,6 +48,7 @@ CHDR=$SIGIL/third_party/libchdr
     printf '## C libraries, compiled in with argosy-sigil\n\n'
     notice "argosy-sigil" "Mozilla Public License 2.0. Its source: https://github.com/rommapp/argosy-sigil" "$SIGIL/LICENSE"
     notice "buram (a table in argosy-sigil's Sega CD reader)" "MIT. https://github.com/superctr/buram" "$SIGIL/licenses/buram-MIT.txt"
+    notice "CabinetOS (argosy-sigil's Xbox disk image code)" "MIT. https://github.com/MMagTech/cabinetos" "$SIGIL/licenses/cabinetos-MIT.txt"
     notice "libchdr" "BSD 3-Clause. https://github.com/rtissera/libchdr" "$CHDR/LICENSE.txt"
     notice "zlib 1.3.1" "zlib License." "$CHDR/deps/zlib-1.3.1/LICENSE"
     notice "Zstandard 1.5.6" "BSD 3-Clause, taken from its BSD-or-GPLv2 choice." "$CHDR/deps/zstd-1.5.6/LICENSE"

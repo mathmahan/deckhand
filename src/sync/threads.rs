@@ -17,6 +17,7 @@ use super::standalone::{self, Bundle};
 use super::units::{self, Unit};
 use super::hash;
 use crate::library::Stamp;
+use crate::romm::models::SaveShape;
 
 
 /// The slot a game's rolling save starts in — RomM's own convention, which its web player, Argosy,
@@ -99,6 +100,15 @@ impl Thread {
         }
     }
 
+    /// Where an agreement for this save may still be, from when its key was another — see
+    /// [`Unit::former_key`].
+    pub(crate) fn former_key(&self) -> Option<PathBuf> {
+        match &self.place {
+            Place::Sigil(unit) => unit.former_key(),
+            Place::File(_) | Place::Set(_) => None,
+        }
+    }
+
     /// Every file on this device this save is held in — what a sync that writes it changes, for
     /// [`super::Report::written`].
     pub(crate) fn paths(&self) -> Vec<PathBuf> {
@@ -165,7 +175,16 @@ impl Thread {
                     let hash = hash::file(&bytes);
                     // A battery save is the emulator's own file, whatever form it keeps it in.
                     let format = crate::romm::models::SaveFormat::Native;
-                    Ok(Some(units::Packed { bytes, hash, modified: modified(path), format, disagreement: None }))
+                    Ok(Some(units::Packed {
+                        bytes,
+                        hash,
+                        before: Vec::new(),
+                        shape: SaveShape::Single,
+                        name: None,
+                        modified: modified(path),
+                        format,
+                        disagreement: None,
+                    }))
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
                 Err(e) => Err(e.to_string()),
@@ -180,36 +199,10 @@ impl Thread {
                 let bytes = standalone::pack(&set).map_err(|e| format!("could not zip it ({e})"))?;
                 // The shape before sigil: the save folder's own files under their own names.
                 let format = crate::romm::models::SaveFormat::Native;
-                Ok(Some(units::Packed { bytes, hash, modified, format, disagreement: None }))
+                let shape = if bundle.folder { SaveShape::Folder } else { SaveShape::Multi };
+                Ok(Some(units::Packed { bytes, hash, before: Vec::new(), shape, name: None, modified, format, disagreement: None }))
             }
             Place::Sigil(unit) => unit.content(),
-        }
-    }
-
-    /// How the save travels, as RomM names it, for the `bytes` [`Thread::local`] read.
-    ///
-    /// RomM checks the shape against the bytes — a `SINGLE` save goes raw, a `MULTI` or `FOLDER`
-    /// one as a zip — and refuses a push where the two disagree, so the answer has to describe
-    /// what is actually being sent.
-    ///
-    /// A unit resolved as holding nothing that has since been written has no shape of its own to
-    /// give, and the bytes decide: a zip is read as `MULTI` rather than `FOLDER`, which RomM's own
-    /// check cannot tell apart anyway. Guessing there is better than refusing to sync a save that
-    /// is plainly here.
-    pub(crate) fn shape(&self, bytes: &[u8]) -> crate::romm::models::SaveShape {
-        use crate::romm::models::SaveShape;
-        let zipped = |bytes: &[u8]| if hash::zip_entries(bytes).is_some() { SaveShape::Multi } else { SaveShape::Single };
-        match &self.place {
-            // A battery save is one file, as it is on disk.
-            Place::File(_) => SaveShape::Single,
-            Place::Set(bundle) if bundle.folder => SaveShape::Folder,
-            Place::Set(_) => SaveShape::Multi,
-            Place::Sigil(unit) => match unit.shape {
-                crate::sigil::Shape::Single => SaveShape::Single,
-                crate::sigil::Shape::Multi => SaveShape::Multi,
-                crate::sigil::Shape::Folder => SaveShape::Folder,
-                crate::sigil::Shape::None => zipped(bytes),
-            },
         }
     }
 

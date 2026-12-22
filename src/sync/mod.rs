@@ -863,7 +863,7 @@ async fn with_channel_keys(
     let memory = channels::Memory::load(store.join(channels::MEMORY_FILE));
     let mut known: HashMap<i64, ChannelKey> = HashMap::new();
     for thread in &threads {
-        if let Some(key) = memory.get(&thread.key()).and_then(|a| a.key_for(thread.rom_id, thread.stamp.as_ref())) {
+        if let Some(key) = memory.of(thread).and_then(|a| a.key_for(thread.rom_id, thread.stamp.as_ref())) {
             known.insert(thread.rom_id, key);
         }
     }
@@ -1086,16 +1086,21 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     std::io::Write::write_all(&mut file, bytes)?;
     file.sync_all()?;
     drop(file);
-    fs::rename(&temp, path).inspect_err(|_| {
+    move_over(&temp, path).inspect_err(|_| {
         let _ = fs::remove_file(&temp);
-    })?;
+    })
+}
+
+/// Move the file `from`, whole and on the disk, over `to` beside it in one step.
+pub(crate) fn move_over(from: &Path, to: &Path) -> std::io::Result<()> {
+    fs::rename(from, to)?;
     // The rename on the disk too, not only the bytes it points at. A save whose rename is still in
     // the air when a Deck's battery goes flat comes back as the old file — while the index entry
     // written just after it, in another folder and so another batch of the journal, can be there
     // saying the new one is. The next sync would read the old save as progress made here and push it
     // over the newer one on RomM. A filesystem that will not open a directory for this (Windows)
     // is left as it was.
-    if let Some(dir) = path.parent() {
+    if let Some(dir) = to.parent() {
         let _ = fs::File::open(dir).and_then(|dir| dir.sync_all());
     }
     Ok(())

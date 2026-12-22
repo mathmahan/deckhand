@@ -20,9 +20,10 @@
 //!
 //! **Where the answer comes from.** Sigil says it: a system it syncs is collected into its own form,
 //! and one it only locates is packed under the emulator's own names ([`crate::sigil::Collected::located`]).
-//! The two specifications agree exactly — every platform whose RomM form has no `single` spelling
-//! (the NES family's `save.sram`, the handhelds' `save.raw`) is one sigil has no sync for, so its
-//! unit is always native anyway. That agreement is checked rather than assumed: a unit sigil
+//! The two specifications agree exactly — of the platforms whose RomM form has no `single` spelling,
+//! sigil has no sync for the NES family (`save.sram`) or the smaller handhelds (`save.raw`), whose
+//! units are always native anyway, and it names an N64 or volume unit of one file for the save type
+//! or device it is. That agreement is checked rather than assumed: a unit sigil
 //! collected whose names this rule rejects is a disagreement between the two, and goes up native
 //! with a note rather than being refused by the server.
 //!
@@ -90,6 +91,9 @@ const GAME_BOY: Form = Form {
     required: Some(Names::Exact(&["save.sram"])),
     sigil_single: true,
 };
+/// A Mega Drive, 32X, Master System or Game Gear cartridge.
+const SEGA_CART: Form = Form { allowed: Names::Exact(&["save.sram"]), required: None, sigil_single: true };
+const DS: Form = Form { allowed: Names::Exact(&["save.raw"]), required: None, sigil_single: true };
 const N64: Form = Form {
     allowed: Names::Exact(&["eeprom", "pak1", "pak2", "pak3", "pak4", "sram", "flash"]),
     required: None,
@@ -105,7 +109,9 @@ fn form_of(platform: &str) -> Option<Form> {
         // Sigil has no sync for the family — RomM calls them native-save platforms itself — so a
         // unit here is the emulator's own `.srm` and never goes up neutral.
         "snes" => BATTERY,
-        "gb" | "gbc" => GAME_BOY,
+        "gb" | "gbc" | "gba" => GAME_BOY,
+        "nds" => DS,
+        "genesis" | "32x" | "sms" | "gamegear" => SEGA_CART,
         "n64" => N64,
         "saturn" | "segacd" => BACKUP_RAM,
         "dreamcast" => DREAMCAST,
@@ -115,6 +121,13 @@ fn form_of(platform: &str) -> Option<Form> {
 
 /// Platforms RomM has no neutral form for at all, which it refuses outright rather than ignoring.
 const NO_NEUTRAL_FORM: &[&str] = &["fds"];
+
+/// Whether `name` says what a save *is* on `platform` rather than which game's it is: an N64 unit of
+/// one save type is `eeprom`, a Sega CD game's volume `backup.ram`. RomM wants a unit of one file
+/// under that name, and every game's is called the same.
+pub fn names_no_game(platform: &str, name: &str) -> bool {
+    form_of(platform).is_some_and(|form| form.allowed.holds(name))
+}
 
 /// Whether `members` are `platform`'s neutral names, for a unit of `shape`.
 ///
@@ -189,9 +202,30 @@ mod tests {
     fn an_n64_unit_is_neutral_by_the_save_types_it_holds() {
         assert_eq!(accepts("n64", SaveShape::Multi, &names(&["eeprom", "pak1", "sram", "flash"])), Ok(()));
         assert!(accepts("n64", SaveShape::Multi, &names(&["pak5"])).is_err());
-        // An N64 game's `.srm` resolves as itself and is collected as a zip, so it never travels so
-        // named — and the form has no single spelling to let it.
+        // One save type alone goes up as it is, under the name that says which.
+        assert_eq!(accepts("n64", SaveShape::Single, &names(&["eeprom"])), Ok(()));
+        // The core's own `.srm` holds every type at once, so it never travels so named.
         assert!(accepts("n64", SaveShape::Single, &names(&["Some Game.srm"])).is_err());
+    }
+
+    #[test]
+    fn a_ds_or_sega_cartridge_is_neutral_under_its_contents_name() {
+        for platform in ["nds", "genesis", "32x", "sms", "gamegear", "gba"] {
+            assert_eq!(accepts(platform, SaveShape::Single, &names(&["Some Game.srm"])), Ok(()), "{platform}");
+            assert!(accepts(platform, SaveShape::Multi, &names(&["Some Game.srm"])).is_err(), "{platform}");
+        }
+        assert_eq!(accepts("gba", SaveShape::Multi, &names(&["save.sram", "clock.rtc"])), Ok(()));
+        assert!(accepts("genesis", SaveShape::Multi, &names(&["save.sram", "clock.rtc"])).is_err());
+    }
+
+    #[test]
+    fn a_name_that_says_what_a_save_is_says_no_game() {
+        for (platform, name) in [("n64", "eeprom"), ("n64", "pak2"), ("saturn", "backup.ram"), ("dreamcast", "vmu_B1.bin")] {
+            assert!(names_no_game(platform, name), "{platform} {name}");
+        }
+        for (platform, name) in [("n64", "Some Game.zip"), ("gba", "Some Game.srm"), ("psx", "backup.ram")] {
+            assert!(!names_no_game(platform, name), "{platform} {name}");
+        }
     }
 
     #[test]
