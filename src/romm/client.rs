@@ -19,7 +19,7 @@ use serde_json::Value;
 use super::models::{
     Channel, ChannelKey, Collection, Firmware, InstallRequest, Manifest, PairedToken,
     Platform, PlaySession, Rom, RomDetail, RomFile, RomPage, SaveAsset, SaveSync, Snapshot, SnapshotConflict,
-    UserInfo, VirtualCollection,
+    Suggestion, UserInfo, VirtualCollection,
 };
 use crate::config::Connection;
 use crate::library::Stamp;
@@ -402,6 +402,21 @@ impl RommClient {
         Ok(decode_list(&value))
     }
 
+    /// RomM's picks for this user, best first (`GET /api/recommendations`), from the games they
+    /// have played, rated and marked. RomM keeps its answer for a quarter of an hour; `refresh` has
+    /// it pick again. From RomM 5.5 on.
+    pub async fn fetch_recommendations(&self, conn: &Connection, refresh: bool) -> Result<Vec<Suggestion>> {
+        let value: Value = self.get_json(conn, &format!("/api/recommendations?limit=20&refresh={refresh}")).await?;
+        Ok(decode_list(&value))
+    }
+
+    /// The games on the server most like this one, best first (`GET /api/roms/{id}/similar`). From
+    /// RomM 5.5 on.
+    pub async fn fetch_similar(&self, conn: &Connection, rom_id: i64) -> Result<Vec<Suggestion>> {
+        let value: Value = self.get_json(conn, &format!("/api/roms/{rom_id}/similar?limit=12")).await?;
+        Ok(decode_list(&value))
+    }
+
     /// One page of `GET /api/roms`.
     pub async fn fetch_roms(&self, conn: &Connection, query: &RomQuery) -> Result<RomPage> {
         let RomQuery { platform_id, offset, limit, order_by, order_dir, group_by_meta, played_only } = query;
@@ -484,15 +499,28 @@ impl RommClient {
         self.get_json(conn, &format!("/api/roms/{rom_id}")).await
     }
 
-    /// Which rom RomM holds under `rom_id` now (`GET /api/roms/{id}/simple`, RomM 5's light form of
-    /// one rom) — what a sync asks before it moves a game's saves under an id it kept.
+    /// Which rom RomM holds under `rom_id` now — what a sync asks before it moves a game's saves
+    /// under an id it kept.
     pub async fn fetch_rom_stamp(&self, conn: &Connection, rom_id: i64) -> Result<Option<Stamp>> {
-        match self.get_json::<Rom>(conn, &format!("/api/roms/{rom_id}/simple")).await {
-            Ok(rom) => Ok(rom.stamp()),
+        Ok(self.fetch_rom(conn, rom_id).await?.stamp())
+    }
+
+    /// One rom as the library's lists carry it (`GET /api/roms/{id}/simple`, RomM 5's light form of
+    /// it).
+    pub async fn fetch_rom(&self, conn: &Connection, rom_id: i64) -> Result<Rom> {
+        match self.get_json(conn, &format!("/api/roms/{rom_id}/simple")).await {
             // A RomM from before the light form: the whole rom says the same.
-            Err(e) if e.status == 404 => Ok(self.fetch_rom_detail(conn, rom_id).await?.stamp()),
-            Err(e) => Err(e),
+            Err(e) if e.status == 404 => self.get_json(conn, &format!("/api/roms/{rom_id}")).await,
+            answer => answer,
         }
+    }
+
+    /// `PUT /api/roms/{id}/props` — make this build the one that stands for its game, for this user.
+    /// RomM takes the others off it.
+    pub async fn set_main_version(&self, conn: &Connection, rom_id: i64) -> Result<()> {
+        let url = format!("{}/api/roms/{rom_id}/props", conn.host.trim_end_matches('/'));
+        let request = self.api(conn, reqwest::Method::PUT, url).json(&serde_json::json!({ "is_main_sibling": true }));
+        self.execute(request).await.map(|_| ())
     }
 
     /// Stream one of a rom's files to `dest`, reporting bytes written as they land.
@@ -1511,6 +1539,33 @@ mod tests {
         let played = RommClient::new().unwrap().fetch_played(&conn).await.unwrap();
         assert_eq!(played.len(), 260);
         assert_eq!(requests.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn romms_picks_and_the_games_like_one_are_read_with_what_had_them_picked() {
+        let picks = serde_json::json!([
+            { "rom": { "id": 5, "name": "Golden Tactics" }, "score": 0.8, "reasons": [{ "facet": "genre", "value": "Tactical" }],
+              "seed_rom_id": 2, "seed_rom_name": "Lantern Legend" },
+            // Someone who has played nothing gets the best-reviewed, which no game had picked.
+            { "rom": { "id": 9 }, "score": 0.0, "reasons": [{ "facet": "top_rated", "value": "" }], "seed_rom_id": null, "seed_rom_name": null },
+        ]);
+        let similar = serde_json::json!([{ "rom": { "id": 7 }, "score": 0.5, "reasons": [] }]);
+        let (host, requests) = crate::stub_server::start_recording(vec![
+            ("GET /api/recommendations", 200, picks.to_string()),
+            ("GET /api/roms/5/similar", 200, similar.to_string()),
+        ])
+        .await;
+        let conn = Connection { host, token: "t".into(), insecure: false, token_id: None, token_name: None, device_id: None };
+        let client = RommClient::new().unwrap();
+        let read = client.fetch_recommendations(&conn, true).await.unwrap();
+        assert_eq!(
+            read.iter().map(|p| (p.rom.id, p.seed_rom_id, p.seed_rom_name.as_deref())).collect::<Vec<_>>(),
+            [(5, Some(2), Some("Lantern Legend")), (9, None, None)]
+        );
+        assert_eq!(client.fetch_similar(&conn, 5).await.unwrap().iter().map(|s| s.rom.id).collect::<Vec<_>>(), [7]);
+        assert!(requests.lock().unwrap()[0].contains("refresh=true"));
+        // A RomM from before it made picks has no such page.
+        assert_eq!(client.fetch_similar(&conn, 6).await.unwrap_err().status, 404);
     }
 
     #[tokio::test]

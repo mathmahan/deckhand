@@ -166,7 +166,7 @@ pub fn build_label(name: &str) -> String {
 pub fn choices(game: &Game, details: &[RomDetail], installed: &[&Installed]) -> Vec<Choice> {
     let detail = details.iter().find(|d| d.id == game.rom_id);
     let record = |rom_id: i64| installed.iter().find(|i| i.rom_id == rom_id);
-    let own_name = game.file_stems.iter().find(|(id, _)| *id == game.rom_id).map(|(_, s)| s.as_str()).unwrap_or(&game.title);
+    let versions = versions(game);
     let mut out = Vec::new();
     let discs = detail.map(|d| discs(&d.files)).unwrap_or_default();
     // What the whole game weighs: its files, its update and its DLC — not the extras it leaves on RomM.
@@ -180,9 +180,8 @@ pub fn choices(game: &Game, details: &[RomDetail], installed: &[&Installed]) -> 
     } else if discs.is_empty() {
         out.push(Choice {
             rom_id: game.rom_id,
-            // RomM's own reading of the file name's tags, where it made one.
-            label: game.build.clone().unwrap_or_else(|| build_label(own_name)),
-            detail: own_name.to_string(),
+            label: versions[0].label.clone(),
+            detail: versions[0].name.clone(),
             files: None,
             bytes: total,
             installed: own.is_some_and(|i| i.subset.is_none()),
@@ -211,26 +210,14 @@ pub fn choices(game: &Game, details: &[RomDetail], installed: &[&Installed]) -> 
             });
         }
     }
-    for (rom_id, name) in game.file_stems.iter().filter(|(id, _)| *id != game.rom_id) {
+    for version in versions.into_iter().skip(1) {
         out.push(Choice {
-            rom_id: *rom_id,
-            label: build_label(name),
-            detail: name.clone(),
+            installed: record(version.rom_id).is_some(),
+            rom_id: version.rom_id,
+            label: version.label,
+            detail: version.name,
             files: None,
             bytes: None,
-            installed: record(*rom_id).is_some(),
-            inside: None,
-        });
-    }
-    // A sibling RomM names but gives no file name for still has a build to offer.
-    for rom_id in game.sibling_ids.iter().filter(|id| !game.file_stems.iter().any(|(s, _)| s == *id)) {
-        out.push(Choice {
-            rom_id: *rom_id,
-            label: format!("Build #{rom_id}"),
-            detail: "another build of this game".into(),
-            files: None,
-            bytes: None,
-            installed: record(*rom_id).is_some(),
             inside: None,
         });
     }
@@ -245,6 +232,40 @@ pub fn choices(game: &Game, details: &[RomDetail], installed: &[&Installed]) -> 
             inside: Some(version.inside),
         });
     }
+    out
+}
+
+/// One build of a game, as it is named to the player.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Version {
+    pub rom_id: i64,
+    /// "Europe · Rev 1".
+    pub label: String,
+    /// The file it is.
+    pub name: String,
+}
+
+/// Every build of `game`: the one its tile is of first, then the rest as RomM lists them.
+pub fn versions(game: &Game) -> Vec<Version> {
+    let stem = |rom_id: i64| game.file_stems.iter().find(|(id, _)| *id == rom_id).map(|(_, s)| s.as_str());
+    let own = stem(game.rom_id).unwrap_or(&game.title);
+    let mut out = vec![Version {
+        rom_id: game.rom_id,
+        // RomM's own reading of the file name's tags, where it made one.
+        label: game.build.clone().unwrap_or_else(|| build_label(own)),
+        name: own.to_string(),
+    }];
+    out.extend(game.file_stems.iter().filter(|(id, _)| *id != game.rom_id).map(|(rom_id, name)| Version {
+        rom_id: *rom_id,
+        label: build_label(name),
+        name: name.clone(),
+    }));
+    // A sibling RomM names but gives no file name for still has a build to offer.
+    out.extend(game.sibling_ids.iter().filter(|id| stem(**id).is_none()).map(|rom_id| Version {
+        rom_id: *rom_id,
+        label: format!("Build #{rom_id}"),
+        name: "another build of this game".into(),
+    }));
     out
 }
 

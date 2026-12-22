@@ -41,13 +41,21 @@ impl App {
                 || self.rom_files.get(&game.rom_id).is_some_and(|d| !downloads::patched::versions(d, &game.file_stems).is_empty()))
     }
 
+    /// Whether `rom_id`'s game has more than one build, so one of them can be chosen to stand for it —
+    /// see [`crate::ui::detail::Action::MainVersion`].
+    pub(super) fn has_main_version(&self, rom_id: i64) -> bool {
+        self.game_of(rom_id).is_some_and(|game| !game.sibling_ids.is_empty())
+    }
+
     /// The actions the page on screen draws, in order — what its cursor moves along.
     pub(super) fn detail_actions(&self) -> Vec<crate::ui::detail::Action> {
-        let (extras, versions) = match &self.screen {
-            Screen::Browsing(Route::Detail { rom_id, .. }) => (self.has_extras(*rom_id), self.has_versions(*rom_id)),
-            _ => (false, false),
+        let (extras, versions, main_version) = match &self.screen {
+            Screen::Browsing(Route::Detail { rom_id, .. }) => {
+                (self.has_extras(*rom_id), self.has_versions(*rom_id), self.has_main_version(*rom_id))
+            }
+            _ => (false, false, false),
         };
-        crate::ui::detail::Action::shown(extras, versions)
+        crate::ui::detail::Action::shown(extras, versions, main_version)
     }
 
     /// Ask RomM what the build of `rom_id`'s game on this device holds, and what is in the game's own

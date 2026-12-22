@@ -21,6 +21,8 @@ in sync.
 
 - Pair by QR code, no keyboard needed
 - Every system and RomM collection as a cover grid, and search across them all
+- One cover for a game however many versions RomM has of it, with the one you want in front
+- Help with what to play next: a random game, RomM's picks for you, and games like the one you're looking at
 - Downloads to any drive, with multi-disc games, BIOS, updates and DLC taken care of
 - Translations and hacks as versions of the game, each with its own saves
 - Play through RetroDECK, or an emulator of your own for each system

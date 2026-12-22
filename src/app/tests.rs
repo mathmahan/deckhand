@@ -265,10 +265,10 @@ fn a_game_s_extras_on_romm_get_a_button_that_comes_in_without_moving_the_cursor(
     record.files = vec!["Game/Game.sfc".into()];
     app.downloads.finish(game.rom_id, Ok(record));
     let _ = app.update(Message::OpenDetail(game.rom_id));
-    assert_eq!(app.detail_actions(), Action::shown(false, false), "nothing known of its extras yet");
+    assert_eq!(app.detail_actions(), Action::shown(false, false, false), "nothing known of its extras yet");
 
     // On Favourite, past where Extras comes in, as RomM answers.
-    let favourite = Action::shown(false, false).iter().position(|a| *a == Action::Favourite).unwrap();
+    let favourite = Action::shown(false, false, false).iter().position(|a| *a == Action::Favourite).unwrap();
     for _ in 0..favourite {
         let _ = app.update(Message::Nav(Direction::Right));
     }
@@ -760,6 +760,45 @@ mod render {
         snapshot_sized(&app, "home-compact", (1280.0, 600.0));
     }
 
+    /// RomM's picks on Home, with the cursor on one, and the games like one on its page — with the
+    /// cursor there too, and in a window too short for the Library's spotlight, its random button.
+    #[test]
+    #[ignore = "draws pages to PNGs for a person to look at"]
+    fn render_suggestions() {
+        let mut app = paired_fixtures(60);
+        app.banner = None;
+        let host = app.host().to_string();
+        let mut games = app.library.all_games().to_vec();
+        let hues = [[90, 140, 220], [220, 120, 70], [80, 190, 120], [190, 90, 200], [220, 200, 80]];
+        for (i, game) in games.iter_mut().enumerate().filter(|(i, _)| i % 7 != 0) {
+            let url = format!("{host}/cover/{}.png", game.rom_id);
+            let ratio = [0.72, 1.37, 1.0][i % 3];
+            app.covers.insert(url.clone(), covers::Cover::Ready(picture_sized((300.0 * ratio) as u32, 300, hues[i % hues.len()]), covers::CoverMeta { ratio, dominant: Color::BLACK }));
+            game.cover_url = Some(url);
+        }
+        let ids: Vec<i64> = games.iter().map(|g| g.rom_id).collect();
+        let seed = games[20].clone();
+        app.library = Arc::new(Library::new(app.library.systems.clone(), games));
+        app.downloads.finish(ids[9], Ok(installed(ids[9], "Here", 1 << 20)));
+        let _ = app.update(Message::ForYouLoaded(Ok(picks(&ids[7..19].iter().map(|id| (*id, Some((seed.rom_id, "")))).collect::<Vec<_>>()))));
+        let _ = app.update(Message::Nav(Direction::Down));
+        let _ = app.update(Message::Nav(Direction::Down));
+        assert!(app.picked_because().is_some());
+        app.fade = Default::default();
+        app.glide.jump(app.focus.shelf_pos());
+        snapshot(&app, "for-you");
+
+        let _ = app.update(Message::OpenDetail(ids[1]));
+        let _ = app.update(Message::SimilarLoaded(ids[1], Ok(ids[7..19].to_vec())));
+        let _ = app.update(Message::Nav(Direction::Down));
+        let _ = app.update(Message::Nav(Direction::Right));
+        snapshot(&app, "similar");
+
+        let _ = app.update(Message::OpenSystem("snes".into()));
+        app.content_height = 600.0;
+        snapshot_sized(&app, "library-short", (1280.0, 600.0));
+    }
+
     /// The Library in Home's look: the spotlight over a stand-in screenshot, the system list on its
     /// panel, the pills and the grid — then with the cursor in the list, and up on the pills.
     #[test]
@@ -859,6 +898,16 @@ mod render {
         snapshot(&app, "detail");
         app.favourites.insert(game.rom_id);
         snapshot(&app, "detail-favourited");
+    }
+
+    #[test]
+    #[ignore = "draws pages to PNGs for a person to look at"]
+    fn render_main_version() {
+        let (mut app, _) = on_a_game_of_three_versions();
+        app.detail_focus.action = app.detail_actions().iter().position(|a| *a == crate::ui::detail::Action::MainVersion).unwrap();
+        snapshot(&app, "main-version-button");
+        let _ = app.update(Message::Activate);
+        snapshot(&app, "main-version-picker");
     }
 
     /// The game page with a wide box's cover, a row of screenshots and the achievements' heading;
@@ -2400,6 +2449,185 @@ fn a_conflict_takes_the_keys_until_it_is_answered_and_the_answer_reaches_the_syn
     assert!(app.banner.as_deref().unwrap().contains("keeping this device's Game.srm"), "{:?}", app.banner);
 }
 
+/// The game whose page is open.
+fn page_open(app: &App) -> Option<i64> {
+    match &app.screen {
+        Screen::Browsing(Route::Detail { rom_id, .. }) => Some(*rom_id),
+        _ => None,
+    }
+}
+
+#[test]
+fn x_opens_a_game_at_random_from_what_the_page_shows() {
+    use crate::gamepad::Pad;
+    let mut app = paired_fixtures(60);
+
+    // On Home, from the whole library — and never the same one twice running.
+    let mut before = None;
+    for _ in 0..20 {
+        let _ = app.update(Message::Pad(Pad::Erase));
+        let game = page_open(&app).expect("a game's page");
+        assert!(app.library.game(game).is_some());
+        assert_ne!(Some(game), before);
+        before = Some(game);
+        let _ = app.update(Message::Pad(Pad::Back));
+        assert!(matches!(app.screen, Screen::Browsing(Route::Home)), "back is back to where it was pressed");
+    }
+
+    // In the Library, from the system on show, as filtered: with nothing downloaded there is nothing
+    // to open, and with one game there is that one.
+    let here = app.library.games_for("snes")[2].clone();
+    let _ = app.update(Message::OpenSystem("snes".into()));
+    for _ in 0..20 {
+        let _ = app.update(Message::Pad(Pad::Erase));
+        assert_eq!(app.library.game(page_open(&app).unwrap()).unwrap().system_id, "snes");
+        let _ = app.update(Message::Pad(Pad::Back));
+    }
+    let _ = app.update(Message::FilterSelected(crate::view_model::Filter::Installed));
+    let _ = app.update(Message::Pad(Pad::Erase));
+    assert_eq!(page_open(&app), None);
+    app.downloads.finish(here.rom_id, Ok(installed(here.rom_id, &here.title, 1 << 20)));
+    let _ = app.update(Message::KeyChar("r".into(), false));
+    assert_eq!(page_open(&app), Some(here.rom_id), "R on a keyboard is X on the pad");
+
+    // On a game's own page X is not this button.
+    let _ = app.update(Message::Pad(Pad::Erase));
+    assert_eq!(page_open(&app), Some(here.rom_id));
+}
+
+#[test]
+fn a_random_game_is_one_there_is_a_file_for_and_waits_for_a_question_on_screen() {
+    use crate::gamepad::Pad;
+    let mut app = paired_fixtures(12);
+    let mut games = app.library.all_games().to_vec();
+    let (there, here) = (games[4].rom_id, games[7].rom_id);
+    for game in &mut games {
+        game.unavailable = game.rom_id != there;
+        game.sibling_ids.clear();
+    }
+    app.library = Arc::new(Library::new(app.library.systems.clone(), games));
+    app.downloads.finish(here, Ok(installed(here, "On this device", 1 << 20)));
+    app.rebuild_shelves();
+    let mut seen = std::collections::BTreeSet::new();
+    for _ in 0..6 {
+        let _ = app.update(Message::RandomGame);
+        seen.extend(page_open(&app));
+        let _ = app.update(Message::Back);
+    }
+    assert_eq!(seen, [there, here].into(), "gone from RomM's disk, it is picked only when it is on this device");
+
+    let _ = app.pick_location();
+    assert!(app.pick.is_some());
+    let _ = app.update(Message::Pad(Pad::Erase));
+    assert_eq!(page_open(&app), None, "the page does not change under a picker");
+}
+
+/// RomM's answer, as `ForYouLoaded` brings it: each a rom, and the game that had it picked.
+fn picks(of: &[(i64, Option<(i64, &str)>)]) -> Vec<Suggestion> {
+    of.iter()
+        .map(|(rom, seed)| Suggestion {
+            rom: crate::romm::models::SuggestedRom { id: *rom },
+            seed_rom_id: seed.map(|(id, _)| id),
+            seed_rom_name: seed.map(|(_, name)| name.to_string()),
+        })
+        .collect()
+}
+
+#[test]
+fn romms_picks_are_a_shelf_that_says_which_game_had_each_picked() {
+    let mut app = paired_fixtures(30);
+    let mut games = app.library.all_games().to_vec();
+    let seed = games[0].clone();
+    // RomM may name any build of a game: the tile it is filed under is what goes on the shelf.
+    games[3].sibling_ids = vec![9001];
+    games[5].unavailable = true;
+    games[5].sibling_ids.clear();
+    let (first, second, gone) = (games[3].rom_id, games[6].rom_id, games[5].rom_id);
+    app.library = Arc::new(Library::new(app.library.systems.clone(), games));
+    app.rebuild_shelves();
+    assert!(app.shelves.iter().all(|s| s.id != crate::library::FOR_YOU), "no shelf until RomM has answered");
+
+    let answer = picks(&[(9001, Some((seed.rom_id, "As RomM has it"))), (gone, None), (404_404, None), (first, None), (second, Some((77_777, "Not Here")))]);
+    let _ = app.update(Message::ForYouLoaded(Ok(answer)));
+    let at = app.shelves.iter().position(|s| s.id == crate::library::FOR_YOU).expect("the shelf");
+    assert_eq!(app.shelves[at].games.iter().map(|g| g.rom_id).collect::<Vec<_>>(), [first, second]);
+    assert_eq!(app.shelves[at - 1].id, "continue", "after what is under way, with nothing downloaded");
+
+    assert_eq!(app.picked_because(), None, "the cursor is on another shelf");
+    let _ = app.update(Message::Nav(Direction::Down));
+    assert_eq!(app.picked_because(), Some(seed.title.as_str()), "by the name it has here");
+    let _ = app.view();
+    let _ = app.update(Message::Nav(Direction::Right));
+    assert_eq!(app.picked_because(), Some("Not Here"), "or RomM's, for one that is not");
+
+    // Unreachable, or a RomM from before it made picks: what is there stays.
+    let _ = app.update(Message::ForYouLoaded(Err("404".into())));
+    assert_eq!(app.shelves[at].games.len(), 2);
+    let _ = app.update(Message::SignOut);
+    assert!(app.for_you.is_empty(), "the next account's are its own");
+}
+
+#[test]
+fn a_shelf_that_comes_above_the_cursor_leaves_it_on_its_card() {
+    let mut app = paired_fixtures(30);
+    let ids: Vec<i64> = app.library.all_games().iter().map(|g| g.rom_id).collect();
+    // At the top the page opens on whatever leads it.
+    assert_eq!(app.focus.shelf_pos(), 0);
+    let _ = app.update(Message::Nav(Direction::Down));
+    let _ = app.update(Message::Nav(Direction::Right));
+    let (on, card) = (app.shelves[1].id.clone(), app.spotlit_id());
+    assert_ne!(on, crate::library::FOR_YOU);
+    let _ = app.update(Message::ForYouLoaded(Ok(picks(&[(ids[1], None), (ids[2], None)]))));
+    assert_eq!((app.focus.shelf_pos(), app.shelves[2].id.as_str()), (2, on.as_str()));
+    assert_eq!(app.spotlit_id(), card, "the game in the spotlight is the one that was");
+    assert!(!app.glide.is_animating(std::time::Instant::now()), "nothing moved, so nothing slides");
+    assert_eq!(app.glide.window(std::time::Instant::now()), (2, 0.0));
+}
+
+#[test]
+fn the_games_like_one_are_a_row_on_its_page_and_back_returns_to_the_card() {
+    use crate::ui::detail::Zone;
+    let mut app = paired_fixtures(30);
+    let mut games = app.library.all_games().to_vec();
+    games[0].achievements = 5;
+    games[4].sibling_ids = vec![9001];
+    let (game, first, second, third) = (games[0].rom_id, games[4].rom_id, games[8].rom_id, games[9].rom_id);
+    app.library = Arc::new(Library::new(app.library.systems.clone(), games));
+    let _ = app.update(Message::OpenDetail(game));
+    assert_eq!(app.detail_zones(), [Zone::Actions, Zone::Achievements], "no row until RomM has answered");
+    let _ = app.update(Message::SimilarLoaded(game, Ok(vec![9001, game, 404_404, second, first, third])));
+    assert_eq!(app.similar_games(game).iter().map(|g| g.rom_id).collect::<Vec<_>>(), [first, second, third]);
+    assert_eq!(app.detail_zones(), [Zone::Actions, Zone::Similar, Zone::Achievements]);
+    let _ = app.view();
+
+    let _ = app.update(Message::Nav(Direction::Down));
+    let _ = app.update(Message::Nav(Direction::Left));
+    assert_eq!((app.detail_focus.zone, app.detail_focus.similar), (Zone::Similar, 0));
+    let _ = app.update(Message::Nav(Direction::Right));
+    let _ = app.view();
+    let _ = app.update(Message::Activate);
+    assert_eq!(page_open(&app), Some(second));
+    assert_eq!(app.detail_focus.zone, Zone::Actions, "another game's page opens on its actions");
+
+    let _ = app.update(Message::Dismiss);
+    assert_eq!(page_open(&app), Some(game));
+    assert_eq!((app.detail_focus.zone, app.detail_focus.similar), (Zone::Similar, 1));
+    for _ in 0..3 {
+        let _ = app.update(Message::Nav(Direction::Right));
+    }
+    assert_eq!(app.detail_focus.similar, 2, "the row ends");
+    let _ = app.update(Message::Nav(Direction::Down));
+    assert_eq!(app.detail_focus.zone, Zone::Achievements);
+    let _ = app.update(Message::Dismiss);
+    assert!(matches!(app.screen, Screen::Browsing(Route::Home)), "one more back is out");
+
+    // RomM not answering leaves the page as it was, and it is asked again next time.
+    let _ = app.update(Message::OpenDetail(second));
+    let _ = app.update(Message::SimilarLoaded(second, Err("404".into())));
+    assert_eq!(app.detail_zones(), [Zone::Actions]);
+    assert!(!app.similar.contains_key(&second));
+}
+
 #[test]
 fn the_pad_drives_the_app_except_while_a_game_has_it() {
     use crate::gamepad::Pad;
@@ -2578,9 +2806,10 @@ fn confirm_on_a_card_opens_its_page_on_any_shelf_whether_or_not_the_game_is_here
     assert_eq!(app.playing, None, "nothing was started");
     let _ = app.update(Message::Back);
 
-    // X is nothing on Home: the saves are on the game's page.
+    // X is Random, whichever card the cursor is on: its saves are on the game's own page.
     let _ = app.update(Message::Pad(Pad::Erase));
-    assert!(matches!(app.screen, Screen::Browsing(Route::Home)), "got {:?}", app.screen_name());
+    assert!(matches!(app.screen, Screen::Browsing(Route::Detail { .. })), "got {:?}", app.screen_name());
+    assert!(!matches!(app.save_sync, SaveSync::Running), "and no save was touched");
 }
 
 #[test]
@@ -3849,6 +4078,31 @@ mod page_place {
             self.cache = ui.into_cache();
         }
 
+        /// Send `message` and see it through, as the runtime does: the scrolls it asks for run on the
+        /// page it leads to, and what comes back from them goes to the app in turn. For an app paired
+        /// with nothing, whose messages wait on no server.
+        fn send(&mut self, app: &mut App, message: Message) {
+            use iced_test::futures::futures::executor::block_on_stream;
+            use iced_test::runtime::{task::into_stream, Action};
+            let mut messages = std::collections::VecDeque::from([message]);
+            while let Some(message) = messages.pop_front() {
+                let Some(actions) = into_stream(app.update(message)) else { continue };
+                for action in block_on_stream(actions) {
+                    match action {
+                        Action::Output(message) => messages.push_back(message),
+                        Action::Widget(mut operation) => loop {
+                            self.frame(app, operation.as_mut());
+                            match operation.finish() {
+                                operation::Outcome::Chain(next) => operation = next,
+                                _ => break,
+                            }
+                        },
+                        _ => {}
+                    }
+                }
+            }
+        }
+
         /// Scroll the scrollable `id` to `y`, as a wheel or the cursor would.
         fn scroll(&mut self, app: &App, id: Id, y: f32) {
             self.frame(app, &mut operation::scrollable::scroll_to(id, AbsoluteOffset { x: None, y: Some(y) }));
@@ -3856,9 +4110,18 @@ mod page_place {
 
         /// How far down the scrollable `id` is, drawing `app` as the next frame.
         fn offset(&mut self, app: &App, id: Id) -> f32 {
+            self.translation(app, id).y
+        }
+
+        /// How far along a scrollable that goes sideways is.
+        fn along(&mut self, app: &App, id: Id) -> f32 {
+            self.translation(app, id).x
+        }
+
+        fn translation(&mut self, app: &App, id: Id) -> Vector {
             struct Offset {
                 id: Id,
-                y: Option<f32>,
+                at: Option<Vector>,
             }
             impl Operation for Offset {
                 fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
@@ -3866,13 +4129,13 @@ mod page_place {
                 }
                 fn scrollable(&mut self, id: Option<&Id>, _: Rectangle, _: Rectangle, at: Vector, _: &mut dyn operation::Scrollable) {
                     if id == Some(&self.id) {
-                        self.y = Some(at.y);
+                        self.at = Some(at);
                     }
                 }
             }
-            let mut offset = Offset { id, y: None };
+            let mut offset = Offset { id, at: None };
             self.frame(app, &mut offset);
-            offset.y.expect("the page is on screen")
+            offset.at.expect("the page is on screen")
         }
     }
 
@@ -3929,6 +4192,64 @@ mod page_place {
         // The list has the banner's height back, so its end is that much further up.
         let after = window.offset(&app, list);
         assert!(after > shorter - 100.0, "still at the end once the banner goes, not at the top: {after}");
+    }
+
+    /// The same place, give or take the whole pixel the layout draws it at.
+    fn near(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1.0
+    }
+
+    #[test]
+    fn back_from_a_game_is_back_to_the_part_of_the_grid_it_was_opened_from() {
+        let (mut app, _) = App::new(Some(240));
+        let mut window = Window::new();
+        window.send(&mut app, Message::OpenSystem("snes".into()));
+        for _ in 0..6 {
+            window.send(&mut app, Message::Nav(Direction::Down));
+        }
+        let grid = crate::ui::browse::grid_id();
+        let was = window.offset(&app, grid.clone());
+        let row = app.browse_focus.index();
+        assert!(was > 0.0 && near(was, app.grid_scroll), "six rows down is past the window: {was}, {}", app.grid_scroll);
+
+        // A game opened at random, and one opened under the cursor.
+        for open in [Message::RandomGame, Message::Activate] {
+            window.send(&mut app, open);
+            assert!(page_open(&app).is_some());
+            window.send(&mut app, Message::Back);
+            assert_eq!(app.browse_focus.index(), row);
+            let now = window.offset(&app, grid.clone());
+            assert!(near(now, was), "with the cursor's row on screen, not at the top: {now}, was {was}");
+            assert!(near(app.grid_scroll, was), "which is also what says whose covers to fetch");
+        }
+    }
+
+    #[test]
+    fn back_from_a_similar_game_shows_the_card_it_was_opened_from() {
+        let (mut app, _) = App::new(Some(60));
+        let mut games = app.library.all_games().to_vec();
+        games[0].summary = Some("A long tale. ".repeat(400));
+        let ids: Vec<i64> = games.iter().map(|g| g.rom_id).collect();
+        app.library = Arc::new(Library::new(app.library.systems.clone(), games));
+        let mut window = Window::new();
+        window.send(&mut app, Message::OpenDetail(ids[0]));
+        window.send(&mut app, Message::SimilarLoaded(ids[0], Ok(ids[10..22].to_vec())));
+        window.send(&mut app, Message::Nav(Direction::Down));
+        for _ in 0..9 {
+            window.send(&mut app, Message::Nav(Direction::Right));
+        }
+        let (page, strip) = (crate::ui::detail::detail_id(), crate::ui::detail::similar_strip_id());
+        let was = window.offset(&app, page.clone());
+        let along = window.along(&app, strip.clone());
+        assert!(was > 0.0 && along > 0.0, "the row is under the description, and longer than the window");
+
+        window.send(&mut app, Message::Activate);
+        assert_eq!(page_open(&app), Some(ids[19]));
+        assert_eq!(window.offset(&app, page.clone()), 0.0, "the next page opens at its top");
+        window.send(&mut app, Message::Back);
+        assert_eq!(window.offset(&app, page), was);
+        assert_eq!(window.along(&app, strip), along);
+        assert!(near(app.detail_offset, was), "and Up reads back up the page from there");
     }
 
     #[test]
@@ -4413,4 +4734,183 @@ fn a_sync_of_a_hack_is_told_under_its_game() {
     let mut report = Report { events: vec![event(HACK), event(game.rom_id)], ..Default::default() };
     app.name_games(&mut report);
     assert_eq!(report.events.iter().map(|e| e.rom_id).collect::<Vec<_>>(), [Some(game.rom_id); 2]);
+}
+
+// ---- Choosing a game's main version ------------------------------------------------------------
+
+/// A paired app on the page of a game with three builds — `USA`, `Europe` and `Japan · Rev 1` — whose
+/// tile is of the first, opened from its system's grid.
+fn on_a_game_of_three_versions() -> (App, Game) {
+    let mut app = paired_fixtures(40);
+    let mut games = app.library.all_games().to_vec();
+    let game = {
+        let game = &mut games[3];
+        game.build = Some("USA".into());
+        game.sibling_ids = vec![9_001, 9_002];
+        game.last_played = Some("2026-05-01T10:00:00".into());
+        game.file_stems = vec![
+            (game.rom_id, "Lantern Legend (USA)".into()),
+            (9_001, "Lantern Legend (Europe)".into()),
+            (9_002, "Zauberlaterne (Japan) (Rev 1)".into()),
+        ];
+        game.clone()
+    };
+    let counts = app.library.systems.iter().map(|s| (s.id.clone(), 10)).collect();
+    app.system_counts = counts;
+    app.library = Arc::new(Library::new(app.library.systems.clone(), games));
+    app.rebuild_shelves();
+    let _ = app.update(Message::OpenSystem(game.system_id.clone()));
+    let _ = app.update(Message::OpenDetail(game.rom_id));
+    app.banner = None;
+    (app, game)
+}
+
+/// RomM's answer for the build `id`, as its tile: `siblings` are the others it names.
+fn rom_answer(id: i64, name: &str, stem: &str, siblings: &[(i64, &str)]) -> Box<crate::romm::models::Rom> {
+    let siblings: Vec<_> = siblings.iter().map(|(id, stem)| serde_json::json!({ "id": id, "fs_name_no_ext": stem })).collect();
+    Box::new(
+        serde_json::from_value(serde_json::json!({
+            "id": id, "name": name, "fs_name_no_ext": stem, "regions": ["Japan"], "revision": "1", "sibling_roms": siblings,
+        }))
+        .unwrap(),
+    )
+}
+
+#[test]
+fn main_version_is_offered_on_a_game_with_several_and_marks_the_one_it_is() {
+    use crate::ui::detail::Action;
+    let (mut app, game) = on_a_game_of_three_versions();
+    assert!(app.detail_actions().contains(&Action::MainVersion));
+    app.downloads.adopt(vec![installed(9_001, &game.title, 1 << 20)]);
+
+    let _ = app.update(Message::DetailAction(Action::MainVersion));
+    let pick = &app.pick.as_ref().expect("the picker").picker;
+    let rows: Vec<(&str, Option<&str>, &str)> = pick.rows.iter().map(|r| (r.label.as_str(), r.mark.as_deref(), r.aside.as_str())).collect();
+    assert_eq!(rows, [("USA", Some("main version"), ""), ("Europe", None, "On this device"), ("Japan · Rev 1", None, "")]);
+    let _ = app.view();
+
+    // A game with one build has nothing to choose.
+    app.pick = None;
+    let one = app.library.all_games().iter().find(|g| g.sibling_ids.is_empty()).unwrap().rom_id;
+    let _ = app.update(Message::OpenDetail(one));
+    assert!(!app.detail_actions().contains(&Action::MainVersion));
+}
+
+#[test]
+fn a_main_version_chosen_is_the_games_tile_everywhere_with_its_builds_and_its_history() {
+    let (mut app, game) = on_a_game_of_three_versions();
+    app.favourites.insert(game.rom_id);
+    app.downloads.adopt(vec![installed(game.rom_id, &game.title, 1 << 20)]);
+    let shown = app.library.all_games().len();
+    let version = crate::downloads::choice::versions(&game).remove(2);
+    assert_eq!(version.rom_id, 9_002);
+
+    // RomM names only the American build beside it: the European one is not lost for that.
+    let rom = rom_answer(9_002, "Zauberlaterne", "Zauberlaterne (Japan) (Rev 1)", &[(game.rom_id, "Lantern Legend (USA)")]);
+    let _ = app.update(Message::MainVersionSet { version, result: Ok(Some(rom)) });
+
+    assert_eq!(app.library.all_games().len(), shown, "one tile for another");
+    assert!(app.library.game(game.rom_id).is_none(), "the old build has no tile of its own");
+    let now = app.library.game(9_002).expect("the new tile").clone();
+    assert_eq!((now.title.as_str(), now.system_id.as_str()), ("Zauberlaterne", game.system_id.as_str()));
+    let mut builds: Vec<i64> = now.builds().collect();
+    builds.sort_unstable();
+    let mut before: Vec<i64> = game.builds().collect();
+    before.sort_unstable();
+    assert_eq!(builds, before);
+    assert_eq!(now.file_stems.len(), 3, "each still found by its save's name");
+    assert_eq!(now.last_played, game.last_played, "played as any build of it");
+
+    // The page is still the game's, its grid's cursor on it, and what is here still plays.
+    assert!(matches!(&app.screen, Screen::Browsing(Route::Detail { rom_id: 9_002, .. })), "{}", app.screen_name());
+    assert_eq!(app.game_state(9_002), crate::downloads::SyncState::Installed);
+    assert!(app.shelves.iter().any(|s| s.id == "installed" && s.games.iter().any(|g| g.rom_id == 9_002)));
+    assert!(app.banner.as_deref().unwrap().starts_with("Japan · Rev 1 is the main version"), "{:?}", app.banner);
+    let view = app.scope_view(&Scope::System(game.system_id.clone())).0;
+    let at = view.position_of(9_002);
+    assert_eq!(at, Some(app.browse_focus.index()));
+
+    // Its system is read again, whatever its count says — by this start or the next.
+    assert!(!app.system_counts.contains_key(&game.system_id));
+    let _ = app.view();
+}
+
+#[test]
+fn a_main_version_chosen_has_the_games_like_it_asked_for_again() {
+    // How much is set going, when the games like the new tile are known already or not.
+    let asked = |known: bool| {
+        let (mut app, game) = on_a_game_of_three_versions();
+        if known {
+            app.similar.insert(9_001, Vec::new());
+        }
+        let version = crate::downloads::choice::versions(&game).remove(1);
+        let rom = rom_answer(9_001, "Lantern Legend", "Lantern Legend (Europe)", &[(game.rom_id, "Lantern Legend (USA)")]);
+        app.update(Message::MainVersionSet { version, result: Ok(Some(rom)) }).units()
+    };
+    assert_eq!(asked(false), asked(true) + 1, "they are kept by the tile, so the page would lose its row of them");
+}
+
+#[test]
+fn a_library_read_from_before_a_main_version_was_chosen_does_not_bring_the_old_one_back() {
+    let (mut app, game) = on_a_game_of_three_versions();
+    let loaded = |app: &App, version_edits: u64, library: &Library| {
+        Message::LibraryProgress(Progress::Loaded(Arc::new(Loaded {
+            library: library.clone(),
+            collections: Vec::new(),
+            counts: app.library.systems.iter().map(|s| (s.id.clone(), 10)).collect(),
+            read_at: None,
+            version_edits,
+        })))
+    };
+    let (before, began) = (Library::clone(&app.library), app.version_edits);
+    let version = crate::downloads::choice::versions(&game).remove(1);
+    let rom = rom_answer(9_001, "Lantern Legend", "Lantern Legend (Europe)", &[(game.rom_id, "Lantern Legend (USA)"), (9_002, "Zauberlaterne (Japan) (Rev 1)")]);
+    let _ = app.update(Message::MainVersionSet { version, result: Ok(Some(rom)) });
+
+    let _ = app.update(loaded(&app, began, &before));
+    assert!(app.library.game(9_001).is_some(), "the sync that was already running is not taken");
+    assert!(!app.system_counts.contains_key(&game.system_id), "nor its counts");
+
+    // One begun after it is — here one where the choice was made anew in RomM's web app since.
+    let _ = app.update(loaded(&app, app.version_edits, &before));
+    assert!(app.library.game(game.rom_id).is_some());
+    assert!(matches!(&app.screen, Screen::Browsing(Route::Detail { rom_id, .. }) if *rom_id == game.rom_id), "and the page goes with it");
+}
+
+#[test]
+fn a_main_version_romm_refuses_leaves_the_game_as_it_was() {
+    let (mut app, game) = on_a_game_of_three_versions();
+    let versions = crate::downloads::choice::versions(&game);
+    let _ = app.update(Message::MainVersionSet { version: versions[1].clone(), result: Err("Could not reach the server (timed out).".into()) });
+    assert!(app.library.game(game.rom_id).is_some());
+    assert!(app.banner.as_deref().unwrap().contains("keeps its main version"), "{:?}", app.banner);
+    assert!(app.system_counts.contains_key(&game.system_id));
+
+    // Taken, but the rom could not be read after: said, and left to the library's own read.
+    let _ = app.update(Message::MainVersionSet { version: versions[1].clone(), result: Ok(None) });
+    assert!(app.library.game(game.rom_id).is_some());
+    assert!(!app.system_counts.contains_key(&game.system_id));
+    let _ = app.view();
+}
+
+#[test]
+fn a_hack_of_the_build_that_was_the_main_version_stays_with_the_game() {
+    use crate::ui::detail::Action;
+    let (mut app, game) = on_a_game_of_three_versions();
+    let mut hack = installed(HACK, &game.title, 1 << 20);
+    (hack.inside, hack.build) = (Some(game.rom_id), Some("Hack · Redux".into()));
+    app.downloads.finish(HACK, Ok(hack));
+    let actions = app.detail_actions();
+    assert!(actions.contains(&Action::Versions) && actions.contains(&Action::MainVersion), "{actions:?}");
+    // Main version is about RomM's builds, which a hack in a game's folder is not.
+    let _ = app.update(Message::DetailAction(Action::MainVersion));
+    assert_eq!(app.pick.take().expect("the picker").picker.rows.len(), 3);
+
+    let version = crate::downloads::choice::versions(&game).remove(1);
+    let rom = rom_answer(9_001, "Lantern Legend", "Lantern Legend (Europe)", &[(game.rom_id, "Lantern Legend (USA)")]);
+    let _ = app.update(Message::MainVersionSet { version, result: Ok(Some(rom)) });
+    assert_eq!(app.game_of(HACK).map(|g| g.rom_id), Some(9_001), "the hack is of the game under its new tile");
+    assert_eq!(app.game_state(9_001), crate::downloads::SyncState::Installed);
+    let _ = app.update(Message::DetailAction(Action::Download));
+    assert_eq!(app.playing, Some(HACK), "and Play starts it");
 }

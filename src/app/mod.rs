@@ -28,7 +28,7 @@ use crate::covers::{self, Cover, CoverMeta, Covers};
 use crate::downloads::{self, Downloads, QueueItem};
 use crate::focus::HomeFocus;
 use crate::library::{home_shelves, Game, Library, Shelf, System};
-use crate::romm::models::Collection;
+use crate::romm::models::{Collection, Suggestion};
 use crate::romm::{host_candidates, normalize_code, ApiError, RommClient, RomQuery, FETCH_PARALLELISM};
 use crate::systems;
 use crate::theme;
@@ -41,6 +41,7 @@ use crate::ui::tab_bar::{tab_bar, Tab};
 mod art;
 mod browse;
 mod detail;
+mod discover;
 mod dispatch;
 mod download;
 mod eden;
@@ -56,6 +57,7 @@ mod release;
 mod retrodeck;
 mod save_sync;
 mod settings;
+mod version;
 mod view;
 #[cfg(test)]
 mod tests;
@@ -129,6 +131,12 @@ pub enum Message {
     /// Open a collection's grid, by key. From a card on the Collections page or the Browse list.
     OpenCollection(String),
     OpenDetail(i64),
+    /// Open a game picked at random from what the page shows — see [`App::random_game`].
+    RandomGame,
+    /// RomM's picks for this user arrived, or could not.
+    ForYouLoaded(Result<Vec<Suggestion>, String>),
+    /// The games like the one of this id, by theirs, best first, or why RomM could not say.
+    SimilarLoaded(i64, Result<Vec<i64>, String>),
     /// Leave the current page for the one that opened it.
     Back,
     FilterSelected(crate::view_model::Filter),
@@ -188,6 +196,9 @@ pub enum Message {
     /// RomM's answer to a favourite being set or cleared: the favourites collection as it now is —
     /// or why not, in which case `ids` go back the way they were.
     FavouriteChanged { tile: i64, adding: bool, ids: Vec<i64>, result: Result<Collection, String> },
+    /// RomM's answer to a game's main version being chosen: the rom that now stands for it, None when
+    /// RomM took the choice but could not be asked for the rom after it — or why it did not.
+    MainVersionSet { version: downloads::choice::Version, result: Result<Option<Box<crate::romm::models::Rom>>, String> },
     Dismiss,
     SignOut,
 
@@ -406,6 +417,8 @@ pub struct Loaded {
     pub counts: HashMap<String, i64>,
     /// When this load began, for the next one's `updated_after` — see [`library`].
     pub read_at: Option<String>,
+    /// [`App::version_edits`] when this load began.
+    pub version_edits: u64,
 }
 
 enum Screen {
@@ -481,6 +494,13 @@ pub struct App {
     /// last said — for the spotlight. None until it has been asked, and for a user with no
     /// RetroAchievements account linked; a game missing from it has none earned.
     awarded: Option<HashMap<i64, usize>>,
+    /// What RomM would have this user play next, best first, as it last said: Home's *For you*. Empty
+    /// until it has, and with a RomM from before it made picks.
+    for_you: Vec<crate::library::Pick>,
+    /// The games RomM finds most like each game whose page has been opened, best first, by rom id.
+    similar: HashMap<i64, Vec<i64>>,
+    /// The game last picked at random, which the next pick is not.
+    last_random: Option<i64>,
     collections_focus: crate::collections::CollectionsFocus,
     /// The smart and generated collections as RomM last answered — None until the Collections tab
     /// first asks. The player's own arrive with the library, in [`App::collections`].
@@ -506,6 +526,9 @@ pub struct App {
     /// Favourites pressed or answered this session, so a list of collections asked for before the
     /// latest can tell it is behind them.
     favourite_edits: u64,
+    /// Main versions chosen this session, so a library asked for before the latest can tell it is
+    /// behind it.
+    version_edits: u64,
     /// The window's current logical width, which the grid geometry divides up.
     ///
     /// Tracked rather than assumed because the whole point of the derivation is that a wider
@@ -727,6 +750,9 @@ impl App {
             spotlight_text: Default::default(),
             hero_titles: Default::default(),
             awarded: None,
+            for_you: Vec::new(),
+            similar: HashMap::new(),
+            last_random: None,
             collections_focus: Default::default(),
             collection_sources: None,
             all_collections: Default::default(),
@@ -740,6 +766,7 @@ impl App {
             favourites: Default::default(),
             favouriting: Default::default(),
             favourite_edits: 0,
+            version_edits: 0,
             content_width: crate::grid::REFERENCE_CONTENT_W,
             content_height: crate::grid::REFERENCE_CONTENT_H,
             fullscreen: false,
@@ -904,9 +931,10 @@ impl App {
             let device = app.ensure_device();
             let detect = app.detect_games();
             let awarded = app.load_awarded();
+            let for_you = app.load_for_you(false);
             let installs = Task::done(Message::ClaimInstalls);
             let sweep = app.sweep_once();
-            return (app, Task::batch([measure, resume, Task::done(Message::SyncLibrary), device, detect, awarded, installs, sweep]));
+            return (app, Task::batch([measure, resume, Task::done(Message::SyncLibrary), device, detect, awarded, for_you, installs, sweep]));
         }
 
         (app, Task::batch([measure, resume, Task::done(Message::LoadLibrary)]))
@@ -1486,6 +1514,8 @@ enum Then {
     PlaythroughOf { builds: Vec<i64> },
     /// Put the extra chosen of the build `rom_id` on this device, or take it off when it is here.
     Extras { rom_id: i64, extras: Vec<Extra> },
+    /// Have the version chosen stand for its game.
+    MainVersion { versions: Vec<downloads::choice::Version> },
     /// Install RetroDECK into this installation, or set up the one here: the first row says yes.
     RetroDeck(Option<crate::retrodeck::Scope>),
     /// Stop RetroDECK's install: the first row says yes.

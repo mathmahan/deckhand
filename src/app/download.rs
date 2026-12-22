@@ -317,6 +317,7 @@ impl App {
             Action::Saves => self.update(Message::OpenSaves(rom_id)),
             Action::Versions => self.download_game(rom_id),
             Action::Extras => self.press_extras(rom_id),
+            Action::MainVersion => self.ask_main_version(rom_id),
             Action::Favourite => self.toggle_favourite(rom_id),
         }
     }

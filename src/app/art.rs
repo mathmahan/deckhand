@@ -71,6 +71,10 @@ impl App {
                             }
                         }
                     }
+                    // The covers of the games like it, at a shelf's size, so the two share one copy.
+                    for url in self.similar_games(*rom_id).into_iter().filter_map(|like| like.cover_url.as_deref()) {
+                        wanted.push((url.to_string(), covers::Target::tall(px(crate::ui::home::COVER_H)), covers::Kind::Art));
+                    }
                     // The badges only while the list showing them is open.
                     if self.achievements_open
                         && let Some(Ok(game)) = self.achievements.get(rom_id)

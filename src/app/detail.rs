@@ -1,5 +1,6 @@
 //! The game page's cursor past its row of actions: the screenshots, one of them open over the whole
-//! window, and the heading the achievements fold under — see [`crate::ui::detail`].
+//! window, the games like this one, and the heading the achievements fold under — see
+//! [`crate::ui::detail`].
 
 use super::*;
 use crate::ui::detail::{self, Zone};
@@ -26,7 +27,8 @@ impl App {
 
     /// The rows of the open page the cursor stops on, top to bottom.
     pub(super) fn detail_zones(&self) -> Vec<Zone> {
-        Zone::of(self.page_shots(), self.detail_game().map_or(0, |game| game.achievements))
+        let Some(game) = self.detail_game() else { return Zone::of(0, 0, 0) };
+        Zone::of(self.page_shots(), self.similar_games(game.rom_id).len(), game.achievements)
     }
 
     /// A step of the cursor on the game page. Left and Right walk the row it is on; Up and Down go
@@ -53,6 +55,12 @@ impl App {
                 let last = self.page_shots().saturating_sub(1);
                 let shot = self.detail_focus.shot.min(last);
                 self.detail_focus.shot = if direction == Direction::Left { shot.saturating_sub(1) } else { (shot + 1).min(last) };
+                self.scroll_cursor_into_view()
+            }
+            (Zone::Similar, Direction::Left | Direction::Right) => {
+                let last = self.page_similar().len().saturating_sub(1);
+                let at = self.detail_focus.similar.min(last);
+                self.detail_focus.similar = if direction == Direction::Left { at.saturating_sub(1) } else { (at + 1).min(last) };
                 self.scroll_cursor_into_view()
             }
             (Zone::Achievements, Direction::Left | Direction::Right) => Task::none(),
@@ -94,7 +102,26 @@ impl App {
         }
     }
 
-    /// Bring the row the cursor is on into view, and on the screenshots the one it is on.
+    /// The games like the one whose page is open.
+    fn page_similar(&self) -> Vec<&Game> {
+        self.detail_game().map(|game| self.similar_games(game.rom_id)).unwrap_or_default()
+    }
+
+    /// Back from a game opened out of `to`'s row of similar ones: the cursor on the card it was
+    /// opened from, so the next can be looked at, rather than at the top of a page already seen.
+    pub(super) fn back_to_similar(&mut self, left: i64, to: i64) -> Task<Message> {
+        self.detail_focus = Default::default();
+        self.detail_offset = 0.0;
+        let top = self.scroll_page_to_top();
+        let Some(at) = self.similar_games(to).iter().position(|game| game.rom_id == left) else { return top };
+        self.detail_focus.zone = Zone::Similar;
+        self.detail_focus.similar = at;
+        // The top first, then down to the row: the page being left has another game's height.
+        top.chain(self.scroll_cursor_into_view())
+    }
+
+    /// Bring the row the cursor is on into view, and on the screenshots and the similar games the one
+    /// it is on.
     pub(super) fn reveal_detail_cursor(&self) -> Task<Message> {
         let zone = self.detail_focus.zone;
         let page = reveal::reveal_part(detail::detail_id(), detail::part_id(zone), detail::REVEAL_MARGIN).map(Message::DetailScrolled);
@@ -104,12 +131,16 @@ impl App {
                 // With a peek of the next, so the row says it goes on.
                 Task::batch([page, reveal::reveal_across(detail::shots_strip_id(), left, right, 48.0).discard()])
             }
+            (Zone::Similar, Some(_)) => {
+                let (left, right) = detail::similar_span(&self.page_similar(), &self.covers, &self.library, self.detail_focus.similar);
+                Task::batch([page, reveal::reveal_across(detail::similar_strip_id(), left, right, 48.0).discard()])
+            }
             _ => page,
         }
     }
 
     /// Confirm on the game page: the action under the cursor, the screenshot opened over the
-    /// window, or the achievements opened or folded away.
+    /// window, the similar game opened on its own page, or the achievements opened or folded away.
     pub(super) fn activate_detail(&mut self) -> Task<Message> {
         match self.detail_focus.zone {
             Zone::Actions => {
@@ -120,6 +151,13 @@ impl App {
                 }
             }
             Zone::Shots => self.view_shot(self.detail_focus.shot),
+            Zone::Similar => {
+                let similar = self.page_similar();
+                match similar.get(self.detail_focus.similar.min(similar.len().saturating_sub(1))).map(|game| game.rom_id) {
+                    Some(rom_id) => self.update(Message::OpenDetail(rom_id)),
+                    None => Task::none(),
+                }
+            }
             Zone::Achievements => self.toggle_achievements(),
         }
     }
