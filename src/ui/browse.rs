@@ -392,7 +392,12 @@ fn spotlight<'a>(hero: &Hero<'a>, downloads: &crate::downloads::Downloads) -> El
         Space::new().height(Length::Fixed(8.0)),
         home::meta_line(game),
         Space::new().height(Length::Fixed(16.0)),
-        row![home::view_button(game), home::facts(game, &state, hero.earned)].spacing(24).align_y(Alignment::Center),
+        row![
+            row![home::view_button(game), home::random_button()].spacing(12),
+            home::facts(game, &state, hero.earned),
+        ]
+        .spacing(24)
+        .align_y(Alignment::Center),
     ];
     container(info)
         .width(Length::Fill)
@@ -435,7 +440,12 @@ fn chips_row<'a>(ctx: &BrowseContext<'a>) -> Element<'a, Message> {
         ));
     }
 
-    row![strip(filters), Space::new().width(Length::Fill), strip(sorts)]
+    // Without the spotlight, which holds it otherwise: a short window is a desktop's, and a mouse has
+    // no X to press.
+    let random = (ctx.hero.is_none() && !ctx.view.is_empty()).then(|| strip(row![chip("random".into(), false, false, Message::RandomGame)]));
+
+    row![strip(filters), random, Space::new().width(Length::Fill), strip(sorts)]
+        .spacing(12)
         .align_y(Alignment::Center)
         .height(Length::Fixed(CHIPS_H))
         // Lined up with the tiles on the left, and on the right with the rail's glass and the

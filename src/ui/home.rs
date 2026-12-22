@@ -131,6 +131,8 @@ pub struct HomeContext<'a> {
     pub hovered: Option<Cursor>,
     /// How many of the spotlit game's achievements this user has earned, when RomM said.
     pub earned: Option<usize>,
+    /// The game that had RomM pick the spotlit one, on the shelf of its picks.
+    pub because: Option<&'a str>,
     /// The spotlit game's name and description, cut to the lines the spotlight gives them — see
     /// [`clamp_lines`]. Measured by the app, which keeps the answer, rather than on every frame.
     pub title: String,
@@ -500,7 +502,7 @@ fn spotlight<'a>(ctx: &HomeContext<'a>, shelf: &'a Shelf, game: &'a Game) -> Ele
             .clip(true),
         );
     }
-    info = info.push(Space::new().height(Length::Fixed(24.0))).push(view_button(game));
+    info = info.push(Space::new().height(Length::Fixed(24.0))).push(row![view_button(game), random_button()].spacing(12));
     if !ctx.compact {
         info = info.push(Space::new().height(Length::Fixed(18.0))).push(facts(game, &state, ctx.earned));
     }
@@ -514,9 +516,15 @@ fn spotlight<'a>(ctx: &HomeContext<'a>, shelf: &'a Shelf, game: &'a Game) -> Ele
 }
 
 /// The shelf the game is on, as a filled tag, then its system and when it was last played — or,
-/// for one never played, when it arrived.
+/// for one never played, when it arrived. One RomM picked says what for instead.
 fn eyebrow<'a>(ctx: &HomeContext<'a>, shelf: &'a Shelf, game: &'a Game) -> Element<'a, Message> {
-    eyebrow_of(tag(shelf.title.to_uppercase(), true), Some(ctx.library.system_name(&game.system_id)), game, ctx.this_year)
+    let tag = tag(shelf.title.to_uppercase(), true);
+    let system = ctx.library.system_name(&game.system_id);
+    match ctx.because {
+        // A long name gives way to the line: what matters is which game it is, not all of its title.
+        Some(because) => eyebrow_line(tag, format!("{system}  ·  Because you played {}", truncate(because, 28))),
+        None => eyebrow_of(tag, Some(system), game, ctx.this_year),
+    }
 }
 
 /// A tag, then `system` — when there is one to name — and when the game was last played, or for one
@@ -527,8 +535,12 @@ pub fn eyebrow_of<'a>(tag: Element<'a, Message>, system: Option<&str>, game: &Ga
         (None, Some(added)) => crate::library::short_date(added, this_year).map(|d| format!("Added {d}")),
         (None, None) => None,
     };
-    let line = [system.map(str::to_string), when].into_iter().flatten().collect::<Vec<_>>().join("  ·  ").to_uppercase();
-    row![tag, text(line).size(13.0).font(theme::SEMIBOLD).color(alpha(theme::INK, 0.82))]
+    eyebrow_line(tag, [system.map(str::to_string), when].into_iter().flatten().collect::<Vec<_>>().join("  ·  "))
+}
+
+fn eyebrow_line<'a>(tag: Element<'a, Message>, words: String) -> Element<'a, Message> {
+    let line = text(words.to_uppercase()).size(13.0).font(theme::SEMIBOLD).wrapping(iced::widget::text::Wrapping::None);
+    row![tag, line.color(alpha(theme::INK, 0.82))]
         .spacing(12)
         .height(Length::Fixed(26.0))
         .align_y(Alignment::Center)
@@ -629,6 +641,18 @@ pub fn view_button<'a>(game: &'a Game) -> Element<'a, Message> {
         .padding([0.0, 22.0])
         .on_press(Message::OpenDetail(game.rom_id))
         .style(crate::ui::style::spotlight(true, false))
+        .into()
+}
+
+/// Beside View, a game picked at random from what the page shows. X on the pad presses it, wherever
+/// the cursor is.
+pub fn random_button<'a>() -> Element<'a, Message> {
+    let label = row![glyph("X", false), text("Random").size(16.0).font(theme::MEDIUM)].spacing(10).align_y(Alignment::Center);
+    button(container(label).height(Length::Fill).align_y(Alignment::Center))
+        .height(Length::Fixed(52.0))
+        .padding([0.0, 22.0])
+        .on_press(Message::RandomGame)
+        .style(crate::ui::style::spotlight(false, false))
         .into()
 }
 
@@ -943,7 +967,7 @@ pub fn hover_look(lit: f32, hovered: bool) -> (f32, Color) {
 /// The ground is the card's own surface, not the system's hue. The hue is a *marking* colour, and
 /// filling a whole card with it turns a shelf of unscraped games into a row of coloured blocks that
 /// out-shouts every real cover beside them.
-fn placeholder<'a>(game: &'a Game, system_label: &'a str, title_size: f32, lit: f32) -> Element<'a, Message> {
+pub fn placeholder<'a>(game: &'a Game, system_label: &'a str, title_size: f32, lit: f32) -> Element<'a, Message> {
     // An art-less card carries its whole identity in text, so it dims through its colours rather
     // than through an image opacity — the same brightness step, applied where the ink is.
     let title = mix(theme::TEXT_BODY, theme::TEXT_PRIMARY, lit);

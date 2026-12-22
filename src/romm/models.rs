@@ -237,6 +237,24 @@ impl RomSsMetadata {
     }
 }
 
+/// A game RomM suggests: one of its picks for this user, or one like another game. Only what this app
+/// reads of it — the rest of the game is in the library already.
+#[derive(Debug, Clone, Deserialize)]
+pub struct Suggestion {
+    pub rom: SuggestedRom,
+    /// The game of this user's that pulled the pick in. None for a pick made without one, which is
+    /// what someone who has played nothing yet gets, and always for a game like another.
+    #[serde(default)]
+    pub seed_rom_id: Option<i64>,
+    #[serde(default)]
+    pub seed_rom_name: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct SuggestedRom {
+    pub id: i64,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct Rom {
     pub id: i64,
