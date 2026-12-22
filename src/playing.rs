@@ -30,13 +30,13 @@
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Seek, Write};
-use std::ops::Deref;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::library::Stamp;
+use crate::locked::Locked;
 use crate::romm::models::PlaySession;
 
 /// How often a held marker is touched.
@@ -135,30 +135,6 @@ fn names(file: &File, path: &Path) -> bool {
     {
         let _ = file;
         path.exists()
-    }
-}
-
-/// A marker's file, locked by this process until this is dropped.
-///
-/// Unlocked outright then, because closing the file is not enough. A lock lasts as long as any copy
-/// of the open file, and a process being started has a copy of every one this process has open until
-/// it execs — a few milliseconds in which a marker let go would still look held. [`left`] would pass
-/// over it, and if the game it is for is the one being launched, [`hold`] would then put a new marker
-/// over it, and the session it owed would be lost.
-#[derive(Debug)]
-struct Locked(File);
-
-impl Deref for Locked {
-    type Target = File;
-
-    fn deref(&self) -> &File {
-        &self.0
-    }
-}
-
-impl Drop for Locked {
-    fn drop(&mut self) {
-        let _ = self.0.unlock();
     }
 }
 
