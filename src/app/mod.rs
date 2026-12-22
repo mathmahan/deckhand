@@ -649,7 +649,7 @@ pub struct App {
     watch_folders: Option<(Vec<std::path::PathBuf>, std::time::Instant, WatchFingerprint)>,
     /// `watch.lock`, held while this is the Deckhand on the device that watches. None when another
     /// one does, or in fixture mode.
-    watch_lock: Option<std::fs::File>,
+    watch_lock: Option<crate::locked::Locked>,
     /// Each running download's worker, so *Cancel* can stop it.
     download_workers: HashMap<i64, iced::task::Handle>,
     /// Whether this device takes installs from RomM's web app — see [`installs`].

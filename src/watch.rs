@@ -18,6 +18,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime};
 
+use crate::locked::Locked;
+
 /// How often the folders are looked over.
 pub const EVERY: Duration = Duration::from_secs(4);
 const SETTLE: Duration = Duration::from_secs(3);
@@ -126,11 +128,11 @@ impl Watcher {
 
 /// Hold `watch.lock` in `store` for as long as the answer lives — None when another Deckhand here
 /// holds it already. A filesystem that cannot lock lets this one watch.
-pub fn claim(store: &Path) -> Option<std::fs::File> {
+pub fn claim(store: &Path) -> Option<Locked> {
     let _ = std::fs::create_dir_all(store);
     let file = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(store.join("watch.lock")).ok()?;
     match file.try_lock() {
-        Ok(()) | Err(std::fs::TryLockError::Error(_)) => Some(file),
+        Ok(()) | Err(std::fs::TryLockError::Error(_)) => Some(Locked(file)),
         Err(std::fs::TryLockError::WouldBlock) => None,
     }
 }
@@ -205,6 +207,9 @@ mod tests {
         assert!(seen.0.contains_key(&dir.join("saves/snes9x/Chrono.srm")));
 
         let first = claim(&dir).expect("the first takes it");
+        // What a process being started has of every file open here until it execs. It does not keep
+        // the lock once the first lets go.
+        let _copy = first.try_clone().unwrap();
         assert!(claim(&dir).is_none(), "the second does not");
         drop(first);
         assert!(claim(&dir).is_some(), "free again once the first is gone");

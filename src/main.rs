@@ -24,6 +24,7 @@ mod grid;
 mod hooks;
 mod launch;
 mod library;
+mod locked;
 mod memory;
 mod playing;
 mod processes;

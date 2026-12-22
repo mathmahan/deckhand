@@ -12,7 +12,8 @@
 //! - **It is held.** Whatever is timing the session keeps the file locked: the window and `deckhand
 //!   play` themselves, and for ES-DE `deckhand keep` ([`keep`]), which the game-start hook leaves
 //!   running in RetroDECK's sandbox. The kernel lets go of a lock when its process dies, however it
-//!   dies, so a marker nobody holds is a session nobody is timing any more.
+//!   dies, so a marker nobody holds is a session nobody is timing any more. A holder that lives on
+//!   unlocks it outright ([`Locked`]).
 //! - **It is touched.** Its holder sets its modified time every [`TICK`], and once more as the game
 //!   closes, so a session whose holder died ended then — not whenever its marker is found.
 //! - **It says it was kept.** A marker that was never held — a `pre` from a game's Steam launch
@@ -35,6 +36,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::library::Stamp;
+use crate::locked::Locked;
 use crate::romm::models::PlaySession;
 
 /// How often a held marker is touched.
@@ -143,7 +145,7 @@ fn names(file: &File, path: &Path) -> bool {
 /// A marker this process holds while its game runs — see [`hold`].
 #[derive(Debug)]
 pub struct Held {
-    file: File,
+    file: Locked,
     path: PathBuf,
     start: SystemTime,
 }
@@ -157,13 +159,13 @@ pub fn hold(store: &Path, rom_id: i64, game: Game, auto_load: Option<crate::laun
     fs::create_dir_all(dir).ok()?;
     // Locked before it has a name, so no other Deckhand ever sees it unheld.
     let staging = dir.join(format!(".{}.{}", std::process::id(), path.file_name()?.to_string_lossy()));
-    let mut file = OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&staging).ok()?;
-    match file.try_lock() {
-        Ok(()) | Err(fs::TryLockError::Error(_)) => {}
+    let file = OpenOptions::new().create(true).truncate(true).read(true).write(true).open(&staging).ok()?;
+    let file = match file.try_lock() {
+        Ok(()) | Err(fs::TryLockError::Error(_)) => Locked(file),
         Err(fs::TryLockError::WouldBlock) => return None,
-    }
+    };
     let start = SystemTime::now();
-    let written = file.write_all(&Note { start: secs(start), rom_id: Some(rom_id), kept: true, game: Some(game), sent: false, auto_load }.bytes());
+    let written = (&*file).write_all(&Note { start: secs(start), rom_id: Some(rom_id), kept: true, game: Some(game), sent: false, auto_load }.bytes());
     if written.and_then(|()| fs::rename(&staging, &path)).is_err() {
         let _ = fs::remove_file(&staging);
         return None;
@@ -280,14 +282,16 @@ pub fn owe(store: &Path, rom: &Path, taken: &Taken, rom_id: Option<i64>, game: O
 /// which takes the marker, and this notices within [`LOOK`].
 pub fn keep(store: &Path, rom: &Path) {
     let path = path(store, rom);
-    let Ok(mut file) = OpenOptions::new().read(true).write(true).open(&path) else { return };
+    let Ok(file) = OpenOptions::new().read(true).write(true).open(&path) else { return };
     if file.try_lock().is_err() {
         return;
     }
+    let file = Locked(file);
     let Some(mut note) = fs::read_to_string(&path).ok().and_then(|text| Note::read(&text)) else { return };
     note.kept = true;
     // Rewritten through the held file, so the lock stays on the file the path names.
-    if file.set_len(0).and_then(|()| file.rewind()).and_then(|()| file.write_all(&note.bytes())).is_err() {
+    let mut writer = &*file;
+    if writer.set_len(0).and_then(|()| writer.rewind()).and_then(|()| writer.write_all(&note.bytes())).is_err() {
         return;
     }
     let born = Instant::now();
@@ -306,7 +310,7 @@ pub fn keep(store: &Path, rom: &Path) {
 /// other Deckhand finishes it too. Dropped without [`Left::done`], it stays for the next time.
 #[derive(Debug)]
 pub struct Left {
-    file: File,
+    file: Locked,
     path: PathBuf,
     note: Note,
     end: SystemTime,
@@ -368,6 +372,7 @@ pub fn left(store: &Path) -> Vec<Left> {
         if file.try_lock().is_err() {
             continue;
         }
+        let file = Locked(file);
         let Some(note) = fs::read_to_string(&path).ok().and_then(|text| Note::read(&text)) else { continue };
         if !note.kept {
             continue;
@@ -394,20 +399,6 @@ mod tests {
 
         fn marker(&self) -> PathBuf {
             path(&self.0, Path::new(ROM))
-        }
-
-        /// [`left`], just after a holder let go. Another test spawning a process at that moment hands
-        /// the child a copy of the holder's file until it execs, and with it the lock: the app finds
-        /// such a marker on its next look, so this looks again for a moment before it gives up.
-        fn left_soon(&self) -> Vec<Left> {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                let found = left(&self.0);
-                if !found.is_empty() || Instant::now() >= deadline {
-                    return found;
-                }
-                std::thread::sleep(Duration::from_millis(20));
-            }
         }
 
         /// A marker as one left by a session that started `ago` and was last touched `quiet` ago.
@@ -448,17 +439,34 @@ mod tests {
         // Played ten minutes, then ended with Deckhand: last touched as it went.
         held.file.set_modified(held.start + Duration::from_secs(600)).unwrap();
         drop(held);
-        let found = store.left_soon();
+        let found = left(&store.0);
         assert_eq!(found.len(), 1);
         assert_eq!(found[0].game(), Some(&game()), "with what syncing its saves needs");
         assert_eq!(found[0].session().map(|p| p.duration_ms / 1000), Some(600));
         assert!(left(&store.0).is_empty(), "held while it is finished, so nothing else finishes it too");
 
         drop(found);
-        let found = store.left_soon();
+        let found = left(&store.0);
         assert_eq!(found.len(), 1, "not done, so it stays for the next time");
         found.into_iter().for_each(Left::done);
         assert!(!store.marker().exists());
+    }
+
+    /// A process being started has a copy of every file open here until it execs. A duplicate of the
+    /// marker's file is the same thing to its lock, without the race: it is let go all the same.
+    #[test]
+    fn a_marker_let_go_is_free_even_while_a_starting_process_has_a_copy_of_its_file() {
+        let store = Store::new("copied");
+        let held = hold(&store.0, 7, game(), None).unwrap();
+        let _copy = held.file.try_clone().unwrap();
+        assert!(left(&store.0).is_empty(), "held, copy or not");
+        drop(held);
+        let found = left(&store.0);
+        assert_eq!(found.len(), 1, "let go by the session that held it");
+
+        let _copy = found[0].file.try_clone().unwrap();
+        drop(found);
+        assert_eq!(left(&store.0).len(), 1, "and by a Deckhand that could not finish it");
     }
 
     #[test]
@@ -547,7 +555,7 @@ mod tests {
         let held = hold(&store.0, 7, game(), None).unwrap();
         held.file.set_modified(held.start + Duration::from_secs(600)).unwrap();
         held.sent();
-        let found = store.left_soon();
+        let found = left(&store.0);
         assert_eq!(found.len(), 1, "still owed, for its saves");
         assert_eq!((found[0].session(), found[0].game()), (None, Some(&game())));
         let touched = found[0].file.metadata().unwrap().modified().unwrap();
@@ -570,12 +578,13 @@ mod tests {
             let store = store.0.clone();
             std::thread::spawn(move || keep(&store, Path::new(ROM)))
         };
-        // Held, and rewritten to say so: the keeper takes the lock before it rewrites the note, so a
-        // look between the two finds the lock taken and the note as it was.
+        // Rewritten to say it is kept, and held. The note is looked at first: the keeper has the lock by
+        // the time it rewrites it. Trying the lock any sooner takes it for a moment, and a keeper that
+        // finds it held leaves.
         let deadline = Instant::now() + Duration::from_secs(5);
         let held = || OpenOptions::new().read(true).open(store.marker()).is_ok_and(|f| f.try_lock().is_err());
         let note = || fs::read_to_string(store.marker()).ok().and_then(|text| Note::read(&text));
-        while !(held() && note().is_some_and(|note| note.kept)) {
+        while !(note().is_some_and(|note| note.kept) && held()) {
             assert!(Instant::now() < deadline, "the keeper never took hold");
             std::thread::sleep(Duration::from_millis(20));
         }
