@@ -938,3 +938,47 @@ async fn a_version_never_played_here_is_not_given_the_games_save_by_a_sweep() {
     assert_eq!(report.pushed.len(), 1, "{report:?}");
     assert_eq!((server.channels(ROM_ID).len(), server.channels(HACK_FILE).len()), (1, 0), "{report:?}");
 }
+
+#[tokio::test]
+async fn with_the_book_of_places_unreadable_neither_a_hack_nor_its_game_is_taken_for_the_other() {
+    let server = FakeRomm::start().await;
+    let deck = Twins::new("twins-unreadable", &server);
+    deck.open(false).await;
+    deck.play(false, "the game, chapter 4").await;
+    deck.open(true).await;
+    deck.play(true, "the hack, chapter 1").await;
+    let held = (server.current_save(ROM_ID).unwrap(), server.current_save(HACK_FILE).unwrap());
+
+    // Played on without a sync, and then the book is cut short.
+    fs::write(deck.save(), "the hack, chapter 2").unwrap();
+    let book = deck.device.store().join("shared-places.json");
+    let whole = fs::read(&book).unwrap();
+    fs::write(&book, &whole[..whole.len() / 2]).unwrap();
+
+    // Whose save is here can't be told, so a sweep sends it up as nobody's and brings nothing over it.
+    let report = deck.sweep().await;
+    assert_eq!((server.current_save(ROM_ID).unwrap(), server.current_save(HACK_FILE).unwrap()), held, "{report:?}");
+    assert!(report.pushed.is_empty() && report.pulled.is_empty() && report.conflicts.is_empty(), "{report:?}");
+    assert_eq!(deck.progress().as_deref(), Some("the hack, chapter 2"));
+    assert_eq!(report.failed.len(), 2, "and the player is told, for each — {report:?}");
+
+    // Nor is the place handed over, and the book is left for what can still be got out of it.
+    let install = retroarch::read(&deck.device.root.join("ra/retroarch.cfg")).unwrap();
+    for hack in [false, true] {
+        let plan = deck.plan(hack);
+        let why = super::take_place(&deck.device.store(), Ok(&install), &plan.game(), plan.rom_id).await.unwrap_err();
+        assert!(why.contains("shared-places.json"), "{why}");
+    }
+    assert_eq!(deck.progress().as_deref(), Some("the hack, chapter 2"));
+    assert_eq!(fs::read(&book).unwrap(), &whole[..whole.len() / 2]);
+
+    // Readable again, each has its own as if nothing had been.
+    fs::write(&book, &whole).unwrap();
+    let report = deck.sweep().await;
+    assert_eq!((report.pushed.len(), report.failed.len()), (1, 0), "the hack's, as the hack's — {report:?}");
+    assert_eq!(server.current_save(ROM_ID).unwrap(), held.0);
+    deck.open(false).await;
+    assert_eq!(deck.progress().as_deref(), Some("the game, chapter 4"));
+    deck.open(true).await;
+    assert_eq!(deck.progress().as_deref(), Some("the hack, chapter 2"));
+}

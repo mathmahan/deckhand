@@ -447,6 +447,8 @@ pub async fn run(
     // left alone both ways, RomM not asked about them, and each a failure the player is told of.
     let mut held: Vec<(i64, String, standalone::HeldBack)> = Vec::new();
     let mut apart: Vec<(i64, String, String)> = Vec::new();
+    // Nor to be told whose they are, where what says so can't be read — a failure, unlike the rest.
+    let mut untold: Vec<(i64, String, String)> = Vec::new();
     for game in &games {
         if let Some(why) = held_back(game) {
             held.push((game.rom_id, game.title.clone(), why));
@@ -455,9 +457,14 @@ pub async fn run(
         let stamp = matcher.stamp(game.rom_id).or_else(|| game.stamp.clone());
         // Another version's saves are where this one's would be: not this one's to send, or to write
         // over.
-        if let Some(why) = away(store, Ok(install), &game.game(), game.rom_id) {
+        let left = match away(store, Ok(install), &game.game(), game.rom_id) {
+            Ok(None) => None,
+            Ok(Some(why)) => Some((&mut apart, why)),
+            Err(why) => Some((&mut untold, why)),
+        };
+        if let Some((list, why)) = left {
             threads.retain(|t| t.rom_id != game.rom_id);
-            apart.push((game.rom_id, game.title.clone(), why));
+            list.push((game.rom_id, game.title.clone(), why));
             continue;
         }
         // Through sigil, whatever runs it — see [`units`]. The engine before is what a game sigil
@@ -541,6 +548,9 @@ pub async fn run(
     for (rom_id, title, why) in apart.into_iter().filter(|_| changed.is_none()) {
         report.left(Some(rom_id), &title, false, why);
     }
+    for (rom_id, title, why) in untold.into_iter().filter(|_| changed.is_none()) {
+        report.fail(Some(rom_id), &title, false, &why);
+    }
     report.unmatched = unmatched;
     report.notes.extend(notes);
     report.notes.extend(keyless);
@@ -588,9 +598,11 @@ fn as_unit(game: &crate::playing::Game, rom_id: i64) -> units::Game<'_> {
     units::Game { rom_id, rom: &game.rom, system: &game.system, title: &game.title, stamp: game.stamp.as_ref() }
 }
 
-/// Why the saves where `game` keeps its own are not this build's now — see [`places::elsewhere`].
-pub fn away(store: &Path, install: Result<&Install, &str>, game: &crate::playing::Game, rom_id: i64) -> Option<String> {
-    places::elsewhere(store, as_unit(game, rom_id), runs_on(&game.system, &game.emulator)?, install)
+/// Why the saves where `game` keeps its own are not this build's now, or an error where that can't be
+/// told — see [`places::elsewhere`].
+pub fn away(store: &Path, install: Result<&Install, &str>, game: &crate::playing::Game, rom_id: i64) -> Result<Option<String>, String> {
+    let Some(runner) = runs_on(&game.system, &game.emulator) else { return Ok(None) };
+    places::elsewhere(store, as_unit(game, rom_id), runner, install)
 }
 
 /// Put `game`'s own saves where its emulator looks for them, where another version of it has its there
