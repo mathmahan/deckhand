@@ -22,7 +22,7 @@ use iced::{Alignment, Background, Border, Color, ContentFit, Element, Length, Pa
 use crate::app::Message;
 use crate::covers::Covers;
 use crate::downloads::{human_bytes, Downloads, SyncState};
-use crate::focus::DownloadsFocus;
+use crate::pages::focus::DownloadsFocus;
 use crate::library::Library;
 use crate::theme::{self, alpha, glass};
 use crate::ui::home::truncate;

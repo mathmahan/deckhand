@@ -71,7 +71,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_device_is_registered_once_and_again_only_when_romm_forgets_it() {
-        let (host, requests) = crate::stub_server::start_recording(vec![
+        let (host, requests) = crate::testing::stub_server::start_recording(vec![
             ("GET /api/devices", 200, r#"[{"id":"other"}]"#.into()),
             ("POST /api/devices", 201, r#"{"device_id":"d-1","name":"Deckhand","created_at":"x"}"#.into()),
         ])

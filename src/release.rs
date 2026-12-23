@@ -324,7 +324,7 @@ pub fn relaunch(appimage: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stub_server;
+    use crate::testing::stub_server;
 
     const NOTES: &str = "**New in 0.9.0: something**\n\nBody text.\n\nsha256 `D941905E616084021EACFBC530839E5CCF95ED6D34444509DFB367DF54FC985F`\n";
 

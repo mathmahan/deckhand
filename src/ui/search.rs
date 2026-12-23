@@ -17,7 +17,7 @@ use crate::app::Message;
 use crate::covers::Covers;
 use crate::downloads::{Downloads, SyncState};
 use crate::library::{Game, Library};
-use crate::search::{BACKSPACE, ROWS, SearchFocus};
+use crate::pages::search::{BACKSPACE, ROWS, SearchFocus};
 use crate::theme::{self, alpha, glass};
 use crate::ui::home::truncate;
 

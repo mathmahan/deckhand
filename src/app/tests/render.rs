@@ -2,7 +2,7 @@
 //! default. `DECKHAND_SNAPSHOTS=<dir> cargo test render_ -- --ignored` writes them there.
 
 use super::*;
-use crate::game_saves::{GameChannels, History, Level, SavesFocus};
+use crate::sync::game_saves::{GameChannels, History, Level, SavesFocus};
 use crate::romm::models::{Channel, Snapshot};
 
 /// One moment of a playthrough, as RomM describes it.
@@ -435,9 +435,9 @@ fn render_header_icons() {
 
 /// A backdrop as it is once its hand-off is over — a render is one frame, and the frame wanted
 /// is the one after the fade.
-fn settled(mut backdrop: crate::animation::Backdrop) -> crate::animation::Backdrop {
+fn settled(mut backdrop: crate::ui::animation::Backdrop) -> crate::ui::animation::Backdrop {
     let shown = backdrop.layers(std::time::Instant::now() + std::time::Duration::from_secs(60)).last().map(|(id, _)| id);
-    let mut fresh = crate::animation::Backdrop::default();
+    let mut fresh = crate::ui::animation::Backdrop::default();
     if let Some(id) = shown {
         fresh.show(id, std::time::Instant::now() - std::time::Duration::from_secs(60));
     }
@@ -517,7 +517,7 @@ fn render_detail_rows() {
         Achievement { title: "Collector".into(), description: Some("Find every hidden item".into()), points: Some(25), num_awarded: Some(1_204), ..Default::default() },
         Achievement { title: "No damage".into(), description: Some("Beat the last boss without a hit".into()), points: Some(50), num_awarded: Some(87), ..Default::default() },
     ];
-    app.achievements.insert(game.rom_id, Ok(Arc::new(crate::achievements::GameAchievements::new(list, None, None))));
+    app.achievements.insert(game.rom_id, Ok(Arc::new(crate::library::achievements::GameAchievements::new(list, None, None))));
     snapshot(&app, "detail-wide");
     let _ = app.update(Message::Nav(Direction::Down));
     let _ = app.update(Message::Nav(Direction::Right));
@@ -754,7 +754,7 @@ fn render_picks() {
         ] }] }
     }))
     .unwrap();
-    let game = crate::achievements::GameAchievements::new(list, Some(&user), Some(319));
+    let game = crate::library::achievements::GameAchievements::new(list, Some(&user), Some(319));
     let _ = app.update(Message::AchievementsLoaded(rom_id, Ok(Arc::new(game))));
     snapshot_sized(&app, "picks-detail", (1280.0, 1400.0));
 }
@@ -799,7 +799,7 @@ fn render_readme() {
     let Some(dir) = std::env::var_os("DECKHAND_SHOT_CACHE").map(std::path::PathBuf::from) else { return };
     let text = std::fs::read_to_string(dir.join("library.json")).expect("a cached library");
     let host = serde_json::from_str::<serde_json::Value>(&text).unwrap()["host"].as_str().unwrap().to_string();
-    let cached: crate::cache::Cached = serde_json::from_str(&text).expect("a cache this build reads");
+    let cached: crate::library::cache::Cached = serde_json::from_str(&text).expect("a cache this build reads");
     let mut app = paired_fixtures(1);
     // Only so asset paths resolve to the URLs the cache holds them under.
     app.settings.connection.as_mut().unwrap().host = host;
@@ -940,7 +940,7 @@ fn render_collections_favourites() {
 #[test]
 #[ignore = "writes PNGs; run explicitly"]
 fn render_pad_focus() {
-    use crate::gamepad::Pad;
+    use crate::input::gamepad::Pad;
     let mut app = paired_fixtures(30);
     // Covers drawn to the edge, as real ones are: the cursor's ring has to show over them.
     let mut games: Vec<Game> = app.library.all_games().to_vec();
@@ -975,7 +975,7 @@ fn render_pad_focus() {
         snapshot(&app, &format!("focus-{name}"));
         if tab == Tab::Browse {
             // Up to the grid's first row and on: the chips, on the one that is chosen.
-            while app.browse_focus.zone() != crate::focus::BrowseZone::Chips {
+            while app.browse_focus.zone() != crate::pages::focus::BrowseZone::Chips {
                 pad(&mut app, Pad::Nav(Direction::Up));
             }
             snapshot(&app, "focus-browse-chip");
@@ -1035,9 +1035,9 @@ fn render_settings_editing() {
     let _ = app.update(Message::TabSelected(Tab::Settings));
     let _ = app.update(Message::SettingsClicked(settings_row(SettingRow::Launcher)));
     let _ = app.update(Message::Picked(1));
-    let _ = app.update(Message::Pad(crate::gamepad::Pad::Nav(Direction::Up)));
-    let _ = app.update(Message::Pad(crate::gamepad::Pad::Nav(Direction::Up)));
-    let _ = app.update(Message::Pad(crate::gamepad::Pad::Confirm));
+    let _ = app.update(Message::Pad(crate::input::gamepad::Pad::Nav(Direction::Up)));
+    let _ = app.update(Message::Pad(crate::input::gamepad::Pad::Nav(Direction::Up)));
+    let _ = app.update(Message::Pad(crate::input::gamepad::Pad::Confirm));
     snapshot(&app, "entry-command");
     let _ = app.update(Message::EntryKey(crate::ui::entry::Key::Control(crate::ui::entry::Control::Symbols)));
     snapshot(&app, "entry-symbols");

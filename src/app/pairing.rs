@@ -31,7 +31,7 @@ impl App {
     /// The pad on the login screen: Up and Down walk it, A presses or types into what the cursor is
     /// on, B leaves a waiting QR code. None for anything else.
     pub(super) fn login_pad(&mut self, message: &Message) -> Option<Task<Message>> {
-        use crate::gamepad::Pad;
+        use crate::input::gamepad::Pad;
         use crate::ui::login::Row;
         let Screen::Login(state) = &mut self.screen else { return None };
         if state.connecting {

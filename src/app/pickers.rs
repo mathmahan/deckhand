@@ -36,7 +36,7 @@ impl App {
     /// The keys and buttons that walk and answer a waiting picker. None for anything else, which
     /// goes on as usual — a download's progress keeps arriving while the player decides.
     pub(super) fn answer_pick(&mut self, message: &Message) -> Option<Task<Message>> {
-        use crate::gamepad::Pad;
+        use crate::input::gamepad::Pad;
         let pending = self.pick.as_mut()?;
         let chosen = match message {
             Message::Nav(direction) | Message::Pad(Pad::Nav(direction)) => {
@@ -542,7 +542,7 @@ impl App {
     /// The keys and buttons that type into a waiting text entry — every key, while it is up: what
     /// they would do on the page beneath is not what they were pressed for.
     pub(super) fn answer_entry(&mut self, message: &Message) -> Option<Task<Message>> {
-        use crate::gamepad::Pad;
+        use crate::input::gamepad::Pad;
         use crate::ui::entry::{Control, Key};
         let entry = &mut self.entry.as_mut()?.entry;
         let control = match message {
@@ -562,7 +562,7 @@ impl App {
             Message::Pad(Pad::Search) => entry.press(Key::Control(Control::Shift)),
             Message::KeyChar(typed, true) if typed.eq_ignore_ascii_case("v") => Some(Control::Paste),
             Message::KeyChar(typed, false) => {
-                if typed.contains(crate::search::BACKSPACE) {
+                if typed.contains(crate::pages::search::BACKSPACE) {
                     entry.erase();
                 } else {
                     entry.type_str(typed);

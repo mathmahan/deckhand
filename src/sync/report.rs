@@ -34,7 +34,7 @@ pub struct Report {
     pub notes: Vec<String>,
     /// Every file on this device the run wrote or took away. What the window's watcher is told, so
     /// a sync's own writes are not read back as changes to sync again — and only those, leaving a
-    /// save a game wrote while the sync ran the news it is. See [`crate::watch::Watcher::wrote`].
+    /// save a game wrote while the sync ran the news it is. See [`crate::sync::watch::Watcher::wrote`].
     pub written: Vec<PathBuf>,
     /// What happened to each save and state, one entry each, in the order it happened — what the
     /// save sync page lists, game by game. The lists above say the same in a line each.

@@ -75,7 +75,7 @@ impl App {
 
     /// The Collections page's current kind's cards: its collections, or under favourites the games.
     pub(super) fn collection_cards(&self) -> Vec<crate::ui::collections::Card<'_>> {
-        use crate::collections::Kind;
+        use crate::pages::collections::Kind;
         use crate::ui::collections::Card;
         match self.all_collections.kinds().get(self.collections_focus.kind) {
             Some(Kind::Favourites) => self
@@ -123,7 +123,7 @@ impl App {
                 Some(Ok((smart, generated))) => (smart.as_slice(), generated.as_slice()),
                 _ => (&[][..], &[][..]),
             };
-            crate::collections::Collections::build(&self.library, &self.favourites, &self.collections, smart, generated)
+            crate::pages::collections::Collections::build(&self.library, &self.favourites, &self.collections, smart, generated)
         };
         self.all_collections = built;
         // The cursor stays on its kind, which moves along when favourites come or go ahead of it. A
@@ -139,11 +139,11 @@ impl App {
         }
     }
 
-    /// Ask RomM for the player's own collections again — see [`crate::collections::load_own`].
+    /// Ask RomM for the player's own collections again — see [`crate::pages::collections::load_own`].
     pub(super) fn refresh_own_collections(&self) -> Task<Message> {
         let Some(connection) = self.settings.connection.clone() else { return Task::none() };
         let (client, edits) = (self.client.clone(), self.favourite_edits);
-        Task::perform(crate::collections::load_own(client, connection), move |result| Message::OwnCollectionsLoaded { edits, result })
+        Task::perform(crate::pages::collections::load_own(client, connection), move |result| Message::OwnCollectionsLoaded { edits, result })
     }
 
     /// Ask RomM for its smart and generated collections, unless it has already answered. The
@@ -163,7 +163,7 @@ impl App {
         Task::perform(
             async move {
                 let host = connection.host.clone();
-                let sources = crate::collections::load(client, connection).await?;
+                let sources = crate::pages::collections::load(client, connection).await?;
                 // A megabyte of JSON on the reference server: written off the UI thread, and handed
                 // back once it is.
                 off_thread(move || {
@@ -191,7 +191,7 @@ impl App {
         builds.dedup_by_key(|(id, _)| *id);
         let client = self.client.clone();
         Task::perform(
-            async move { crate::game_saves::load(client, connection, Settings::config_dir(), builds).await },
+            async move { crate::sync::game_saves::load(client, connection, Settings::config_dir(), builds).await },
             move |result| Message::SavesLoaded(rom_id, result.map(Arc::new)),
         )
     }
@@ -205,7 +205,7 @@ impl App {
         let client = self.client.clone();
         let id = channel_id.clone();
         Task::perform(
-            async move { crate::game_saves::history(client, connection, id, before).await },
+            async move { crate::sync::game_saves::history(client, connection, id, before).await },
             move |result| Message::HistoryLoaded(channel_id, result.map(Arc::new)),
         )
     }
@@ -226,7 +226,7 @@ impl App {
                 let (detail, user) = futures::join!(client.fetch_rom_detail(&connection, rom_id), client.fetch_current_user(&connection));
                 let detail = detail.map_err(|e| e.to_string())?;
                 let list = detail.merged_ra_metadata.map(|ra| ra.achievements).unwrap_or_default();
-                Ok(Arc::new(crate::achievements::GameAchievements::new(list, user.ok().as_ref(), ra_id)))
+                Ok(Arc::new(crate::library::achievements::GameAchievements::new(list, user.ok().as_ref(), ra_id)))
             },
             move |result| Message::AchievementsLoaded(rom_id, result),
         )
@@ -475,7 +475,7 @@ impl App {
     /// A or Enter on a row of the Saves page. On a channel it opens that channel's history; on a
     /// snapshot it offers to put that moment back on this device.
     pub(super) fn press_save(&mut self, tile: i64) -> Task<Message> {
-        use crate::game_saves::Level;
+        use crate::sync::game_saves::Level;
         let Some(Ok(channels)) = self.game_saves.get(&tile) else { return Task::none() };
         if self.saves_focus.level == Level::Channels {
             let row = self.saves_focus.row(channels.channels.len());
@@ -716,7 +716,7 @@ impl App {
     /// X on a snapshot: pin it, or unpin one already pinned. A pin keeps a snapshot past its
     /// channel's retention, so it is how a moment worth coming back to is kept.
     pub(super) fn pin_snapshot(&mut self, tile: i64) -> Task<Message> {
-        use crate::game_saves::Level;
+        use crate::sync::game_saves::Level;
         let Some(connection) = self.settings.connection.clone() else {
             self.say("Not paired with a RomM server.".into());
             return Task::none();
@@ -780,7 +780,7 @@ impl App {
 
     /// How many rows the list the Saves page's cursor is in has.
     pub(super) fn saves_rows(&self, rom_id: i64) -> usize {
-        use crate::game_saves::Level;
+        use crate::sync::game_saves::Level;
         let Some(Ok(channels)) = self.game_saves.get(&rom_id) else { return 0 };
         match self.saves_focus.level {
             Level::Channels => channels.channels.len(),
@@ -796,7 +796,7 @@ impl App {
     /// RomM said there is one. A full page means there may be more behind it, so this is how a
     /// playthrough longer than one page is read — nothing asks for it until it is wanted.
     pub(super) fn more_history(&mut self, rom_id: i64) -> Task<Message> {
-        use crate::game_saves::Level;
+        use crate::sync::game_saves::Level;
         if self.saves_focus.level != Level::History {
             return Task::none();
         }
@@ -841,7 +841,7 @@ impl App {
     pub(super) fn read_hooks(&mut self) -> Task<Message> {
         self.hooks = None;
         Task::perform(
-            async { off_thread(crate::hooks::status).await.unwrap_or_default() },
+            async { off_thread(crate::launch::hooks::status).await.unwrap_or_default() },
             Message::HooksRead,
         )
     }
@@ -1045,7 +1045,7 @@ impl App {
                             .map(|install| install.with_content_dirs(crate::downloads::content_dirs(&store)).watched())
                             .unwrap_or_default()
                     });
-                    let seen = crate::watch::snapshot(known.as_deref().or(found.as_deref()).unwrap_or_default());
+                    let seen = crate::sync::watch::snapshot(known.as_deref().or(found.as_deref()).unwrap_or_default());
                     (found.map(|folders| (folders, fingerprint)), seen)
                 })
                 .await

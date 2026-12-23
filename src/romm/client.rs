@@ -1530,7 +1530,7 @@ mod tests {
 
     #[tokio::test]
     async fn played_roms_are_read_page_by_page_to_the_last() {
-        let (host, requests) = crate::stub_server::start_recording(vec![
+        let (host, requests) = crate::testing::stub_server::start_recording(vec![
             ("GET /api/roms?limit=250&offset=0&", 200, played_page(0..250, true, 260)),
             ("GET /api/roms?limit=250&offset=250&", 200, played_page(250..260, true, 260)),
         ])
@@ -1550,7 +1550,7 @@ mod tests {
             { "rom": { "id": 9 }, "score": 0.0, "reasons": [{ "facet": "top_rated", "value": "" }], "seed_rom_id": null, "seed_rom_name": null },
         ]);
         let similar = serde_json::json!([{ "rom": { "id": 7 }, "score": 0.5, "reasons": [] }]);
-        let (host, requests) = crate::stub_server::start_recording(vec![
+        let (host, requests) = crate::testing::stub_server::start_recording(vec![
             ("GET /api/recommendations", 200, picks.to_string()),
             ("GET /api/roms/5/similar", 200, similar.to_string()),
         ])
@@ -1577,7 +1577,7 @@ mod tests {
             "items": [rom(1, 4, "2026-10-12T09:30:00+00:00"), rom(2, 7, "2026-10-12T09:10:00.5+00:00"), rom(3, 9, "2026-10-01T00:00:00+00:00")],
             "total": 3000
         });
-        let (host, requests) = crate::stub_server::start_recording(vec![("GET /api/roms?", 200, page.to_string())]).await;
+        let (host, requests) = crate::testing::stub_server::start_recording(vec![("GET /api/roms?", 200, page.to_string())]).await;
         let conn = Connection { host, token: "t".into(), insecure: false, token_id: None, token_name: None, device_id: None };
         let changed = RommClient::new().unwrap().changed_platforms(&conn, "2026-10-12T09:00:00Z").await.unwrap();
         assert_eq!(changed, HashSet::from([4, 7]));
@@ -1588,7 +1588,7 @@ mod tests {
 
     #[tokio::test]
     async fn installs_are_claimed_and_answered_as_this_device() {
-        let (host, requests) = crate::stub_server::start_recording(vec![
+        let (host, requests) = crate::testing::stub_server::start_recording(vec![
             ("POST /api/devices/deck-1/installs/claim", 200, r#"[{"id":"r1","user_id":1,"device_id":"deck-1","rom_id":42,"file_ids":[7],"status":"taken"}]"#.into()),
             ("PUT /api/devices/deck-1/installs/r1", 200, "{}".into()),
             ("PUT /api/devices/deck-1", 200, "{}".into()),
@@ -1612,7 +1612,7 @@ mod tests {
         for rom in first["items"].as_array_mut().unwrap().iter_mut().skip(77) {
             rom["rom_user"]["last_played"] = serde_json::Value::Null;
         }
-        let (host, requests) = crate::stub_server::start_recording(vec![("GET /api/roms?", 200, first.to_string())]).await;
+        let (host, requests) = crate::testing::stub_server::start_recording(vec![("GET /api/roms?", 200, first.to_string())]).await;
         let conn = Connection { host, token: "t".into(), insecure: false, token_id: None, token_name: None, device_id: None };
         let played = RommClient::new().unwrap().fetch_played(&conn).await.unwrap();
         assert_eq!(played.len(), 77);

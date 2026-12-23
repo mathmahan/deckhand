@@ -484,7 +484,7 @@ mod tests {
 
     #[test]
     fn a_card_per_game_the_failed_first_and_the_saves_in_sync_only_counted() {
-        let library = crate::fixtures::library(6);
+        let library = crate::library::fixtures::library(6);
         let ids: Vec<i64> = library.all_games().iter().map(|g| g.rom_id).collect();
         let events = vec![
             event(Some(ids[0]), "a.srm", Happened::Up),

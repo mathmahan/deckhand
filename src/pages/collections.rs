@@ -14,9 +14,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::direction::Direction;
+use crate::input::Direction;
 use crate::config::Connection;
-use crate::focus::{CARD_COLS, CardFocus};
+use crate::pages::focus::{CARD_COLS, CardFocus};
 use crate::library::{Game, Library};
 use crate::romm::RommClient;
 use crate::romm::models::{Collection, VirtualCollection};
@@ -251,7 +251,7 @@ mod tests {
     use super::*;
 
     fn library() -> Library {
-        crate::fixtures::library(12)
+        crate::library::fixtures::library(12)
     }
 
     fn collection(id: i64, name: &str, rom_ids: Vec<i64>, favourite: bool) -> Collection {

@@ -14,7 +14,7 @@ fn the_library_spotlight_follows_the_grid_cursor_and_makes_way_in_a_short_window
     let _ = app.view();
 
     // Up on the chips, it stays on the game the grid's cursor rests on.
-    while app.browse_focus.zone() != crate::focus::BrowseZone::Chips {
+    while app.browse_focus.zone() != crate::pages::focus::BrowseZone::Chips {
         let _ = app.update(Message::Nav(Direction::Up));
     }
     assert_eq!(app.spotlit_id(), Some(grid[1]));
@@ -36,7 +36,7 @@ fn an_empty_library_still_builds_home_rather_than_dividing_by_nothing() {
         let _ = app.update(Message::Nav(direction));
     }
     let _ = app.update(Message::Activate);
-    let _ = app.update(Message::Pad(crate::gamepad::Pad::Erase));
+    let _ = app.update(Message::Pad(crate::input::gamepad::Pad::Erase));
     let _ = app.view();
 }
 
@@ -106,7 +106,7 @@ fn a_spotlight_picture_still_on_its_way_is_shown_when_it_lands() {
 
 #[test]
 fn confirm_on_a_card_opens_its_page_on_any_shelf_whether_or_not_the_game_is_here() {
-    use crate::gamepad::Pad;
+    use crate::input::gamepad::Pad;
     let (mut app, _) = App::new(Some(60));
     let opened = |app: &App, card: i64| matches!(&app.screen, Screen::Browsing(Route::Detail { rom_id, .. }) if *rom_id == card);
 

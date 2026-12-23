@@ -101,7 +101,7 @@ fn ours(store: &Path, files: &[&str]) -> Vec<i64> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::fake_romm::FakeRomm;
+    use crate::testing::fake_romm::FakeRomm;
     use crate::sync::index::Entry;
 
     fn store(name: &str) -> std::path::PathBuf {

@@ -75,7 +75,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_platforms_firmware_lands_in_the_bios_folder_once() {
-        let (host, requests) = crate::stub_server::start_recording(vec![
+        let (host, requests) = crate::testing::stub_server::start_recording(vec![
             ("GET /api/firmware?platform_id=7", 200, r#"[{"id":3,"file_name":"scph5501.bin","file_size_bytes":4}]"#.into()),
             ("GET /api/firmware/3/content/scph5501.bin", 200, "BIOS".into()),
         ])

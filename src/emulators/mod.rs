@@ -16,6 +16,7 @@ use crate::library::Stamp;
 
 mod command;
 mod es_de;
+pub mod retrodeck;
 
 pub use command::{Access, core_id, core_path, join_command, preset, split_command, with_access};
 pub use es_de::{RETRODECK, RetroDeck, retrodeck_roms};

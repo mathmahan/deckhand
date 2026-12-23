@@ -1,6 +1,6 @@
 //! A stand-in RomM for the save-sync tests — one that remembers, on a real socket.
 //!
-//! [`crate::stub_server`] answers each request with a canned reply, which tests one request at a
+//! [`crate::testing::stub_server`] answers each request with a canned reply, which tests one request at a
 //! time. A sync is a run of them instead: the device reads a game's playthroughs, weighs what it
 //! holds against the newest moment, and pushes or pulls. What the server answers depends on what
 //! came before — which snapshots exist, which of them each device holds, what another device did in

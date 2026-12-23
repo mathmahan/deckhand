@@ -1,4 +1,4 @@
-//! The save sync end to end: devices playing and syncing against [`crate::fake_romm`], a RomM that
+//! The save sync end to end: devices playing and syncing against [`crate::testing::fake_romm`], a RomM that
 //! keeps state and decides the way RomM 5.5 was seen to.
 //!
 //! Each test is a story told in launches — a Deck and a PC, progress made on one and taken up on the
@@ -17,7 +17,7 @@ use std::time::{Duration, SystemTime};
 use super::threads::{Place, Thread};
 use super::{Choice, Conflict, Report, Resolver, retroarch, sync_rom, with_resolver};
 use crate::config::Connection;
-use crate::fake_romm::FakeRomm;
+use crate::testing::fake_romm::FakeRomm;
 use crate::romm::RommClient;
 use crate::romm::models::ChannelKey;
 

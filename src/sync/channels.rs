@@ -1670,11 +1670,11 @@ impl Engine<'_> {
     /// Whether `packed` is the save of a moment this channel already holds — this device is behind
     /// the playthrough rather than off on a line of its own.
     ///
-    /// One page of history, the newest [`crate::game_saves::HISTORY_PAGE`] moments. A copy older
+    /// One page of history, the newest [`crate::sync::game_saves::HISTORY_PAGE`] moments. A copy older
     /// than that is treated as a conflict, which errs towards asking rather than overwriting.
     /// Failing to read the history is read the same way, for the same reason.
     async fn is_behind(&mut self, channel_id: &str, packed: &super::units::Packed) -> bool {
-        let page = crate::game_saves::HISTORY_PAGE;
+        let page = crate::sync::game_saves::HISTORY_PAGE;
         match self.client.fetch_snapshots(self.conn, channel_id, page, None, None).await {
             Ok(history) => history.iter().filter_map(|snap| snap.save.as_ref()?.content_hash.as_deref()).any(|hash| packed.is(hash)),
             Err(e) => {

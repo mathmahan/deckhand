@@ -2,12 +2,17 @@
 //!
 //! Systems in rail order, games grouped per system and pre-sorted by [`Game::sort_title`].
 
+pub mod achievements;
+pub mod cache;
+pub mod fixtures;
+pub mod systems;
+
 use std::collections::HashMap;
 
 use serde::{Deserialize, Serialize};
 
 use crate::romm::models::{Collection, Rom};
-use crate::systems::SystemConfig;
+use crate::library::systems::SystemConfig;
 
 /// A system (platform) in the library. [`System::cover_ratio`] is the width/height of that system's
 /// physical box art — a PSP box is 0.58 where a SNES one is 1.37, and a shelf of mixed systems only
@@ -62,7 +67,7 @@ pub struct Game {
     /// Kept because play history lives on whichever rom was actually launched, so a game played
     /// through a sibling has to surface as recent on the tile that represents it. `from_rom`
     /// resolves that at fetch time; a game read back from the cache has no rom to consult, and
-    /// [`crate::cache`] re-stamps it against a fresh played map using exactly this list.
+    /// [`crate::library::cache`] re-stamps it against a fresh played map using exactly this list.
     #[serde(default)]
     pub sibling_ids: Vec<i64>,
     /// Every build under this tile as (rom id, file name without extension), this game's own
@@ -761,7 +766,7 @@ mod tests {
 
     #[test]
     fn a_game_is_found_by_its_rom_id_and_by_any_of_its_builds() {
-        let fixture = crate::fixtures::library(12);
+        let fixture = crate::library::fixtures::library(12);
         let mut games: Vec<Game> = fixture.all_games().to_vec();
         games[4].sibling_ids = vec![9001, 9002];
         let library = Library::new(fixture.systems, games.clone());
@@ -775,7 +780,7 @@ mod tests {
 
     #[test]
     fn home_has_now_playing_and_backlog_shelves_and_finished_games_further_down() {
-        let mut library = crate::fixtures::library(12);
+        let mut library = crate::library::fixtures::library(12);
         let mut games: Vec<Game> = library.all_games().to_vec();
         games[1].now_playing = true;
         games[2].backlogged = true;
@@ -795,7 +800,7 @@ mod tests {
 
     #[test]
     fn how_long_to_beat_reads_in_minutes_then_half_hours() {
-        let game = |secs: Option<u64>| Game { beat_secs: secs, ..crate::fixtures::library(1).all_games()[0].clone() };
+        let game = |secs: Option<u64>| Game { beat_secs: secs, ..crate::library::fixtures::library(1).all_games()[0].clone() };
         assert_eq!(game(None).beat_label(), "N/A");
         assert_eq!(game(Some(45 * 60 + 10)).beat_label(), "45 min");
         assert_eq!(game(Some(36_688)).beat_label(), "10 h", "10.19 hours");

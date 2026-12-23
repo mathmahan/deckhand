@@ -1,14 +1,14 @@
 //! Offering Eden, for Switch games, to a device with no Switch emulator, and installing it — see
 //! [`crate::emulators::switch_emulator`]. RetroDECK has no Switch emulator and cannot start one, so a
 //! Switch game needs one of its own. Eden comes from Flathub, the way RetroDECK does
-//! ([`crate::retrodeck::install`]).
+//! ([`crate::emulators::retrodeck::install`]).
 //!
 //! It is offered when a Switch game cannot start for want of one, and in Settings ▸ Playing ▸
 //! Emulator for each system ▸ Switch. It is small next to RetroDECK, so its progress shows in the
 //! banner, and the game that asked for it starts once it is in.
 
 use super::*;
-use crate::retrodeck::{Progress, Scope, Stop};
+use crate::emulators::retrodeck::{Progress, Scope, Stop};
 
 /// About what Eden downloads from Flathub — its runtime aside, which RetroDECK's may already be.
 pub const EDEN_DOWNLOAD_BYTES: u64 = 12_400_000;
@@ -23,7 +23,7 @@ impl App {
         if !self.writes_settings {
             return self.update(Message::EdenLooked(play, Some(Scope::User)));
         }
-        Task::perform(off_thread(crate::retrodeck::scope), move |scope| Message::EdenLooked(play, scope.ok().flatten()))
+        Task::perform(off_thread(crate::emulators::retrodeck::scope), move |scope| Message::EdenLooked(play, scope.ok().flatten()))
     }
 
     /// The offer itself, where Flatpak can put Eden.
@@ -71,7 +71,7 @@ impl App {
                 let mut progress = output.clone();
                 let done = off_thread(move || {
                     // Dropped rather than waited for when the window is behind: only the latest counts.
-                    crate::retrodeck::install(crate::emulators::EDEN, scope, &crate::retrodeck::Cancel::default(), |p| {
+                    crate::emulators::retrodeck::install(crate::emulators::EDEN, scope, &crate::emulators::retrodeck::Cancel::default(), |p| {
                         let _ = progress.try_send(EdenEvent::Progress(p));
                     })
                 })

@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn x_opens_a_game_at_random_from_what_the_page_shows() {
-    use crate::gamepad::Pad;
+    use crate::input::gamepad::Pad;
     let mut app = paired_fixtures(60);
 
     // On Home, from the whole library — and never the same one twice running.
@@ -28,7 +28,7 @@ fn x_opens_a_game_at_random_from_what_the_page_shows() {
         assert_eq!(app.library.game(page_open(&app).unwrap()).unwrap().system_id, "snes");
         let _ = app.update(Message::Pad(Pad::Back));
     }
-    let _ = app.update(Message::FilterSelected(crate::view_model::Filter::Installed));
+    let _ = app.update(Message::FilterSelected(crate::pages::view_model::Filter::Installed));
     let _ = app.update(Message::Pad(Pad::Erase));
     assert_eq!(page_open(&app), None);
     app.downloads.finish(here.rom_id, Ok(installed(here.rom_id, &here.title, 1 << 20)));
@@ -42,7 +42,7 @@ fn x_opens_a_game_at_random_from_what_the_page_shows() {
 
 #[test]
 fn a_random_game_is_one_there_is_a_file_for_and_waits_for_a_question_on_screen() {
-    use crate::gamepad::Pad;
+    use crate::input::gamepad::Pad;
     let mut app = paired_fixtures(12);
     let mut games = app.library.all_games().to_vec();
     let (there, here) = (games[4].rom_id, games[7].rom_id);

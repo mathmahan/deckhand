@@ -2,7 +2,7 @@
 //!
 //! A port of the Kotlin app's `GameLauncher`, kept to its launch order:
 //!
-//! 1. **BIOS**, so a system that will not boot without one has it — see [`crate::bios`].
+//! 1. **BIOS**, so a system that will not boot without one has it — see [`crate::launch::bios`].
 //! 2. **The save comes down**, so progress made on another device is what the game opens.
 //! 3. **The game runs**, tracked rather than detached: waiting on it is what tells the app when to
 //!    come back, and when the save it wrote is ready to go up.
@@ -26,7 +26,7 @@
 //! a [`Stop`]: the game is asked to close where it runs, the way its own Quit would, and step 4
 //! follows once it has. Whatever ends Deckhand before step 4 is done — a second signal, a crash, a
 //! dead battery — leaves the game's marker, and the next Deckhand to start does step 4 for it
-//! ([`finish_left`]; see [`crate::playing`]).
+//! ([`finish_left`]; see [`crate::launch::playing`]).
 //!
 //! Step 2 alone is also what a download ends with ([`ready`]): a game's existing progress is laid out
 //! before its first launch, which is what makes "download it here, carry on from where I was" work
@@ -43,9 +43,13 @@ use crate::emulators::{Access, Emulator, Launcher, Plan, with_access};
 use crate::romm::RommClient;
 use crate::sync::{self, Report};
 
+pub mod bios;
+pub mod hooks;
+pub mod playing;
 mod process;
 mod resume;
 mod session;
+pub mod switch_firmware;
 
 pub use process::{Exit, Stop, run, stop_signals};
 pub use resume::AutoLoad;
@@ -79,7 +83,7 @@ pub async fn ready(ctx: &Context, plan: &Plan) -> Vec<String> {
     // A RetroArch without a BIOS folder, or a RomM with no firmware, is the common case and not news.
     let bios = sync::retroarch::bios_dir(ctx.retroarch_config.as_deref());
     if let (Some(platform_id), Ok(dir)) = (platform_id, &bios)
-        && let Ok(fetched) = crate::bios::sync(&ctx.client, conn, platform_id, dir).await
+        && let Ok(fetched) = crate::launch::bios::sync(&ctx.client, conn, platform_id, dir).await
         && !fetched.is_empty()
     {
         notes.push(BIOS_SYNCED.into());
@@ -87,12 +91,12 @@ pub async fn ready(ctx: &Context, plan: &Plan) -> Vec<String> {
     // A Switch emulator of its own takes RomM's keys and firmware into its own folders, from where
     // the BIOS sync put them — or a folder of Deckhand's, with no RetroArch to have one. Before the
     // save sync, which reads the keys to tell the game.
-    if let (Some(platform_id), Some(target)) = (platform_id, crate::switch_firmware::target(plan)) {
+    if let (Some(platform_id), Some(target)) = (platform_id, crate::launch::switch_firmware::target(plan)) {
         let source = match bios {
             Ok(dir) => dir,
             Err(_) => {
                 let own = ctx.store.join("firmware/switch");
-                let _ = crate::bios::sync(&ctx.client, conn, platform_id, &own).await;
+                let _ = crate::launch::bios::sync(&ctx.client, conn, platform_id, &own).await;
                 own
             }
         };
@@ -101,7 +105,7 @@ pub async fn ready(ctx: &Context, plan: &Plan) -> Vec<String> {
             // Unknown reads as running: a firmware waits for later rather than going in under an
             // emulator that has it open.
             let put = tokio::task::spawn_blocking(move || {
-                crate::switch_firmware::install(&target, &source, &firmware, &store, |name| crate::processes::running(name).unwrap_or(true))
+                crate::launch::switch_firmware::install(&target, &source, &firmware, &store, |name| crate::processes::running(name).unwrap_or(true))
             });
             notes.extend(put.await.unwrap_or_default());
         }
@@ -185,10 +189,10 @@ fn reported(result: Result<Report, String>, failed: &str) -> Synced {
 }
 
 /// Finish every game whose closing was never seen through — Deckhand ended along with it, or RomM
-/// was out of reach as it closed (see [`crate::playing`]): its saves synced, and its time played sent
+/// was out of reach as it closed (see [`crate::launch::playing`]): its saves synced, and its time played sent
 /// with them. One RomM still cannot take stays for the next time. Answers how many were finished.
 pub async fn finish_left(ctx: &Context) -> usize {
-    let left = crate::playing::left(&ctx.store);
+    let left = crate::launch::playing::left(&ctx.store);
     // RetroArch's own setting first, RomM or not: putting it back needs nothing else.
     for game in &left {
         if let Some(laid) = game.auto_load() {
@@ -437,9 +441,9 @@ pub async fn play(ctx: Context, settings: Settings, installed: Installed, stop: 
     }
     tell(Stage::Running);
     // On disk for as long as the game runs, so what its closing owes outlives this process — see
-    // `crate::playing`.
-    let held = crate::playing::hold(&ctx.store, plan.rom_id, plan.game(), laid.clone());
-    let start = held.as_ref().map_or_else(SystemTime::now, crate::playing::Held::start);
+    // `crate::launch::playing`.
+    let held = crate::launch::playing::hold(&ctx.store, plan.rom_id, plan.game(), laid.clone());
+    let start = held.as_ref().map_or_else(SystemTime::now, crate::launch::playing::Held::start);
     let pid = Arc::new(AtomicU32::new(0));
     let game = tokio::task::spawn_blocking({
         let pid = pid.clone();
@@ -547,7 +551,7 @@ mod tests {
         .unwrap();
         let save = root.join(format!("saves/snes/{GOLDEN}.srm"));
         // A RomM with the game's BIOS, and a playthrough another device has already played through.
-        let server = crate::fake_romm::FakeRomm::start().await;
+        let server = crate::testing::fake_romm::FakeRomm::start().await;
         server.name_rom(1, GOLDEN);
         server.firmware(7, "bios.bin", b"BIOS");
         server.played_elsewhere(1, b"from the other device");
@@ -679,7 +683,7 @@ mod tests {
         let laid = AutoLoad::lay(&ctx.store, &config, false).unwrap();
         let mut plan_game = Plan::new(&settings, &installed(&[&format!("{GAME}.sfc")])).game();
         plan_game.rom = root.join(format!("games/snes/{GAME}.sfc"));
-        drop(crate::playing::hold(&ctx.store, 1, plan_game, Some(laid)).unwrap());
+        drop(crate::launch::playing::hold(&ctx.store, 1, plan_game, Some(laid)).unwrap());
         sync::retroarch::set_setting(&config, sync::retroarch::AUTO_LOAD, "false").unwrap();
         assert_eq!(finish_left(&ctx).await, 0, "offline: the saves wait");
         assert_eq!(auto_load().as_deref(), Some("true"));
@@ -701,7 +705,7 @@ mod tests {
         fs::write(root.join("ra/retroarch.cfg"), format!("savefile_directory = \"{}/saves\"\n", root.display())).unwrap();
         let save = root.join(format!("saves/{HARBOUR}.srm"));
         let zephyr = serde_json::json!({ "id": 1, "fs_name_no_ext": "Zephyr (Japan)", "created_at": "2026-10-12T19:00:00+00:00" });
-        let (host, requests) = crate::stub_server::start_recording(vec![("GET /api/roms/1/simple", 200, zephyr.to_string())]).await;
+        let (host, requests) = crate::testing::stub_server::start_recording(vec![("GET /api/roms/1/simple", 200, zephyr.to_string())]).await;
 
         let settings = Settings {
             retroarch_config: Some(root.join("ra/retroarch.cfg")),
@@ -802,17 +806,17 @@ mod tests {
             store: root.join("store"),
         };
         // Ten minutes in, and Deckhand ended with the game: last touched as it went.
-        let held = crate::playing::hold(&root.join("store"), 1, game, None).unwrap();
+        let held = crate::launch::playing::hold(&root.join("store"), 1, game, None).unwrap();
         let end = held.start() + Duration::from_secs(600);
         drop(held);
         let marker = fs::read_dir(root.join("store/playing")).unwrap().next().unwrap().unwrap().path();
         fs::OpenOptions::new().write(true).open(&marker).unwrap().set_modified(end).unwrap();
 
-        let offline = crate::stub_server::start(vec![]).await;
+        let offline = crate::testing::stub_server::start(vec![]).await;
         assert_eq!(finish_left(&context(offline)).await, 0);
         assert!(marker.is_file(), "kept while RomM cannot take it");
 
-        let server = crate::fake_romm::FakeRomm::start().await;
+        let server = crate::testing::fake_romm::FakeRomm::start().await;
         assert_eq!(finish_left(&context(server.host.clone())).await, 1);
         assert!(!marker.exists());
         assert_eq!(server.current_save(1).as_deref(), Some(b"played here".as_slice()), "the save it wrote went up");

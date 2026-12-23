@@ -13,19 +13,19 @@ const HEARTBEAT: Duration = Duration::from_secs(HEARTBEAT_LASTS.as_secs() / 3);
 
 /// Await `game` while telling RomM, every [`HEARTBEAT`], that this device is playing `rom_id`, so its
 /// web app shows the game as being played here — and, once it ends, that it has stopped. `held`, the
-/// game's marker, is touched every [`crate::playing::TICK`] meanwhile, RomM or not.
+/// game's marker, is touched every [`crate::launch::playing::TICK`] meanwhile, RomM or not.
 ///
 /// Best effort, like every step around a game. A RomM that has no such thing (before 5.4), does not
 /// know this device or does not let it say so is not asked again this session; any other failure is
 /// one heartbeat missed, and the next goes as usual.
-pub(super) async fn while_playing<T>(ctx: &Context, rom_id: i64, held: Option<&crate::playing::Held>, game: impl Future<Output = T>) -> T {
+pub(super) async fn while_playing<T>(ctx: &Context, rom_id: i64, held: Option<&crate::launch::playing::Held>, game: impl Future<Output = T>) -> T {
     // Each of these runs until the game ends, so each ends in waiting forever. That wait is the
     // block's last word rather than something returned: `return` of a wait that never finishes is
     // dead code, and Rust 1.100 says so.
     let ticks = async {
         if let Some(held) = held {
             loop {
-                tokio::time::sleep(crate::playing::TICK).await;
+                tokio::time::sleep(crate::launch::playing::TICK).await;
                 held.touch();
             }
         }
@@ -101,7 +101,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_session_long_enough_to_be_play_is_posted_and_a_short_one_is_not() {
-        let (host, requests) = crate::stub_server::start_recording(vec![("POST /api/play-sessions", 200, "{}".into())]).await;
+        let (host, requests) = crate::testing::stub_server::start_recording(vec![("POST /api/play-sessions", 200, "{}".into())]).await;
         let ctx = Context {
             client: RommClient::new().unwrap(),
             connection: Some(Connection { host, token: "t".into(), insecure: false, token_id: None, token_name: None, device_id: None }),
@@ -124,7 +124,7 @@ mod tests {
         assert_eq!(requests.lock().unwrap().len(), 1);
 
         // RomM out of reach as the game closes: still owed, so its marker stays for the next time.
-        let refusing = crate::stub_server::start(vec![("POST /api/play-sessions", 503, "{}".into())]).await;
+        let refusing = crate::testing::stub_server::start(vec![("POST /api/play-sessions", 503, "{}".into())]).await;
         let ctx = Context { connection: ctx.connection.map(|c| Connection { host: refusing, ..c }), ..ctx };
         let (ended, owed) = record_session(&ctx, long, &mut notes).await;
         assert!(ended.is_some() && owed);
@@ -133,7 +133,7 @@ mod tests {
 
     #[tokio::test]
     async fn romm_hears_a_game_is_being_played_until_it_ends() {
-        let (host, requests) = crate::stub_server::start_recording(vec![
+        let (host, requests) = crate::testing::stub_server::start_recording(vec![
             ("POST /api/activity/heartbeat", 200, "{}".into()),
             ("DELETE /api/activity/heartbeat", 204, String::new()),
         ])
@@ -159,7 +159,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_romm_without_activity_is_not_asked_again_while_the_game_runs() {
-        let (host, requests) = crate::stub_server::start_recording(vec![]).await;
+        let (host, requests) = crate::testing::stub_server::start_recording(vec![]).await;
         let ctx = Context {
             client: RommClient::new().unwrap(),
             connection: Some(Connection { host, token: "t".into(), insecure: false, token_id: None, token_name: None, device_id: Some("d".into()) }),

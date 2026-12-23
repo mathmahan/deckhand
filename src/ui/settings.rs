@@ -217,9 +217,9 @@ impl Row {
                 nearest(theme::ui_scale::STEPS.iter().map(|s| (s - settings.ui_scale).abs())),
             )),
             Row::GridDensity => Some((
-                &crate::grid::density::LABELS,
+                &crate::pages::grid::density::LABELS,
                 nearest(
-                    crate::grid::density::STEPS
+                    crate::pages::grid::density::STEPS
                         .iter()
                         .map(|d| (d - settings.grid_density).abs() as f32),
                 ),
@@ -369,7 +369,7 @@ pub struct SettingsContext<'a> {
     /// How many of the downloaded games are in Steam's library, of how many — None without Steam.
     pub steam: Option<(usize, usize)>,
     /// Where ES-DE's hooks stand. None while it is being read.
-    pub hooks: Option<&'a crate::hooks::Status>,
+    pub hooks: Option<&'a crate::launch::hooks::Status>,
     /// Whether RetroArch keeps a picture with each save state. None while it is being read.
     pub state_pictures: Option<&'a Result<crate::sync::retroarch::StatePictures, String>>,
     /// The art caches' size on disk. None while it is being measured.

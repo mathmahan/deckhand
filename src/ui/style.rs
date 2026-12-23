@@ -96,7 +96,7 @@ pub fn spotlight(primary: bool, lit: bool) -> impl Fn(&Theme, Status) -> Style {
         let on = lit || hovered(status);
         let fill = match (primary, on) {
             (true, false) => theme::ACCENT_600,
-            (true, true) => crate::animation::mix(theme::ACCENT_600, theme::ACCENT, 0.3),
+            (true, true) => crate::ui::animation::mix(theme::ACCENT_600, theme::ACCENT, 0.3),
             (false, false) => theme::glass(0.08),
             (false, true) => theme::glass(0.16),
         };

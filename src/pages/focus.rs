@@ -270,7 +270,7 @@ mod tests {
 /// How many cards sit across a card page — the Collections page's.
 ///
 /// Fixed, not derived from a cover ratio — these are uniform chrome cards, not box art, so the
-/// per-system geometry in [`crate::grid`] does not apply to them.
+/// per-system geometry in [`crate::pages::grid`] does not apply to them.
 pub const CARD_COLS: usize = 5;
 
 /// A card page's cursor: a plain 2D walk over a uniform card grid.
@@ -302,8 +302,8 @@ impl CardFocus {
     }
 
     /// Move the cursor. Edges clamp — this page has nowhere to hand off to.
-    pub fn step(&mut self, direction: crate::direction::Direction, count: usize) -> bool {
-        use crate::direction::Direction::*;
+    pub fn step(&mut self, direction: crate::input::Direction, count: usize) -> bool {
+        use crate::input::Direction::*;
         if count == 0 {
             return false;
         }
@@ -364,7 +364,7 @@ pub enum BrowseZone {
 /// first tile to the system list, and Right at its last to the alphabet rail. That is the whole
 /// reason the two are separate types.
 ///
-/// The grid's rows are packed from tiles of their own widths ([`crate::grid::Packing`]), so they
+/// The grid's rows are packed from tiles of their own widths ([`crate::pages::grid::Packing`]), so they
 /// hold different numbers of tiles and a column number means nothing from one to the next. Up and
 /// Down steer by horizontal position instead — to the tile in the next row whose centre is nearest
 /// where the cursor was — and keep that position across a short row the way a column was kept.
@@ -407,7 +407,7 @@ impl BrowseFocus {
 
     /// Land on a game, wherever it sits in the current view — used when Browse is entered from a
     /// system card, and when a filter change moves the game you were on.
-    pub fn focus_index(&mut self, index: usize, packing: &crate::grid::Packing) {
+    pub fn focus_index(&mut self, index: usize, packing: &crate::pages::grid::Packing) {
         self.index = index;
         self.desired_x = packing.center(index);
         self.zone = BrowseZone::Grid;
@@ -430,13 +430,13 @@ impl BrowseFocus {
     /// Move the cursor over the grid as `packing` lays it out.
     pub fn step(
         &mut self,
-        direction: crate::direction::Direction,
-        packing: &crate::grid::Packing,
+        direction: crate::input::Direction,
+        packing: &crate::pages::grid::Packing,
         chip_count: usize,
         letter_count: usize,
         system_count: usize,
     ) -> bool {
-        use crate::direction::Direction::*;
+        use crate::input::Direction::*;
         let count = packing.len();
         let before = (self.zone, self.index, self.chip, self.letter, self.system);
         match self.zone {
@@ -570,7 +570,7 @@ impl DownloadsFocus {
 #[cfg(test)]
 mod page_cursor_tests {
     use super::*;
-    use crate::direction::Direction::*;
+    use crate::input::Direction::*;
 
     #[test]
     fn the_downloads_cursor_clamps_into_a_list_that_shrank_under_it() {
@@ -622,49 +622,49 @@ mod page_cursor_tests {
         let mut f = BrowseFocus::default();
         assert_eq!(f.zone(), BrowseZone::Grid);
 
-        f.step(Up, &crate::grid::Packing::columns(40, 5), 4, 26, 30);
+        f.step(Up, &crate::pages::grid::Packing::columns(40, 5), 4, 26, 30);
         assert_eq!(f.zone(), BrowseZone::Chips, "up from the first row reaches the chips");
-        assert!(!f.step(Up, &crate::grid::Packing::columns(40, 5), 4, 26, 30), "the chips are the top of the page");
+        assert!(!f.step(Up, &crate::pages::grid::Packing::columns(40, 5), 4, 26, 30), "the chips are the top of the page");
 
         // Back down and out to the right edge.
-        f.step(Down, &crate::grid::Packing::columns(40, 5), 4, 26, 30);
+        f.step(Down, &crate::pages::grid::Packing::columns(40, 5), 4, 26, 30);
         assert_eq!(f.zone(), BrowseZone::Grid);
         for _ in 0..4 {
-            f.step(Right, &crate::grid::Packing::columns(40, 5), 4, 26, 30);
+            f.step(Right, &crate::pages::grid::Packing::columns(40, 5), 4, 26, 30);
         }
         assert_eq!(f.index(), 4, "the last column of the row");
-        f.step(Right, &crate::grid::Packing::columns(40, 5), 4, 26, 30);
+        f.step(Right, &crate::pages::grid::Packing::columns(40, 5), 4, 26, 30);
         assert_eq!(f.zone(), BrowseZone::Rail, "right off the last column reaches the rail");
-        f.step(Left, &crate::grid::Packing::columns(40, 5), 4, 26, 30);
+        f.step(Left, &crate::pages::grid::Packing::columns(40, 5), 4, 26, 30);
         assert_eq!(f.zone(), BrowseZone::Grid, "and left comes back");
     }
 
     #[test]
     fn the_system_list_is_left_of_both_the_grid_and_the_chips() {
         let mut f = BrowseFocus { system: 7, ..Default::default() };
-        f.step(Right, &crate::grid::Packing::columns(40, 5), 4, 26, 30);
-        f.step(Left, &crate::grid::Packing::columns(40, 5), 4, 26, 30);
+        f.step(Right, &crate::pages::grid::Packing::columns(40, 5), 4, 26, 30);
+        f.step(Left, &crate::pages::grid::Packing::columns(40, 5), 4, 26, 30);
         assert_eq!(f.zone(), BrowseZone::Grid, "left inside a row is still a step along it");
-        f.step(Left, &crate::grid::Packing::columns(40, 5), 4, 26, 30);
+        f.step(Left, &crate::pages::grid::Packing::columns(40, 5), 4, 26, 30);
         assert_eq!(f.zone(), BrowseZone::SystemList, "left off the first column");
         assert_eq!(f.system, 7, "lands on the open system");
 
         // Up and Down walk the list and stop at its ends.
-        f.step(Down, &crate::grid::Packing::columns(40, 5), 4, 26, 30);
+        f.step(Down, &crate::pages::grid::Packing::columns(40, 5), 4, 26, 30);
         assert_eq!(f.system, 8);
         for _ in 0..40 {
-            f.step(Down, &crate::grid::Packing::columns(40, 5), 4, 26, 30);
+            f.step(Down, &crate::pages::grid::Packing::columns(40, 5), 4, 26, 30);
         }
         assert_eq!(f.system, 29);
 
         // From the chips too, but only off the first one.
         let mut f = BrowseFocus::default();
-        f.step(Up, &crate::grid::Packing::columns(40, 5), 4, 26, 30);
+        f.step(Up, &crate::pages::grid::Packing::columns(40, 5), 4, 26, 30);
         f.chip = 2;
-        f.step(Left, &crate::grid::Packing::columns(40, 5), 4, 26, 30);
+        f.step(Left, &crate::pages::grid::Packing::columns(40, 5), 4, 26, 30);
         assert_eq!((f.zone(), f.chip), (BrowseZone::Chips, 1));
-        f.step(Left, &crate::grid::Packing::columns(40, 5), 4, 26, 30);
-        f.step(Left, &crate::grid::Packing::columns(40, 5), 4, 26, 30);
+        f.step(Left, &crate::pages::grid::Packing::columns(40, 5), 4, 26, 30);
+        f.step(Left, &crate::pages::grid::Packing::columns(40, 5), 4, 26, 30);
         assert_eq!(f.zone(), BrowseZone::SystemList);
     }
 
@@ -673,21 +673,21 @@ mod page_cursor_tests {
         // 13 games over 5 columns: rows of 5, 5, 3.
         let mut f = BrowseFocus::default();
         for _ in 0..4 {
-            f.step(Right, &crate::grid::Packing::columns(13, 5), 4, 0, 30);
+            f.step(Right, &crate::pages::grid::Packing::columns(13, 5), 4, 0, 30);
         }
         assert_eq!(f.index(), 4);
-        f.step(Down, &crate::grid::Packing::columns(13, 5), 4, 0, 30);
+        f.step(Down, &crate::pages::grid::Packing::columns(13, 5), 4, 0, 30);
         assert_eq!(f.index(), 9);
-        f.step(Down, &crate::grid::Packing::columns(13, 5), 4, 0, 30);
+        f.step(Down, &crate::pages::grid::Packing::columns(13, 5), 4, 0, 30);
         assert_eq!(f.index(), 12, "clamped into the short row");
-        f.step(Up, &crate::grid::Packing::columns(13, 5), 4, 0, 30);
+        f.step(Up, &crate::pages::grid::Packing::columns(13, 5), 4, 0, 30);
         assert_eq!(f.index(), 9, "and back to the column left from");
     }
 
     #[test]
     fn a_filter_that_empties_the_grid_moves_the_cursor_off_it() {
         let mut f = BrowseFocus::default();
-        f.focus_index(30, &crate::grid::Packing::columns(40, 5));
+        f.focus_index(30, &crate::pages::grid::Packing::columns(40, 5));
         f.reconcile(0, 4, 0);
         assert_eq!(f.zone(), BrowseZone::Chips, "there is nothing in the grid to sit on");
         assert_eq!(f.index(), 0);
@@ -696,7 +696,7 @@ mod page_cursor_tests {
     #[test]
     fn a_filter_that_shrinks_the_grid_pulls_the_cursor_back_in() {
         let mut f = BrowseFocus::default();
-        f.focus_index(300, &crate::grid::Packing::columns(400, 5));
+        f.focus_index(300, &crate::pages::grid::Packing::columns(400, 5));
         f.reconcile(12, 4, 26);
         assert_eq!(f.index(), 11, "clamped onto the last surviving tile");
         assert_eq!(f.zone(), BrowseZone::Grid);
@@ -706,7 +706,7 @@ mod page_cursor_tests {
     fn the_rail_is_not_reachable_when_a_system_has_no_letters() {
         let mut f = BrowseFocus::default();
         for _ in 0..6 {
-            f.step(Right, &crate::grid::Packing::columns(40, 5), 4, 0, 30);
+            f.step(Right, &crate::pages::grid::Packing::columns(40, 5), 4, 0, 30);
         }
         assert_eq!(f.zone(), BrowseZone::Grid, "with no rail, the right edge just stops");
     }

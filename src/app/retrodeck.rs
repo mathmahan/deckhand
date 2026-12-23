@@ -1,12 +1,12 @@
 //! Offering RetroDECK to a device without it, and seeing the install through — see
-//! [`crate::retrodeck`].
+//! [`crate::emulators::retrodeck`].
 //!
 //! Only ever once paired: RetroDECK is how Deckhand plays what RomM holds, and without a RomM there
 //! is nothing to play. It is offered once a pairing has brought the library in, when a game cannot
 //! start for want of an emulator, and in Settings ▸ Playing ▸ Default emulator.
 
 use super::*;
-use crate::retrodeck::{Event, Look, Presence, Scope, Stop};
+use crate::emulators::retrodeck::{Event, Look, Presence, Scope, Stop};
 
 impl App {
     /// Find out where RetroDECK stands, then offer what there is to offer — `offering` says why it
@@ -20,7 +20,7 @@ impl App {
             let look = Look { presence: if self.retrodeck { Presence::Ready } else { Presence::Missing }, scope: None, free: None };
             return self.update(Message::RetroDeckLooked(offering, look));
         }
-        Task::perform(off_thread(crate::retrodeck::look), move |look| match look {
+        Task::perform(off_thread(crate::emulators::retrodeck::look), move |look| match look {
             Ok(look) => Message::RetroDeckLooked(offering, look),
             Err(_) => Message::RetroDeckLooked(offering, Look { presence: Presence::Missing, scope: None, free: None }),
         })
@@ -56,10 +56,10 @@ impl App {
             }
             (Presence::Missing, Some(scope)) => {
                 let room = match look.free {
-                    Some(free) if free < crate::retrodeck::NEEDED_BYTES => format!(
+                    Some(free) if free < crate::emulators::retrodeck::NEEDED_BYTES => format!(
                         " Only {} is free where it goes, and it needs about {}.",
                         downloads::human_bytes(free),
-                        downloads::human_bytes(crate::retrodeck::NEEDED_BYTES)
+                        downloads::human_bytes(crate::emulators::retrodeck::NEEDED_BYTES)
                     ),
                     _ => String::new(),
                 };
@@ -69,8 +69,8 @@ impl App {
                         "Deckhand starts your games through RetroDECK, which isn't on this device yet. It comes from \
                          Flathub: about {} to download and {} installed, plus its runtime if that isn't here.{room} \
                          Once it's in, it opens for its first-run setup.",
-                        downloads::human_bytes(crate::retrodeck::DOWNLOAD_BYTES),
-                        downloads::human_bytes(crate::retrodeck::INSTALLED_BYTES),
+                        downloads::human_bytes(crate::emulators::retrodeck::DOWNLOAD_BYTES),
+                        downloads::human_bytes(crate::emulators::retrodeck::INSTALLED_BYTES),
                     ),
                     Row {
                         label: "Install RetroDECK".into(),
@@ -97,7 +97,7 @@ impl App {
         if self.retrodeck_setup != RetroDeckSetup::Idle {
             return Task::none();
         }
-        let cancel = crate::retrodeck::Cancel::default();
+        let cancel = crate::emulators::retrodeck::Cancel::default();
         self.retrodeck_cancel = Some(cancel.clone());
         self.retrodeck_setup = RetroDeckSetup::Installing(None);
         self.say("Installing RetroDECK — Settings ▸ Playing ▸ Default emulator shows how far it has got.".into());
@@ -107,11 +107,11 @@ impl App {
                 let mut setting_up = output.clone();
                 let done = off_thread(move || {
                     // Dropped rather than waited for when the window is behind: only the latest counts.
-                    crate::retrodeck::install(crate::emulators::RETRODECK, scope, &cancel, |p| {
+                    crate::emulators::retrodeck::install(crate::emulators::RETRODECK, scope, &cancel, |p| {
                         let _ = progress.try_send(Event::Progress(p));
                     })?;
                     let _ = setting_up.try_send(Event::SettingUp);
-                    crate::retrodeck::set_up()
+                    crate::emulators::retrodeck::set_up()
                 })
                 .await
                 .unwrap_or_else(|why| Err(Stop::Failed(why)));
@@ -127,7 +127,7 @@ impl App {
             return Task::none();
         }
         let _ = self.update(Message::RetroDeckEvent(Event::SettingUp));
-        Task::perform(off_thread(crate::retrodeck::set_up), |done| {
+        Task::perform(off_thread(crate::emulators::retrodeck::set_up), |done| {
             Message::RetroDeckEvent(Event::Done(done.unwrap_or_else(|why| Err(Stop::Failed(why)))))
         })
     }

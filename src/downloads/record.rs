@@ -21,7 +21,7 @@ pub struct Installed {
     ///
     /// A rom id means nothing without it: RomM's ids are per-install, so a device paired to a
     /// second server would otherwise show *that* server's game 10 as on disk because the first
-    /// server's game 10 is. [`crate::cache`] keys the library the same way, for the same reason —
+    /// server's game 10 is. [`crate::library::cache`] keys the library the same way, for the same reason —
     /// the difference here is that nothing is dropped on a mismatch, because the files are real and
     /// the first server's records have to survive a visit to the second.
     #[serde(default)]
@@ -174,7 +174,7 @@ pub(super) const INSTALLED_FILE: &str = "installed.json";
 
 pub(super) const PENDING_FILE: &str = "downloads.json";
 
-/// Whether two stored server addresses are the same one. Trailing slash only, as [`crate::cache`]
+/// Whether two stored server addresses are the same one. Trailing slash only, as [`crate::library::cache`]
 /// compares them — both come from the same stored connection, not from user input.
 pub(super) fn same_host(a: &str, b: &str) -> bool {
     a.trim_end_matches('/') == b.trim_end_matches('/')

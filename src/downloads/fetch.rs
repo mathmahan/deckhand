@@ -387,7 +387,7 @@ mod round_trip {
     use super::*;
     use crate::downloads::{delete, shed};
     use std::collections::BTreeMap;
-    use crate::stub_server;
+    use crate::testing::stub_server;
 
     /// A download target in a temp directory of its own, removed when the test ends.
     struct Root(PathBuf);

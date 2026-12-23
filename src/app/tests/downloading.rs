@@ -53,7 +53,7 @@ fn a_finished_download_reaches_the_shelves_the_chips_and_the_filter() {
 
     // And the filter, which could only ever be empty before.
     let _ = app.update(Message::OpenSystem(game.system_id));
-    let _ = app.update(Message::FilterSelected(crate::view_model::Filter::Installed));
+    let _ = app.update(Message::FilterSelected(crate::pages::view_model::Filter::Installed));
     assert_eq!(app.scope_view(&system).0.len(), 1);
     let _ = app.view();
 }

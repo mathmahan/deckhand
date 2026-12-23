@@ -68,7 +68,7 @@ fn a_size_reported_under_an_old_scale_is_asked_again_rather_than_kept() {
 
 #[test]
 fn a_banner_goes_by_itself_once_it_has_been_up_long_enough() {
-    use crate::gamepad::Pad;
+    use crate::input::gamepad::Pad;
     use std::time::Instant;
     let (mut app, _) = App::new(Some(60));
     app.say("Something to read.".into());

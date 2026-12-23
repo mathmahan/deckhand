@@ -10,7 +10,7 @@ use iced::widget::{button, column, container, row, text, Space};
 use iced::{Alignment, Background, Border, Element, Length};
 
 use crate::app::Message;
-use crate::direction::Direction;
+use crate::input::Direction;
 use crate::theme::{self, glass};
 
 const LETTERS: [&str; 4] = ["1234567890", "qwertyuiop", "asdfghjkl-", "zxcvbnm_./"];

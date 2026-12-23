@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn the_pad_drives_the_app_except_while_a_game_has_it() {
-    use crate::gamepad::Pad;
+    use crate::input::gamepad::Pad;
     let mut app = paired_fixtures(12);
     let _ = app.update(Message::Pad(Pad::Start));
     assert!(matches!(app.screen, Screen::Browsing(Route::Settings)));
@@ -24,7 +24,7 @@ fn the_pad_drives_the_app_except_while_a_game_has_it() {
 
 #[test]
 fn the_system_list_opens_what_its_cursor_is_on_and_gives_back_the_grid_it_left() {
-    use crate::focus::BrowseZone;
+    use crate::pages::focus::BrowseZone;
     let (mut app, _) = App::new(Some(60));
     let _ = app.update(Message::TabSelected(Tab::Browse));
     let open = |app: &App| match &app.screen {
@@ -102,7 +102,7 @@ fn every_scroll_changes_the_background_by_less_than_a_display_can_show() {
 fn a_cursor_step_leaves_the_grid_to_the_layout_but_a_letter_still_goes_to_the_top() {
     let (mut app, _) = App::new(Some(60));
     let _ = app.update(Message::TabSelected(Tab::Browse));
-    assert_eq!(app.browse_focus.zone(), crate::focus::BrowseZone::Grid);
+    assert_eq!(app.browse_focus.zone(), crate::pages::focus::BrowseZone::Grid);
 
     // A step no longer pins its row to the top. Whether the page moves at all is measured
     // against the real viewport, which only the runtime has, so the mirror waits for that.
@@ -120,7 +120,7 @@ fn a_cursor_step_leaves_the_grid_to_the_layout_but_a_letter_still_goes_to_the_to
 
 #[test]
 fn every_destination_is_reached_with_the_shoulders_and_with_the_d_pad_alone() {
-    use crate::gamepad::Pad;
+    use crate::input::gamepad::Pad;
     let (mut app, _) = App::new(Some(60));
     let tab = |app: &App| match &app.screen {
         Screen::Browsing(route) => route.tab(),
@@ -171,7 +171,7 @@ fn every_destination_is_reached_with_the_shoulders_and_with_the_d_pad_alone() {
 
 #[test]
 fn up_from_anywhere_on_browse_reaches_the_bar_with_the_pointer_resting_on_a_tile() {
-    use crate::gamepad::Pad;
+    use crate::input::gamepad::Pad;
     // Random walks over Browse — the grid, the chips, the system list, the rail, filters, other
     // systems — each followed by Up until the bar. A pointer resting on the grid makes a tile
     // report it entering after every press, as the page is rebuilt under it; that once pulled
@@ -223,7 +223,7 @@ fn up_from_anywhere_on_browse_reaches_the_bar_with_the_pointer_resting_on_a_tile
 
 #[test]
 fn browse_follows_its_filter_the_favourites_and_a_play_without_rebuilding_every_frame() {
-    use crate::view_model::{Filter, Sort};
+    use crate::pages::view_model::{Filter, Sort};
     let (mut app, _) = App::new(Some(30));
     let id = app.library.systems[0].id.clone();
     let scope = Scope::System(id.clone());

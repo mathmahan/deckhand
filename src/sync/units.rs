@@ -564,7 +564,7 @@ mod tests {
     // ---- Moving a game onto sigil, against a RomM that keeps state --------------------------------
 
     use crate::config::Connection;
-    use crate::fake_romm::FakeRomm;
+    use crate::testing::fake_romm::FakeRomm;
     use crate::romm::RommClient;
     use crate::romm::models::ChannelKey;
 

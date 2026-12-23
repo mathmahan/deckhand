@@ -79,7 +79,7 @@ impl App {
 
     /// Asked to close by a signal. With no game running, the window goes. With one, the game is asked
     /// to close first, the way its own Quit would, and the window goes once its saves have gone up —
-    /// or been left in its marker for the next start (see `crate::playing`). Asked again meanwhile,
+    /// or been left in its marker for the next start (see `crate::launch::playing`). Asked again meanwhile,
     /// it goes at once: the marker has it.
     pub(super) fn stop_asked(&mut self) -> Task<Message> {
         match &self.stop {
