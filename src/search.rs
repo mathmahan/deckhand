@@ -15,7 +15,7 @@
 //! The page is an on-screen keyboard over a list of results, because a pad has no keys to type
 //! with. A real keyboard types straight into the query as well.
 
-use crate::app::Direction;
+use crate::direction::Direction;
 use crate::library::Library;
 #[cfg(test)]
 use crate::library::Game;

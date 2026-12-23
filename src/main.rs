@@ -13,6 +13,7 @@ mod cli;
 mod config;
 mod collections;
 mod covers;
+mod direction;
 mod downloads;
 mod fixtures;
 mod focus;

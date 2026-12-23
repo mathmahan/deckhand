@@ -20,7 +20,7 @@ use std::path::PathBuf;
 
 use iced::futures::StreamExt;
 
-use crate::app::Direction;
+use crate::direction::Direction;
 use crate::config::Connection;
 use crate::downloads::patched;
 use crate::romm::RommClient;
