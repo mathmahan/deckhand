@@ -363,7 +363,7 @@ pub fn this_year() -> i64 {
     let days = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |since| since.as_secs() / 86_400) as i64;
-    crate::sync::names::civil_from_days(days).0
+    crate::timestamps::civil_from_days(days).0
 }
 
 /// Resolve a possibly host-relative RomM path against the connected server.

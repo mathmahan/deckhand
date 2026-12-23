@@ -34,7 +34,8 @@ use std::time::SystemTime;
 
 use super::index::Entry;
 use super::retroarch::Install;
-use super::{Run, describe, file_name, md5_hex, names, write_atomic};
+use super::{Run, describe, file_name, md5_hex};
+use crate::files::write_atomic;
 use crate::romm::models::SaveAsset;
 
 /// The core a game runs under on this device: what names the slots it fills in a snapshot's bank.
@@ -222,7 +223,7 @@ pub(super) fn is_slot_of(name: &str, stem: &str) -> bool {
 /// id alone.
 fn same_version(agreed: &Entry, remote: &SaveAsset) -> bool {
     let second = |t: Option<&str>| {
-        let t = t.and_then(names::parse_timestamp)?;
+        let t = t.and_then(crate::timestamps::parse_timestamp)?;
         Some(t.duration_since(SystemTime::UNIX_EPOCH).map_or(0, |d| d.as_secs()))
     };
     agreed.save_id == remote.id
@@ -351,7 +352,7 @@ impl Run<'_> {
                     return;
                 }
                 let local_time = fs::metadata(&live).and_then(|m| m.modified()).ok();
-                let remote_time = remote.updated_at.as_deref().and_then(names::parse_timestamp);
+                let remote_time = remote.updated_at.as_deref().and_then(crate::timestamps::parse_timestamp);
                 if super::choose(&name, local_time, remote_time, bytes.len() as u64).await == super::Choice::Remote {
                     let Some(kept) = self.back_up(&live, &bytes, &name) else { return };
                     if self.write_state(&pair, rom_id, remote, &theirs, &name) {
@@ -431,7 +432,7 @@ impl Run<'_> {
             self.report.fail(Some(rom_id), name, true, e);
             return false;
         }
-        if let Some(time) = remote.updated_at.as_deref().and_then(names::parse_timestamp)
+        if let Some(time) = remote.updated_at.as_deref().and_then(crate::timestamps::parse_timestamp)
             && let Ok(file) = fs::File::options().write(true).open(&pair.key)
         {
             let _ = file.set_modified(time);

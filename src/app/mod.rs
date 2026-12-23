@@ -47,6 +47,7 @@ mod dispatch;
 mod download;
 mod eden;
 mod extras;
+mod folders;
 mod installs;
 mod library;
 mod navigation;
@@ -794,7 +795,7 @@ impl App {
             conflict: None,
             pick: None,
             entry: None,
-            retrodeck: fixtures.is_none() && crate::launch::RetroDeck::detect().is_some(),
+            retrodeck: fixtures.is_none() && crate::emulators::RetroDeck::detect().is_some(),
             retrodeck_setup: RetroDeckSetup::Idle,
             retrodeck_cancel: None,
             eden_install: None,
@@ -1480,7 +1481,7 @@ enum Then {
     /// Send downloads to the place chosen — or, past the last of them, walk to another folder.
     Location { places: Vec<downloads::storage::Location> },
     /// One folder of a walk through this device's folders: go on into the one chosen, or take it.
-    Browse { purpose: Browsing, dir: std::path::PathBuf, steps: Vec<crate::folders::Step> },
+    Browse { purpose: Browsing, dir: std::path::PathBuf, steps: Vec<folders::Step> },
     /// Read the RetroArch config chosen.
     RetroArch { choices: Vec<RetroArchChoice> },
     /// RetroDECK starts games, or a command of the player's own does.
@@ -1686,7 +1687,7 @@ fn conflict_view<'a>(pending: &PendingConflict, title: &str) -> Element<'a, Mess
     use crate::sync::Choice;
     use crate::theme::{alpha, glass};
     use iced_fonts::lucide;
-    let when = |t: Option<std::time::SystemTime>| t.map_or_else(|| "When: not known".to_string(), |t| crate::sync::format_timestamp(t).replace('T', " ").replace('Z', " UTC"));
+    let when = |t: Option<std::time::SystemTime>| t.map_or_else(|| "When: not known".to_string(), |t| crate::timestamps::format_timestamp(t).replace('T', " ").replace('Z', " UTC"));
     let c = &pending.conflict;
     let side = |choice: Choice, icon: iced::widget::Text<'a>, label: &'a str, when: String, about: &'a str| {
         let lit = pending.keep == choice;

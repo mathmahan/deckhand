@@ -26,7 +26,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::downloads::layout::safe_name;
-use crate::launch::{Emulator, Launcher, Plan};
+use crate::emulators::{Emulator, Launcher, Plan};
 use crate::romm::models::Firmware;
 
 /// A Switch emulator that keeps keys and firmware of its own.
@@ -160,7 +160,7 @@ pub fn install(target: &Target, source: &Path, firmware: &[Firmware], store: &Pa
         let place = to.to_string_lossy().into_owned();
         let theirs = vec![md5.clone()];
         match decide(&here, &theirs, record.get(&place), &md5) {
-            Step::Install => match crate::sync::write_atomic(&to, &bytes) {
+            Step::Install => match crate::files::write_atomic(&to, &bytes) {
                 Ok(()) => {
                     keys_put += 1;
                     record.insert(place, Put { id: key.id, md5, here: theirs });
@@ -203,7 +203,7 @@ pub fn install(target: &Target, source: &Path, firmware: &[Firmware], store: &Pa
     }
 
     if let Ok(json) = serde_json::to_vec_pretty(&record)
-        && let Err(e) = crate::sync::write_atomic(&file, &json)
+        && let Err(e) = crate::files::write_atomic(&file, &json)
     {
         notes.push(format!("what was put in place for {name} could not be recorded: {e}"));
     }

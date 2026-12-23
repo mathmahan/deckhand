@@ -90,6 +90,11 @@ pub const IN_SYNC: Color = rgb(0x8FD5A6);
 /// A rating's star.
 pub const STAR: Color = rgb(0xF4C76B);
 
+/// The header's side margin — and Home's and the Library's, whose spotlight, shelves and system list
+/// line up under the wordmark. Kept narrow: on the Deck's panel every unit of it is one the covers
+/// do not get.
+pub const MARGIN: f32 = 32.0;
+
 /// White at `a` — the glass the header's pills and the spotlight's quieter buttons are cut from. Over
 /// a picture, a translucent white lifts whatever colour is behind it rather than covering it.
 pub fn glass(a: f32) -> Color {

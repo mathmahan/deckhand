@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use crate::library::Stamp;
 use super::threads::Thread;
 use super::states;
-use super::{Choice, Report, describe, names};
+use super::{Choice, Report, describe};
 use crate::config::Connection;
 use crate::romm::client::{Part, PushedSnapshot};
 use crate::romm::models::{
@@ -482,7 +482,7 @@ impl Memory {
 
     fn write(&self) -> std::io::Result<()> {
         let json = serde_json::to_vec_pretty(&self.entries).map_err(std::io::Error::other)?;
-        super::write_atomic(&self.file, &json)
+        crate::files::write_atomic(&self.file, &json)
     }
 }
 
@@ -1132,7 +1132,7 @@ impl Engine<'_> {
             let Some(into) = states::slot_named(slot).map(|s| banked.here.dir.join(s.file(&banked.here.stem))) else {
                 continue;
             };
-            match super::write_atomic(&into, &bytes) {
+            match crate::files::write_atomic(&into, &bytes) {
                 Ok(()) => {
                     self.report.written.push(into);
                     self.report.notes.push(format!("{name}: {words} came down from the channel"));
@@ -1216,7 +1216,7 @@ impl Engine<'_> {
         let newest = saves
             .iter()
             .filter(|s| s.channel_id.as_deref() == Some(channel.id.as_str()))
-            .max_by_key(|s| (s.updated_at.as_deref().and_then(names::parse_timestamp), s.id))?;
+            .max_by_key(|s| (s.updated_at.as_deref().and_then(crate::timestamps::parse_timestamp), s.id))?;
         let manifest = Manifest {
             channel_id: Some(channel.id.clone()),
             expected_current_id: Some(None),
@@ -1350,7 +1350,7 @@ impl Engine<'_> {
         let keep_mine = if settling {
             true
         } else {
-            let theirs = current.created_at.as_deref().and_then(names::parse_timestamp);
+            let theirs = current.created_at.as_deref().and_then(crate::timestamps::parse_timestamp);
             super::choose(&name, packed.modified, theirs, packed.bytes.len() as u64).await == Choice::Local
         };
 
@@ -1440,7 +1440,7 @@ impl Engine<'_> {
         {
             return self.report.fail(Some(rom_id), &name, false, "what arrived from RomM is not what it described");
         }
-        let made = current.created_at.as_deref().and_then(names::parse_timestamp);
+        let made = current.created_at.as_deref().and_then(crate::timestamps::parse_timestamp);
         let server_name = save.file_name.as_deref().unwrap_or(&name);
         match thread.put(&bytes, made, server_name) {
             Ok((here, written)) => {
@@ -1657,7 +1657,7 @@ impl Engine<'_> {
             return self.pull(thread, key, &channel.id, current, None).await;
         }
 
-        let remote_time = current.and_then(|c| c.created_at.as_deref()).and_then(names::parse_timestamp);
+        let remote_time = current.and_then(|c| c.created_at.as_deref()).and_then(crate::timestamps::parse_timestamp);
         if super::choose(&name, packed.modified, remote_time, packed.bytes.len() as u64).await == Choice::Remote {
             // The local copy holds progress the channel has never seen, so it is set aside first.
             let Some(kept) = self.back_up(thread, &name) else { return };

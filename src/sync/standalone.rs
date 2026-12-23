@@ -209,7 +209,7 @@ pub async fn sync(
                     let newest = remote
                         .iter()
                         .filter(|s| names::canonical(&s.file_name) == name)
-                        .max_by_key(|s| (s.updated_at.as_deref().and_then(names::parse_timestamp), s.id));
+                        .max_by_key(|s| (s.updated_at.as_deref().and_then(crate::timestamps::parse_timestamp), s.id));
                     run.state_file(dir.join(&name), newest, rom_id, emulator.tag()).await;
                 }
                 report.absorb(run.report);
@@ -530,7 +530,7 @@ pub(super) fn unpack(
     } else {
         fs::create_dir_all(target).map_err(|e| format!("can't create {}: {e}", target.display()))?;
         for (relative, content) in &set {
-            super::write_atomic(&target.join(relative), content).map_err(|e| format!("can't write {relative}: {e}"))?;
+            crate::files::write_atomic(&target.join(relative), content).map_err(|e| format!("can't write {relative}: {e}"))?;
         }
         // A file of this save that RomM's copy of the set does not name was deleted on the device
         // that pushed it, and goes here too — left behind, it would be read as a change made here
@@ -588,7 +588,7 @@ fn first_dir(candidates: Vec<PathBuf>) -> Option<PathBuf> {
 fn installs(retrodeck: &str, flatpak: (&str, &str), native: &str) -> Vec<PathBuf> {
     let home = dirs::home_dir().unwrap_or_default();
     vec![
-        home.join(".var/app").join(crate::launch::RETRODECK).join(retrodeck),
+        home.join(".var/app").join(crate::emulators::RETRODECK).join(retrodeck),
         home.join(".var/app").join(flatpak.0).join(flatpak.1),
         home.join(native),
     ]
@@ -1044,7 +1044,7 @@ pub fn sfo_title(path: &Path) -> Option<String> {
 /// Vita3K's save folders: `ux0/user/00/savedata` under the `pref-path` its `config.yml` names.
 fn vita3k_savedata() -> PathBuf {
     let home = dirs::home_dir().unwrap_or_default();
-    let config = [home.join(".var/app").join(crate::launch::RETRODECK).join("config/Vita3K/config.yml"), home.join(".config/Vita3K/config.yml")]
+    let config = [home.join(".var/app").join(crate::emulators::RETRODECK).join("config/Vita3K/config.yml"), home.join(".config/Vita3K/config.yml")]
         .into_iter()
         .find(|p| p.is_file());
     let pref = config
@@ -1120,7 +1120,7 @@ fn azahar(rom: &Path) -> Result<Vec<Bundle>, String> {
 fn azahar_sdmc() -> PathBuf {
     let home = dirs::home_dir().unwrap_or_default();
     let config = [
-        home.join(".var/app").join(crate::launch::RETRODECK).join("config/azahar-emu/qt-config.ini"),
+        home.join(".var/app").join(crate::emulators::RETRODECK).join("config/azahar-emu/qt-config.ini"),
         home.join(".var/app/org.azahar_emu.Azahar/config/azahar-emu/qt-config.ini"),
         home.join(".config/azahar-emu/qt-config.ini"),
     ]
@@ -1179,7 +1179,7 @@ fn cemu(rom: &Path) -> Result<Vec<Bundle>, String> {
 fn cemu_mlc() -> PathBuf {
     let home = dirs::home_dir().unwrap_or_default();
     [
-        home.join(".var/app").join(crate::launch::RETRODECK).join("config/Cemu/settings.xml"),
+        home.join(".var/app").join(crate::emulators::RETRODECK).join("config/Cemu/settings.xml"),
         home.join(".var/app/info.cemu.Cemu/config/Cemu/settings.xml"),
         home.join(".config/Cemu/settings.xml"),
     ]
@@ -1345,7 +1345,7 @@ fn ryujinx_base() -> Option<PathBuf> {
         vec![
             home.join(".var/app/io.github.ryubing.Ryujinx/config/Ryujinx"),
             home.join(".config/Ryujinx"),
-            home.join(".var/app").join(crate::launch::RETRODECK).join("config/Ryujinx"),
+            home.join(".var/app").join(crate::emulators::RETRODECK).join("config/Ryujinx"),
             home.join(".var/app/org.ryujinx.Ryujinx/config/Ryujinx"),
         ],
         "Logs",

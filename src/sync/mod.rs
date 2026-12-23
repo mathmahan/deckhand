@@ -54,7 +54,6 @@ pub mod threads;
 pub mod standalone;
 pub mod states;
 pub mod units;
-pub use names::{format_timestamp, parse_timestamp};
 #[cfg(test)]
 #[cfg(test)]
 mod scenarios;
@@ -176,7 +175,7 @@ pub fn builds<'a>(library: &Library, here: impl IntoIterator<Item = &'a crate::d
         Some(Build {
             rom_id: installed.rom_id,
             // The file here, which its saves are named after. RomM's name for it may be another's.
-            stem: crate::launch::target(installed).file_stem()?.to_str()?.to_string(),
+            stem: crate::emulators::target(installed).file_stem()?.to_str()?.to_string(),
             system_id: installed.system_id.clone(),
             born: None,
             inside: Some(Inside { rom_id: installed.inside?, stamp: installed.stamp.clone()? }),
@@ -386,9 +385,9 @@ pub async fn sync_retroarch(
 
 /// Every game downloaded here from `host`, worked out as a launch works it out — which reads ES-DE's
 /// tables, so off the async threads.
-pub async fn games_here(settings: crate::config::Settings, store: PathBuf, host: String) -> Vec<crate::launch::Plan> {
+pub async fn games_here(settings: crate::config::Settings, store: PathBuf, host: String) -> Vec<crate::emulators::Plan> {
     tokio::task::spawn_blocking(move || {
-        crate::downloads::installed(&store, &host).iter().map(|installed| crate::launch::Plan::new(&settings, installed)).collect()
+        crate::downloads::installed(&store, &host).iter().map(|installed| crate::emulators::Plan::new(&settings, installed)).collect()
     })
     .await
     .unwrap_or_default()
@@ -410,7 +409,7 @@ pub async fn run(
     install: &Install,
     builds: &[Build],
     store: &Path,
-    games: &[crate::launch::Plan],
+    games: &[crate::emulators::Plan],
     changed: Option<&[PathBuf]>,
 ) -> Result<Report, String> {
     let _one_at_a_time = threads::exclusive(store).await?;
@@ -442,7 +441,7 @@ pub async fn run(
     // Each held to what the library has under its id: a record whose id a rebuilt RomM gave to
     // another game is reconciled when the window loads the library, and until then its saves wait
     // rather than going up as that game's.
-    let games: Vec<&crate::launch::Plan> = games.iter().filter(|g| matcher.holds(g)).collect();
+    let games: Vec<&crate::emulators::Plan> = games.iter().filter(|g| matcher.holds(g)).collect();
     // Games whose saves no engine can be trusted with as they lie — see [`standalone::held_back`]:
     // left alone both ways, RomM not asked about them, and each a failure the player is told of.
     let mut held: Vec<(i64, String, standalone::HeldBack)> = Vec::new();
@@ -497,7 +496,7 @@ pub async fn run(
                 }
             }
             None => {
-                let crate::launch::Emulator::Other(name) = &game.emulator else { continue };
+                let crate::emulators::Emulator::Other(name) = &game.emulator else { continue };
                 let Some(emulator) = standalone::Emulator::for_launch(&game.system, name) else { continue };
                 match standalone::threads(emulator, &game.rom, &game.title, game.rom_id, stamp.as_ref()) {
                     Ok(found) => threads.extend(found),
@@ -567,7 +566,7 @@ pub async fn run(
 /// Only a game RetroArch runs has one: the bank is one core's, and the core is what a launch of the
 /// game would run. A standalone emulator's states are not a bank — they are files of their own,
 /// named by the emulator rather than slotted — and go up as they always have.
-fn banks(install: &Install, games: &[&crate::launch::Plan]) -> HashMap<i64, channels::Here> {
+fn banks(install: &Install, games: &[&crate::emulators::Plan]) -> HashMap<i64, channels::Here> {
     let mut banks = HashMap::new();
     for game in games {
         let Some(core) = game.emulator.syncs() else { continue };
@@ -582,25 +581,25 @@ fn banks(install: &Install, games: &[&crate::launch::Plan]) -> HashMap<i64, chan
 }
 
 /// What runs `game`, as [`units`] takes it — None for an emulator whose saves are not synced.
-fn runner(game: &crate::launch::Plan) -> Option<units::Runner<'_>> {
+fn runner(game: &crate::emulators::Plan) -> Option<units::Runner<'_>> {
     runs_on(&game.system, &game.emulator)
 }
 
-fn runs_on<'a>(system: &str, emulator: &'a crate::launch::Emulator) -> Option<units::Runner<'a>> {
+fn runs_on<'a>(system: &str, emulator: &'a crate::emulators::Emulator) -> Option<units::Runner<'a>> {
     match emulator {
-        crate::launch::Emulator::Other(name) => standalone::Emulator::for_launch(system, name).map(units::Runner::Standalone),
+        crate::emulators::Emulator::Other(name) => standalone::Emulator::for_launch(system, name).map(units::Runner::Standalone),
         emulator => emulator.syncs().map(units::Runner::RetroArch),
     }
 }
 
 /// A game a launch worked out, as [`units`] takes it.
-fn as_unit(game: &crate::playing::Game, rom_id: i64) -> units::Game<'_> {
+fn as_unit(game: &crate::emulators::Game, rom_id: i64) -> units::Game<'_> {
     units::Game { rom_id, rom: &game.rom, system: &game.system, title: &game.title, stamp: game.stamp.as_ref() }
 }
 
 /// Why the saves where `game` keeps its own are not this build's now, or an error where that can't be
 /// told — see [`places::elsewhere`].
-pub fn away(store: &Path, install: Result<&Install, &str>, game: &crate::playing::Game, rom_id: i64) -> Result<Option<String>, String> {
+pub fn away(store: &Path, install: Result<&Install, &str>, game: &crate::emulators::Game, rom_id: i64) -> Result<Option<String>, String> {
     let Some(runner) = runs_on(&game.system, &game.emulator) else { return Ok(None) };
     places::elsewhere(store, as_unit(game, rom_id), runner, install)
 }
@@ -610,7 +609,7 @@ pub fn away(store: &Path, install: Result<&Install, &str>, game: &crate::playing
 pub async fn take_place(
     store: &Path,
     install: Result<&Install, &str>,
-    game: &crate::playing::Game,
+    game: &crate::emulators::Game,
     rom_id: i64,
 ) -> Result<places::Taken, String> {
     let Some(runner) = runs_on(&game.system, &game.emulator) else { return Ok(places::Taken::default()) };
@@ -624,8 +623,8 @@ pub async fn take_place(
 }
 
 /// Why `game`'s saves are held back from syncing, where they are — see [`standalone::held_back`].
-fn held_back(game: &crate::launch::Plan) -> Option<standalone::HeldBack> {
-    let crate::launch::Emulator::Other(name) = &game.emulator else { return None };
+fn held_back(game: &crate::emulators::Plan) -> Option<standalone::HeldBack> {
+    let crate::emulators::Emulator::Other(name) = &game.emulator else { return None };
     standalone::held_back(standalone::Emulator::for_launch(&game.system, name)?, &game.rom)
 }
 
@@ -652,7 +651,7 @@ fn modified(path: &Path) -> Option<SystemTime> {
 ///
 /// `install` is RetroArch's, which only a game RetroArch runs needs — a standalone emulator's game
 /// goes on without one.
-pub fn threads_of(install: Result<&Install, &str>, game: &crate::launch::Plan) -> Result<Vec<Thread>, String> {
+pub fn threads_of(install: Result<&Install, &str>, game: &crate::emulators::Plan) -> Result<Vec<Thread>, String> {
     if let Some(held) = held_back(game) {
         return Err(held.why);
     }
@@ -668,7 +667,7 @@ pub fn threads_of(install: Result<&Install, &str>, game: &crate::launch::Plan) -
             Ok(launched(&saves).map(|save| retroarch_thread(game.rom_id, game.stamp.clone(), save)).into_iter().collect())
         }
         None => {
-            let crate::launch::Emulator::Other(name) = &game.emulator else { return Ok(Vec::new()) };
+            let crate::emulators::Emulator::Other(name) = &game.emulator else { return Ok(Vec::new()) };
             let emulator = standalone::Emulator::for_launch(&game.system, name)
                 .ok_or_else(|| format!("{name}'s saves aren't synced by this build"))?;
             standalone::threads(emulator, &game.rom, &game.title, game.rom_id, game.stamp.as_ref())
@@ -687,7 +686,7 @@ pub async fn restore_snapshot(
     connection: &Connection,
     install: Result<&Install, &str>,
     store: &Path,
-    game: &crate::launch::Plan,
+    game: &crate::emulators::Plan,
     channel_id: &str,
     snapshot: &crate::romm::models::Snapshot,
 ) -> Result<Report, String> {
@@ -708,7 +707,7 @@ pub async fn start_playthrough(
     connection: &Connection,
     install: Result<&Install, &str>,
     store: &Path,
-    game: &crate::launch::Plan,
+    game: &crate::emulators::Plan,
     label: &str,
     from: channels::Start,
 ) -> Result<Report, String> {
@@ -750,7 +749,7 @@ async fn one_job(
     client: &RommClient,
     connection: &Connection,
     install: Result<&Install, &str>,
-    game: &crate::launch::Plan,
+    game: &crate::emulators::Plan,
 ) -> Result<channels::Job, String> {
     let threads = threads_of(install, game)?;
     let thread = one_thread(&threads)?;
@@ -1127,7 +1126,7 @@ impl<'a> Matcher<'a> {
     /// Whether `game`'s id is not another game's in the library — see
     /// [`crate::downloads::Installed::is`]. An id the library does not have at all is no sign of one:
     /// a system that failed to load says nothing about the games on it.
-    fn holds(&self, game: &crate::launch::Plan) -> bool {
+    fn holds(&self, game: &crate::emulators::Plan) -> bool {
         self.build(game.rom_id).is_none_or(|b| game.is(&b.stamp()))
     }
 
@@ -1184,41 +1183,6 @@ fn file_name(path: &Path) -> String {
 
 fn md5_hex(bytes: &[u8]) -> String {
     Md5::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
-}
-
-/// Write `bytes` to `path` through a temporary file beside it, so a crash mid-write never leaves a
-/// half-written save — or index — where the whole one was.
-pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    let mut temp = path.as_os_str().to_owned();
-    temp.push(".deckhand-part");
-    let temp = PathBuf::from(temp);
-    // On the disk before it replaces the old copy: a rename that lands before the data would leave
-    // an empty save after a power cut — a Deck's battery running out mid-sync, say.
-    let mut file = fs::File::create(&temp)?;
-    std::io::Write::write_all(&mut file, bytes)?;
-    file.sync_all()?;
-    drop(file);
-    move_over(&temp, path).inspect_err(|_| {
-        let _ = fs::remove_file(&temp);
-    })
-}
-
-/// Move the file `from`, whole and on the disk, over `to` beside it in one step.
-pub(crate) fn move_over(from: &Path, to: &Path) -> std::io::Result<()> {
-    fs::rename(from, to)?;
-    // The rename on the disk too, not only the bytes it points at. A save whose rename is still in
-    // the air when a Deck's battery goes flat comes back as the old file — while the index entry
-    // written just after it, in another folder and so another batch of the journal, can be there
-    // saying the new one is. The next sync would read the old save as progress made here and push it
-    // over the newer one on RomM. A filesystem that will not open a directory for this (Windows)
-    // is left as it was.
-    if let Some(dir) = to.parent() {
-        let _ = fs::File::open(dir).and_then(|dir| dir.sync_all());
-    }
-    Ok(())
 }
 
 #[cfg(test)]
@@ -1316,7 +1280,7 @@ mod tests {
 
     #[test]
     fn a_downloaded_game_is_synced_by_a_sweep_unless_its_id_holds_another_game() {
-        let game = |stamp: Option<Stamp>| crate::launch::Plan {
+        let game = |stamp: Option<Stamp>| crate::emulators::Plan {
             rom_id: 1,
             inside: None,
             title: "Bramble Kingdom".into(),
@@ -1324,7 +1288,7 @@ mod tests {
             system: "n64".into(),
             platform_id: None,
             launcher: Err("not needed".into()),
-            emulator: crate::launch::Emulator::RetroArch,
+            emulator: crate::emulators::Emulator::RetroArch,
             stamp,
             names: vec!["Bramble Kingdom (USA)".into()],
         };
@@ -1485,7 +1449,7 @@ mod tests {
         fs::write(&state, "a state saved outside Deckhand").unwrap();
 
         let install = retroarch::read(&device.root.join("ra/retroarch.cfg")).unwrap();
-        let plan = crate::launch::Plan {
+        let plan = crate::emulators::Plan {
             rom_id: 1,
             inside: None,
             title: GOLDEN.into(),
@@ -1493,7 +1457,7 @@ mod tests {
             system: "snes".into(),
             platform_id: None,
             launcher: Err("not needed to sync".into()),
-            emulator: crate::launch::Emulator::Core("snes9x".into()),
+            emulator: crate::emulators::Emulator::Core("snes9x".into()),
             stamp: None,
             names: Vec::new(),
         };
@@ -2231,7 +2195,7 @@ mod tests {
         .await;
         let conn = as_device(host, "this-deck");
         let install = retroarch::read(&device.root.join("ra/retroarch.cfg")).unwrap();
-        let plan = crate::launch::Plan {
+        let plan = crate::emulators::Plan {
             rom_id: 1,
             inside: None,
             title: GOLDEN.into(),
@@ -2239,7 +2203,7 @@ mod tests {
             system: "snes".into(),
             platform_id: None,
             launcher: Err("not needed to put a moment back".into()),
-            emulator: crate::launch::Emulator::Core("snes9x".into()),
+            emulator: crate::emulators::Emulator::Core("snes9x".into()),
             stamp: None,
             names: Vec::new(),
         };

@@ -460,7 +460,7 @@ impl App {
                 self.connection_check = Check::default();
                 // The last sync's outcome stays: it is where the header's saves icon stands.
                 self.screen = Screen::Browsing(Route::Settings);
-                self.retrodeck = crate::launch::RetroDeck::detect().is_some();
+                self.retrodeck = crate::emulators::RetroDeck::detect().is_some();
                 self.steam_found = crate::steam::Steam::find().is_some();
                 Task::batch([
                     self.scroll_page_to_top(),

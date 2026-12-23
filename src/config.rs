@@ -200,7 +200,7 @@ impl Settings {
         #[cfg(test)]
         return test_root().join("Games").join("Deckhand");
         #[cfg(not(test))]
-        crate::launch::retrodeck_roms()
+        crate::emulators::retrodeck_roms()
             .unwrap_or_else(|| dirs::home_dir().unwrap_or_else(|| PathBuf::from(".")).join("Games").join("Deckhand"))
     }
 

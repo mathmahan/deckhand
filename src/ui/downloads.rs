@@ -196,7 +196,7 @@ pub fn downloads_view<'a>(
     roms_dir: &std::path::Path,
     covers: &Covers,
 ) -> Element<'a, Message> {
-    let margin = crate::ui::tab_bar::MARGIN;
+    let margin = crate::theme::MARGIN;
     let top = container(heading(&rows, installed_bytes, roms_dir)).padding(Padding { top: 18.0, right: margin, bottom: 18.0, left: margin });
 
     if rows.is_empty() {

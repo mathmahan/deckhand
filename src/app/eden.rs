@@ -1,5 +1,5 @@
 //! Offering Eden, for Switch games, to a device with no Switch emulator, and installing it — see
-//! [`crate::launch::switch_emulator`]. RetroDECK has no Switch emulator and cannot start one, so a
+//! [`crate::emulators::switch_emulator`]. RetroDECK has no Switch emulator and cannot start one, so a
 //! Switch game needs one of its own. Eden comes from Flathub, the way RetroDECK does
 //! ([`crate::retrodeck::install`]).
 //!
@@ -71,7 +71,7 @@ impl App {
                 let mut progress = output.clone();
                 let done = off_thread(move || {
                     // Dropped rather than waited for when the window is behind: only the latest counts.
-                    crate::retrodeck::install(crate::launch::EDEN, scope, &crate::retrodeck::Cancel::default(), |p| {
+                    crate::retrodeck::install(crate::emulators::EDEN, scope, &crate::retrodeck::Cancel::default(), |p| {
                         let _ = progress.try_send(EdenEvent::Progress(p));
                     })
                 })

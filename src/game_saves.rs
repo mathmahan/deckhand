@@ -25,7 +25,7 @@ use crate::config::Connection;
 use crate::downloads::patched;
 use crate::romm::RommClient;
 use crate::romm::models::{Channel, ChannelKey, Snapshot};
-use crate::sync::parse_timestamp;
+use crate::timestamps::parse_timestamp;
 
 /// How many snapshots a page of history asks for. RomM's own ceiling is 100; a channel's retention
 /// is usually far below that, so one page is normally the whole history.

@@ -582,7 +582,7 @@ pub(super) async fn fetch(
         ill_fitting,
         installed_at: existing
             .and_then(|e| e.installed_at.clone())
-            .or_else(|| Some(crate::sync::format_timestamp(std::time::SystemTime::now()))),
+            .or_else(|| Some(crate::timestamps::format_timestamp(std::time::SystemTime::now()))),
         played_at: existing.and_then(|e| e.played_at.clone()),
         pinned: existing.is_some_and(|e| e.pinned),
         ..Default::default()
@@ -601,7 +601,7 @@ pub(super) async fn fetch(
 ///
 /// Left as it is where another file of the disc goes by its name, as a `.ccd` does to its `.img`.
 fn name_the_start(record: &mut Installed, name: &str) {
-    let start = crate::launch::target(record);
+    let start = crate::emulators::target(record);
     let Ok(inside) = start.strip_prefix(&record.dir) else { return };
     let inside = inside.to_string_lossy().replace('\\', "/");
     let Some(at) = record.files.iter().position(|f| *f == inside) else { return };
@@ -884,7 +884,7 @@ mod tests {
         .await;
         let root = Root::new("discs");
         let installed = get(&host, &root, &item(&romm(5, "psx", &files), -51), None).await.unwrap();
-        assert_eq!(crate::launch::target(&installed), root.0.join("psx/Golden Tactics (Redux)/Golden Tactics (Redux).m3u"));
+        assert_eq!(crate::emulators::target(&installed), root.0.join("psx/Golden Tactics (Redux)/Golden Tactics (Redux).m3u"));
         assert_eq!(root.read("psx/Golden Tactics (Redux)/Golden Tactics (Redux) (Disc 2).chd"), b"d2");
         let playlist = String::from_utf8(root.read("psx/Golden Tactics (Redux)/Golden Tactics (Redux).m3u")).unwrap();
         assert_eq!(playlist.lines().collect::<Vec<_>>(), ["Golden Tactics (Redux) (Disc 1).chd", "Golden Tactics (Redux) (Disc 2).chd"]);
@@ -908,7 +908,7 @@ mod tests {
         let host = stub_server::start_bytes(vec![("GET file_ids=51", 200, archive), ("GET /api/roms/5", 200, sent(&files, "snes"))]).await;
         let root = Root::new("zipped");
         let installed = get(&host, &root, &item(&detail, -51), None).await.unwrap();
-        assert_eq!(crate::launch::target(&installed), root.0.join("snes/Redux/Redux.sfc"));
+        assert_eq!(crate::emulators::target(&installed), root.0.join("snes/Redux/Redux.sfc"));
         assert_eq!(root.read("snes/Redux/Redux.sfc"), b"hack");
         assert!(!root.0.join("snes/Redux/Redux.zip").exists());
 

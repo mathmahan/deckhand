@@ -131,7 +131,7 @@ impl App {
                 }),
             );
         }
-        let margin = crate::ui::tab_bar::MARGIN;
+        let margin = crate::theme::MARGIN;
         stack![
             crate::ui::home::plain_stage(),
             container(content).padding([0.0, margin + 48.0]).width(Length::Fill).center_y(Length::Fill),

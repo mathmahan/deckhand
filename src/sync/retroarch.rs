@@ -573,7 +573,7 @@ pub fn set_setting(config: &Path, key: &str, value: &str) -> std::io::Result<()>
     if !text.lines().any(named) {
         lines.push(&line);
     }
-    super::write_atomic(config, format!("{}\n", lines.join("\n")).as_bytes())
+    crate::files::write_atomic(config, format!("{}\n", lines.join("\n")).as_bytes())
 }
 
 /// RetroArch's config format, shared by `retroarch.cfg` and the `.info` files: `key = "value"`, one

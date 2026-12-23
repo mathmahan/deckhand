@@ -181,8 +181,8 @@ impl App {
                     self.save_sync = SaveSync::Done(report);
                     self.save_synced_at = Some(std::time::Instant::now());
                 }
-                let no_emulator = matches!(&result, Err(why) if why == crate::launch::NO_EMULATOR);
-                let no_switch_emulator = matches!(&result, Err(why) if why == crate::launch::NO_SWITCH_EMULATOR);
+                let no_emulator = matches!(&result, Err(why) if why == crate::emulators::NO_EMULATOR);
+                let no_switch_emulator = matches!(&result, Err(why) if why == crate::emulators::NO_SWITCH_EMULATOR);
                 let mut for_you = Task::none();
                 let words = match result {
                     Err(why) => format!("\"{title}\" could not be launched: {why}."),

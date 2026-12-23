@@ -112,7 +112,7 @@ pub fn view<'a>(picker: &Picker) -> Element<'a, Message> {
 /// ground with the accent wash, `page` from the top at the page's margin, and what the pad's buttons
 /// do at the foot. Drawn over the page, which it hides.
 pub fn sheet<'a>(page: Element<'a, Message>, hints: Vec<(&'a str, String)>) -> Element<'a, Message> {
-    let margin = crate::ui::tab_bar::MARGIN;
+    let margin = crate::theme::MARGIN;
     stack![
         crate::ui::home::plain_stage(),
         column![

@@ -696,7 +696,7 @@ async fn the_sweep_brings_down_the_saves_of_games_downloaded_here() {
     deck.launch().await;
 
     // The PC has the game downloaded and has never played it: no save on disk to find by name.
-    let game = crate::launch::Plan {
+    let game = crate::emulators::Plan {
         rom_id: ROM_ID,
         inside: None,
         title: GAME.into(),
@@ -704,7 +704,7 @@ async fn the_sweep_brings_down_the_saves_of_games_downloaded_here() {
         system: "snes".into(),
         platform_id: None,
         launcher: Err("not needed to sync".into()),
-        emulator: crate::launch::Emulator::Core("snes9x".into()),
+        emulator: crate::emulators::Emulator::Core("snes9x".into()),
         stamp: None,
         names: Vec::new(),
     };
@@ -823,9 +823,9 @@ impl Twins {
     }
 
     /// The game, or its hack, as a launch works it out.
-    fn plan(&self, hack: bool) -> crate::launch::Plan {
+    fn plan(&self, hack: bool) -> crate::emulators::Plan {
         let name = if hack { "Golden Tactics (Redux)" } else { GAME };
-        crate::launch::Plan {
+        crate::emulators::Plan {
             rom_id: if hack { crate::downloads::patched::id_of(HACK_FILE) } else { ROM_ID },
             inside: hack.then_some(ROM_ID),
             title: GAME.into(),
@@ -833,7 +833,7 @@ impl Twins {
             system: "wii".into(),
             platform_id: None,
             launcher: Err("not needed to sync".into()),
-            emulator: crate::launch::Emulator::Core("dolphin".into()),
+            emulator: crate::emulators::Emulator::Core("dolphin".into()),
             stamp: None,
             names: Vec::new(),
         }
@@ -847,7 +847,7 @@ impl Twins {
         fs::read_to_string(self.save()).ok()
     }
 
-    async fn sync(&self, plan: &crate::launch::Plan) -> Report {
+    async fn sync(&self, plan: &crate::emulators::Plan) -> Report {
         let install = retroarch::read(&self.device.root.join("ra/retroarch.cfg")).unwrap();
         sync_rom(
             &RommClient::new().unwrap(),

@@ -80,18 +80,18 @@ impl App {
             Then::Location { places } => match places.get(chosen) {
                 Some(place) => Self::send_downloads_to(place.path.clone()),
                 None => {
-                    let from = crate::folders::start(&self.settings.roms_dir());
+                    let from = folders::start(&self.settings.roms_dir());
                     self.browse(Browsing::RomsFolder, from, None)
                 }
             },
             Then::Browse { purpose, dir, steps } => match steps.get(chosen).cloned() {
-                Some(crate::folders::Step::Open(path)) => {
+                Some(folders::Step::Open(path)) => {
                     // Up lands on the folder it came out of.
                     let came_from = (dir.parent() == Some(path.as_path())).then_some(dir);
                     self.browse(purpose, path, came_from)
                 }
-                Some(crate::folders::Step::Use(path)) => Self::send_downloads_to(path),
-                Some(crate::folders::Step::Pick(path)) => match purpose {
+                Some(folders::Step::Use(path)) => Self::send_downloads_to(path),
+                Some(folders::Step::Pick(path)) => match purpose {
                     Browsing::Emulator(system) => self.picked_emulator(system, &path),
                     _ => self.set_retroarch_config(Some(path)),
                 },
@@ -106,7 +106,7 @@ impl App {
                         .retroarch_config
                         .as_deref()
                         .and_then(std::path::Path::parent)
-                        .map(crate::folders::start)
+                        .map(folders::start)
                         .or_else(dirs::home_dir)
                         .unwrap_or_default();
                     self.browse(Browsing::RetroArchConfig, from, None)
@@ -190,7 +190,7 @@ impl App {
             Then::SystemEmulator { system, choices } => match choices.get(chosen).cloned() {
                 Some(EmulatorChoice::Pick(from)) => self.browse(Browsing::Emulator(system), from, None),
                 Some(EmulatorChoice::Type) => {
-                    let current = self.settings.system_commands.get(&system).map(|w| crate::launch::join_command(w)).unwrap_or_default();
+                    let current = self.settings.system_commands.get(&system).map(|w| crate::emulators::join_command(w)).unwrap_or_default();
                     self.type_system_command(system, current, "")
                 }
                 Some(EmulatorChoice::Shared) => {
@@ -224,13 +224,13 @@ impl App {
 
     /// One folder of a walk, as a picker. `came_from` puts the cursor on the folder just left.
     pub(super) fn browse(&mut self, purpose: Browsing, dir: std::path::PathBuf, came_from: Option<std::path::PathBuf>) -> Task<Message> {
-        use crate::folders::{Step, Want};
+        use folders::{Step, Want};
         let want = match &purpose {
             Browsing::RomsFolder => Want::Folder,
             Browsing::RetroArchConfig => Want::File("cfg"),
             Browsing::Emulator(_) => Want::Program,
         };
-        let (rows, steps) = crate::folders::list(&dir, want);
+        let (rows, steps) = folders::list(&dir, want);
         let cursor = came_from.and_then(|from| steps.iter().position(|s| *s == Step::Open(from.clone()))).unwrap_or(0);
         let (title, note) = match &purpose {
             Browsing::RomsFolder => ("Where downloads go".to_string(), "Walk to the folder new downloads go into, then pick Use this folder."),
@@ -268,7 +268,7 @@ impl App {
         }
         for path in offered {
             let label = match path.to_string_lossy() {
-                p if p.contains(crate::launch::RETRODECK) => "RetroDECK's RetroArch",
+                p if p.contains(crate::emulators::RETRODECK) => "RetroDECK's RetroArch",
                 p if p.contains("org.libretro.RetroArch") => "RetroArch (Flatpak)",
                 _ => "RetroArch",
             };
@@ -322,7 +322,7 @@ impl App {
             },
             Row {
                 label: "Your own command…".into(),
-                detail: custom.map_or_else(|| "One command for every game, such as RetroArch with a core".into(), crate::launch::join_command),
+                detail: custom.map_or_else(|| "One command for every game, such as RetroArch with a core".into(), crate::emulators::join_command),
                 aside: String::new(),
                 mark: in_use(custom.is_some()),
             },
@@ -350,7 +350,7 @@ impl App {
         self.library
             .systems
             .iter()
-            .find(|s| crate::launch::es_system(&s.id) == system)
+            .find(|s| crate::emulators::es_system(&s.id) == system)
             .map_or_else(|| system.to_string(), |s| s.name.clone())
     }
 
@@ -358,7 +358,7 @@ impl App {
     /// for every game, or RetroDECK — and whether it can start anything at all.
     pub(super) fn default_emulator(&self) -> (String, bool) {
         match self.settings.launch_command.as_deref().filter(|c| !c.is_empty()) {
-            Some(words) => (crate::launch::join_command(words), true),
+            Some(words) => (crate::emulators::join_command(words), true),
             None => ("RetroDECK".into(), self.retrodeck),
         }
     }
@@ -378,8 +378,8 @@ impl App {
         if system != "switch" {
             return default.to_string();
         }
-        match crate::launch::switch_emulator() {
-            Some(words) => format!("Uses the Switch emulator here: {}", crate::launch::join_command(&words)),
+        match crate::emulators::switch_emulator() {
+            Some(words) => format!("Uses the Switch emulator here: {}", crate::emulators::join_command(&words)),
             None => "No Switch emulator yet: Eden can be installed".into(),
         }
     }
@@ -391,7 +391,7 @@ impl App {
         use crate::ui::picker::Row;
         let mut systems: Vec<(String, String)> = Vec::new();
         for system in &self.library.systems {
-            let es = crate::launch::es_system(&system.id);
+            let es = crate::emulators::es_system(&system.id);
             if !systems.iter().any(|(s, _)| *s == es) {
                 systems.push((es, system.name.clone()));
             }
@@ -408,7 +408,7 @@ impl App {
                 let own = self.settings.system_commands.get(es);
                 Row {
                     label: name.clone(),
-                    detail: own.map_or_else(|| self.uses_shared(es, &default), |words| crate::launch::join_command(words)),
+                    detail: own.map_or_else(|| self.uses_shared(es, &default), |words| crate::emulators::join_command(words)),
                     aside: String::new(),
                     mark: own.map(|_| "own emulator".to_string()),
                 }
@@ -443,18 +443,18 @@ impl App {
         }
         rows.push(Row {
             label: "Type the command…".into(),
-            detail: own.as_deref().map_or_else(|| "Write the whole command yourself".into(), crate::launch::join_command),
+            detail: own.as_deref().map_or_else(|| "Write the whole command yourself".into(), crate::emulators::join_command),
             aside: String::new(),
             mark: own.is_some().then(|| "in use".to_string()),
         });
         choices.push(EmulatorChoice::Type);
         if system == "switch" {
             // Not RetroDECK, which has no Switch emulator: the one here, or Eden, installed.
-            match crate::launch::switch_emulator() {
+            match crate::emulators::switch_emulator() {
                 Some(words) => {
                     rows.push(Row {
                         label: "Use the Switch emulator here".into(),
-                        detail: crate::launch::join_command(&words),
+                        detail: crate::emulators::join_command(&words),
                         aside: String::new(),
                         mark: own.is_none().then(|| "in use".to_string()),
                     });
@@ -497,10 +497,10 @@ impl App {
         if program.to_string_lossy().to_lowercase().contains("retroarch") {
             note.push_str("RetroArch also needs a core: add -L and the path to the core's file, which ends in _libretro. ");
         }
-        let words = crate::launch::preset(program);
-        let task = self.type_system_command(system, crate::launch::join_command(&words), &note);
+        let words = crate::emulators::preset(program);
+        let task = self.type_system_command(system, crate::emulators::join_command(&words), &note);
         // A downloaded AppImage arrives unable to run; picking it as the emulator is asking it to.
-        if let (Err(why), Some(pending)) = (crate::folders::make_runnable(program), self.entry.as_mut()) {
+        if let (Err(why), Some(pending)) = (folders::make_runnable(program), self.entry.as_mut()) {
             pending.entry.error = Some(format!("{} can't be made runnable: {why}", program.display()));
         }
         task
@@ -532,7 +532,7 @@ impl App {
                  as snes or ps2. If you leave out {rom}, the file is added at the end. For RetroArch, add -L and \
                  the core's file, so save sync knows which core runs the game. Leave the field empty to use \
                  RetroDECK instead.",
-                self.settings.launch_command.as_deref().map(crate::launch::join_command).unwrap_or_default(),
+                self.settings.launch_command.as_deref().map(crate::emulators::join_command).unwrap_or_default(),
             ),
             purpose: Typing::LaunchCommand,
         });
@@ -641,7 +641,7 @@ impl App {
                     None => self.ask_how_it_starts(build, text),
                 }
             }
-            Typing::LaunchCommand => match crate::launch::split_command(&text) {
+            Typing::LaunchCommand => match crate::emulators::split_command(&text) {
                 Err(why) => {
                     pending.entry.error = Some(format!("Not saved: {why}."));
                     self.entry = Some(pending);
@@ -651,14 +651,14 @@ impl App {
                     self.say(if words.is_empty() {
                         "The default emulator is now RetroDECK.".into()
                     } else {
-                        format!("The default emulator is now: {}", crate::launch::join_command(&words))
+                        format!("The default emulator is now: {}", crate::emulators::join_command(&words))
                     });
                     self.settings.launch_command = (!words.is_empty()).then_some(words);
                     self.write_settings();
                     Task::none()
                 }
             },
-            Typing::SystemCommand(system) => match crate::launch::split_command(&text) {
+            Typing::SystemCommand(system) => match crate::emulators::split_command(&text) {
                 Err(why) => {
                     pending.entry.error = Some(format!("Not saved: {why}."));
                     self.entry = Some(pending);
@@ -669,7 +669,7 @@ impl App {
                     self.say(if words.is_empty() {
                         format!("{name} games now use the default emulator.")
                     } else {
-                        format!("{name} games now start with: {}", crate::launch::join_command(&words))
+                        format!("{name} games now start with: {}", crate::emulators::join_command(&words))
                     });
                     if words.is_empty() {
                         self.settings.system_commands.remove(&system);

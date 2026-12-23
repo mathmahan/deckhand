@@ -621,7 +621,7 @@ impl Request {
             if !path.starts_with(&self.root) {
                 return Err(fail(format!("{} is outside the save folder", path.display())));
             }
-            crate::sync::write_atomic(&path, &bytes).map_err(|e| fail(format!("can't write {}: {e}", path.display())))?;
+            crate::files::write_atomic(&path, &bytes).map_err(|e| fail(format!("can't write {}: {e}", path.display())))?;
             restored.written.push(path);
         }
         Ok(restored)
@@ -730,7 +730,7 @@ unsafe extern "C" fn write_member(ctx: *mut c_void, relative: *const c_char, dat
     let Some(path) = writer.place(&relative) else { return -1 };
     // SAFETY: `len` bytes sigil holds for the call.
     let bytes = unsafe { slice(data, len) };
-    if let Err(e) = crate::sync::write_atomic(&path, bytes) {
+    if let Err(e) = crate::files::write_atomic(&path, bytes) {
         return writer.fail(format!("can't write {}: {e}", path.display()));
     }
     if !is_staged(&path) {
@@ -743,7 +743,7 @@ unsafe extern "C" fn rename_member(ctx: *mut c_void, from: *const c_char, to: *c
     // SAFETY: as `write_member`.
     let (writer, from, to) = unsafe { (&mut *ctx.cast::<Writer>(), text_at(from), text_at(to)) };
     let (Some(from), Some(to)) = (writer.place(&from), writer.place(&to)) else { return -1 };
-    if let Err(e) = crate::sync::move_over(&from, &to) {
+    if let Err(e) = crate::files::move_over(&from, &to) {
         return writer.fail(format!("can't write {}: {e}", to.display()));
     }
     writer.written.push(to);

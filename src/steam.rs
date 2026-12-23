@@ -589,7 +589,7 @@ impl Bindings {
     /// whole library to Steam is one write and a crash mid-write leaves the last one whole.
     pub fn save(&self) {
         if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = crate::sync::write_atomic(&Self::file(), text.as_bytes());
+            let _ = crate::files::write_atomic(&Self::file(), text.as_bytes());
         }
     }
 

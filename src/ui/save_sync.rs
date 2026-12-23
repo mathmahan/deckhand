@@ -152,7 +152,7 @@ fn shown_report<'a>(ctx: &SaveSyncContext<'a>) -> Option<&'a Report> {
 }
 
 pub fn save_sync_view<'a>(ctx: &SaveSyncContext<'a>) -> Element<'a, Message> {
-    let margin = crate::ui::tab_bar::MARGIN;
+    let margin = crate::theme::MARGIN;
     let report = shown_report(ctx);
     let events: &[Event] = report.map_or(&[], |r| r.events.as_slice());
 

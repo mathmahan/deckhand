@@ -50,13 +50,13 @@ fn settings_file() -> PathBuf {
     dirs::home_dir()
         .unwrap_or_default()
         .join(".var/app")
-        .join(crate::launch::RETRODECK)
+        .join(crate::emulators::RETRODECK)
         .join("config/ES-DE/settings/es_settings.xml")
 }
 
 /// ES-DE's scripts folder — `<ES-DE>/scripts`, in RetroDECK's storage.
 fn scripts_dir() -> Option<PathBuf> {
-    crate::launch::RetroDeck::detect().map(|rd| rd.es_de().join("scripts"))
+    crate::emulators::RetroDeck::detect().map(|rd| rd.es_de().join("scripts"))
 }
 
 /// Where the integration stands. The default is nothing found — what is said when it could not be read.
@@ -245,7 +245,7 @@ fn enable_scripts(settings: &Path, running: impl Fn() -> bool) -> Result<bool, S
     let on = r#"<bool name="CustomEventScripts" value="true" />"#;
     // ES-DE writes only the settings it knows; one without the key still takes it.
     let updated = if text.contains(off) { text.replacen(off, on, 1) } else { format!("{}\n{on}\n", text.trim_end()) };
-    crate::sync::write_atomic(settings, updated.as_bytes()).map_err(|e| format!("could not update {}: {e}", settings.display()))?;
+    crate::files::write_atomic(settings, updated.as_bytes()).map_err(|e| format!("could not update {}: {e}", settings.display()))?;
     Ok(true)
 }
 
