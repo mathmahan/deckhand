@@ -335,7 +335,7 @@ impl std::fmt::Debug for SharerReply {
 #[derive(Debug, Clone)]
 pub struct Session {
     pub exit: Exit,
-    /// When the game closed, if it ran long enough to count as play — see [`MIN_SESSION`].
+    /// When the game closed, if it ran long enough to count as play — see [`session::MIN_SESSION`].
     pub played_at: Option<String>,
     /// What the steps around it did that is worth saying — a BIOS fetched, a save moved.
     pub notes: Vec<String>,

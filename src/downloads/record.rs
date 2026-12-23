@@ -28,7 +28,7 @@ pub struct Installed {
     pub host: String,
     pub rom_id: i64,
     /// For a version RomM keeps inside a game's folder, that game: `rom_id` is then this device's own
-    /// id for the version, which RomM knows nothing of — see [`patched`]. Ask by [`Installed::rom`].
+    /// id for the version, which RomM knows nothing of — see [`super::patched`]. Ask by [`Installed::rom`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub inside: Option<i64>,
     pub title: String,
@@ -51,7 +51,7 @@ pub struct Installed {
     /// file this app made and must therefore be a file it removes.
     pub files: Vec<String>,
     pub bytes: u64,
-    /// RomM's fingerprint of the rom when it was downloaded — see [`SyncState::UpdateAvailable`].
+    /// RomM's fingerprint of the rom when it was downloaded — see [`super::SyncState::UpdateAvailable`].
     /// None on a record from before it was kept, until a library refresh can vouch for one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fingerprint: Option<Fingerprint>,
@@ -59,7 +59,7 @@ pub struct Installed {
     /// which extras.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_files: Vec<i64>,
-    /// RomM's hash of each file as it was fetched ([`RomFile::sum`]), by its place in [`files`] —
+    /// RomM's hash of each file as it was fetched ([`crate::romm::models::RomFile::sum`]), by its place in [`files`] —
     /// what tells an update's unchanged files from the ones it changed. Only for files RomM hashes,
     /// and only for ones fetched since this was kept.
     ///
@@ -81,7 +81,7 @@ pub struct Installed {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub played_at: Option<String>,
     /// Which rom `rom_id` was when this was downloaded — see [`Stamp`]. None on a record from before
-    /// it was kept, until a library load vouches for one ([`Downloads::reconcile`]).
+    /// it was kept, until a library load vouches for one ([`super::Downloads::reconcile`]).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stamp: Option<Stamp>,
     /// The ids RomM kept this game under before a rebuild gave it the one it has — what a Steam
@@ -89,7 +89,7 @@ pub struct Installed {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub formerly: Vec<i64>,
     /// RomM gives this record's id to another game now, and has this one under no other: set aside
-    /// until it does — see [`Downloads::reconcile`].
+    /// until it does — see [`super::Downloads::reconcile`].
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub astray: bool,
     /// RomM put a patch on a file the patch says it was not made for, so this may not run.

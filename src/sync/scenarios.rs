@@ -114,7 +114,7 @@ impl Device {
                 stamp: None,
                 name: format!("{GAME}.srm"),
                 emulator: "snes9x".into(),
-                place: super::Place::File(self.save_path()),
+                place: Place::File(self.save_path()),
             },
             key: ChannelKey::RomFile(ROM_ID),
             states: self.states_dir().is_dir().then(|| super::channels::Here {

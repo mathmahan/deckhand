@@ -102,7 +102,7 @@ fn at(secs: u64) -> SystemTime {
 }
 
 /// The play session from `start` to `end`, if it was one: long enough to be play (see
-/// [`crate::launch::MIN_SESSION`]) and not so long it can only be a marker left behind.
+/// [`crate::launch::play_session`]) and not so long it can only be a marker left behind.
 fn session(rom_id: i64, start: SystemTime, end: SystemTime) -> Option<PlaySession> {
     (end.duration_since(start).ok()? <= LONGEST).then(|| crate::launch::play_session(rom_id, start, end)).flatten()
 }

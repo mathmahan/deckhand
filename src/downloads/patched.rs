@@ -428,7 +428,7 @@ fn in_use(dir: &Path, name: &str) -> bool {
         })
 }
 
-/// Fetch a version — see [`super::fetch`], whose half this is for an item with [`QueueItem::inside`].
+/// Fetch a version — see [`super::fetch()`], whose half this is for an item with [`QueueItem::inside`].
 ///
 /// One file goes in the platform folder as the game does; a disc set, and what an archive holds, go
 /// in a folder of the version's own. Whatever it is, the file it starts from ends up with the

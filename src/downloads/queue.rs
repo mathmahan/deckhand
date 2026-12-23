@@ -434,7 +434,7 @@ impl Downloads {
         self.installed.values().filter(|i| same_host(&i.host, &self.host))
     }
 
-    /// Record games found already on disk — see [`detect`] — for this server, skipping any a record
+    /// Record games found already on disk — see [`super::detect`] — for this server, skipping any a record
     /// already names. Answers how many were new.
     pub fn adopt(&mut self, found: Vec<Installed>) -> usize {
         let mut added = 0;
@@ -456,7 +456,7 @@ impl Downloads {
         added
     }
 
-    /// Every file a record holds, by full path — what [`detect`] must not claim for another game.
+    /// Every file a record holds, by full path — what [`super::detect`] must not claim for another game.
     pub fn claimed(&self) -> HashSet<PathBuf> {
         self.installed.values().chain(&self.away).chain(&self.astray).flat_map(|i| i.files.iter().map(|f| i.dir.join(f))).collect()
     }
@@ -638,7 +638,7 @@ impl Downloads {
     }
 
     /// Put `record` in place of the one it is a new version of — what is here of a game after part
-    /// of it went ([`shed`]). Nothing, when that record has gone meanwhile.
+    /// of it went ([`super::shed`]). Nothing, when that record has gone meanwhile.
     pub fn replace(&mut self, record: Installed) {
         let key: (std::sync::Arc<str>, i64) = (record.host.as_str().into(), record.rom_id);
         if let Some(slot) = self.installed.get_mut(&key) {

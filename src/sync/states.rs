@@ -212,7 +212,7 @@ fn duckstation_picture(state: &[u8]) -> Option<Vec<u8>> {
 
 /// Whether `name` is a save state RetroArch keeps for the content `stem`: one of its [`Slot`]s.
 ///
-/// What tells a changed file in the state folder from another game's — see [`super::banks`].
+/// What tells a changed file in the state folder from another game's — see [`super::sweep::banks`].
 pub(super) fn is_slot_of(name: &str, stem: &str) -> bool {
     Slot::of_file(name, stem).is_some()
 }
