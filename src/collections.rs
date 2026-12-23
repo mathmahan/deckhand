@@ -14,7 +14,7 @@
 
 use std::collections::{HashMap, HashSet};
 
-use crate::app::Direction;
+use crate::direction::Direction;
 use crate::config::Connection;
 use crate::focus::{CARD_COLS, CardFocus};
 use crate::library::{Game, Library};

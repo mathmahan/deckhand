@@ -302,8 +302,8 @@ impl CardFocus {
     }
 
     /// Move the cursor. Edges clamp — this page has nowhere to hand off to.
-    pub fn step(&mut self, direction: crate::app::Direction, count: usize) -> bool {
-        use crate::app::Direction::*;
+    pub fn step(&mut self, direction: crate::direction::Direction, count: usize) -> bool {
+        use crate::direction::Direction::*;
         if count == 0 {
             return false;
         }
@@ -430,13 +430,13 @@ impl BrowseFocus {
     /// Move the cursor over the grid as `packing` lays it out.
     pub fn step(
         &mut self,
-        direction: crate::app::Direction,
+        direction: crate::direction::Direction,
         packing: &crate::grid::Packing,
         chip_count: usize,
         letter_count: usize,
         system_count: usize,
     ) -> bool {
-        use crate::app::Direction::*;
+        use crate::direction::Direction::*;
         let count = packing.len();
         let before = (self.zone, self.index, self.chip, self.letter, self.system);
         match self.zone {
@@ -570,7 +570,7 @@ impl DownloadsFocus {
 #[cfg(test)]
 mod page_cursor_tests {
     use super::*;
-    use crate::app::Direction::*;
+    use crate::direction::Direction::*;
 
     #[test]
     fn the_downloads_cursor_clamps_into_a_list_that_shrank_under_it() {

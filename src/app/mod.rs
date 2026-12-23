@@ -25,6 +25,7 @@ use crate::collections::Scope;
 use crate::frames::FrameLog;
 use crate::config::{Connection, Settings};
 use crate::covers::{self, Cover, CoverMeta, Covers};
+use crate::direction::Direction;
 use crate::downloads::{self, Downloads, QueueItem};
 use crate::focus::HomeFocus;
 use crate::library::{home_shelves, Game, Library, Shelf, System};
@@ -361,14 +362,6 @@ pub enum Message {
     StopAsked,
     /// A finished download's BIOS and save pull came back, with whatever is worth saying about it.
     Readied(i64, Vec<String>),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Direction {
-    Up,
-    Down,
-    Left,
-    Right,
 }
 
 /// `rom_count` per system slug, off the platform list — the stamp a cached library is

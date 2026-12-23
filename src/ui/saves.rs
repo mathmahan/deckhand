@@ -293,8 +293,8 @@ fn levels<'a>(ctx: &SavesContext<'a>, channels: Option<&GameChannels>) -> Elemen
     let here = ctx.focus.level;
     let pills = row![
         container(key("L2")).padding([0, 4]),
-        chip(all, here == Level::Channels, false, Message::Nav(crate::app::Direction::Left)),
-        chip(open, here == Level::History, false, Message::Nav(crate::app::Direction::Right)),
+        chip(all, here == Level::Channels, false, Message::Nav(crate::direction::Direction::Left)),
+        chip(open, here == Level::History, false, Message::Nav(crate::direction::Direction::Right)),
         container(key("R2")).padding([0, 4]),
     ]
     .spacing(4)
