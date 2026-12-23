@@ -40,7 +40,8 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 
 use super::layout::{self, extension, safe_name};
-use super::{choice, detect, extract, Installed, Phase, QueueItem, PROGRESS_INTERVAL};
+use super::fetch::{PROGRESS_INTERVAL, make_dir, room_for, still_the_game, system_dir};
+use super::{choice, detect, extract, Installed, Phase, QueueItem};
 use crate::config::Connection;
 use crate::romm::models::{ChannelKey, RomDetail, RomFile};
 use crate::romm::RommClient;
@@ -427,7 +428,7 @@ fn in_use(dir: &Path, name: &str) -> bool {
         })
 }
 
-/// Fetch a version — see [`super::fetch`], whose half this is for an item with [`QueueItem::inside`].
+/// Fetch a version — see [`super::fetch()`], whose half this is for an item with [`QueueItem::inside`].
 ///
 /// One file goes in the platform folder as the game does; a disc set, and what an archive holds, go
 /// in a folder of the version's own. Whatever it is, the file it starts from ends up with the
@@ -443,7 +444,7 @@ pub(super) async fn fetch(
 ) -> Result<Installed, String> {
     let detail = client.fetch_rom_detail(conn, inside.rom_id).await.map_err(|e| e.to_string())?;
     let stamp = detail.stamp();
-    super::still_the_game(item, &detail, stamp.as_ref())?;
+    still_the_game(item, &detail, stamp.as_ref())?;
     let find = |id: i64| detail.files.iter().find(|f| f.id == id && !f.missing_from_fs);
     let gone = || "RomM no longer has the files of this version — open the game again to choose".to_string();
     let ids = item.files.clone().unwrap_or_else(|| file_of(item.rom_id).into_iter().collect());
@@ -454,8 +455,8 @@ pub(super) async fn fetch(
     };
 
     let slug = detail.platform_slug.clone().unwrap_or_else(|| item.system_id.clone());
-    let dir = super::system_dir(roms_root, &slug);
-    super::make_dir(&dir)?;
+    let dir = system_dir(roms_root, &slug);
+    make_dir(&dir)?;
     // What a patched game arrives as is the game's own file: RomM opens a `.zip` and closes it again.
     let first = onto.unwrap_or(files[0]);
     let single = onto.is_some() || files.len() == 1;
@@ -477,7 +478,7 @@ pub(super) async fn fetch(
     };
 
     let total: u64 = onto.map_or_else(|| files.iter().map(|f| f.size()).sum(), RomFile::size);
-    super::room_for(&dir, if unpacks { total * 2 } else { total })?;
+    room_for(&dir, if unpacks { total * 2 } else { total })?;
     let total = total.max(1);
     let mut written = Written { files: Vec::new(), folder: folder.as_ref().map(|f| dir.join(f)) };
     let mut last_report = Instant::now() - PROGRESS_INTERVAL;

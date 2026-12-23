@@ -400,7 +400,7 @@ fn assemble(game: Game<'_>, request: sigil::Request, tag: String, old: Vec<Threa
 fn retroarch(game: Game<'_>, core: Option<&str>, install: &Install) -> Result<(sigil::Request, String, Vec<Thread>), String> {
     let install = install.for_game(game.rom, core);
     let saves = install.game_saves(game.rom, core);
-    let save = super::launched(&saves).ok_or("RetroArch files saves by core, and which core runs this game is not known")?;
+    let save = super::one_game::launched(&saves).ok_or("RetroArch files saves by core, and which core runs this game is not known")?;
     // Without a core named, the one whose folder the save was found in.
     let core = core.map(str::to_string).or_else(|| (save.emulator != "retroarch").then(|| save.emulator.clone()));
     let layout = core.as_deref().map(layout_of_core).unwrap_or_else(|| "libretro".into());
@@ -430,7 +430,7 @@ fn retroarch(game: Game<'_>, core: Option<&str>, install: &Install) -> Result<(s
         profile: None,
         game_ids: ids.iter().map(sigil::Identity::title_id).filter(|id| !id.is_empty()).collect(),
     };
-    let old = super::retroarch_thread(game.rom_id, game.stamp.cloned(), save);
+    let old = super::one_game::retroarch_thread(game.rom_id, game.stamp.cloned(), save);
     Ok((request, save.emulator.clone(), vec![old]))
 }
 
@@ -688,7 +688,7 @@ mod tests {
         let install = super::super::retroarch::locate(settings.retroarch_config.as_deref());
         for installed in crate::downloads::installed(&store, &host) {
             let plan = crate::emulators::Plan::new(&settings, &installed);
-            let Some(runner) = super::super::runner(&plan) else {
+            let Some(runner) = super::super::one_game::runner(&plan) else {
                 println!("{:<44} {:?}: not synced", plan.title, plan.emulator);
                 continue;
             };
@@ -784,7 +784,7 @@ mod tests {
     /// The game's thread as a sync finds it, the engine before sigil's `.srm` among what it knows.
     fn thread_of(request: &sigil::Request, srm: &Path) -> Thread {
         let stem = request.content.file_stem().unwrap().to_string_lossy().into_owned();
-        let old = super::super::retroarch_thread(
+        let old = super::super::one_game::retroarch_thread(
             ROM,
             None,
             &super::super::retroarch::LocalSave { path: srm.into(), stem, content_folder: None, emulator: request.layout.clone() },

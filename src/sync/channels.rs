@@ -1774,7 +1774,7 @@ impl Engine<'_> {
     /// is a push. Where any of them has changed since, there is real progress to weigh and the
     /// engine weighs it as it would any save's.
     fn carried_over(&mut self, thread: &Thread, rom_id: i64, channel_id: &str) -> Option<Agreed> {
-        let super::Place::Sigil(unit) = &thread.place else { return None };
+        let super::threads::Place::Sigil(unit) = &thread.place else { return None };
         let mut found = None;
         for old in &unit.legacy {
             let agreed = self
