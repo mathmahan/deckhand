@@ -57,22 +57,22 @@ pub fn run(args: &[String]) -> Option<i32> {
         // Left running by ES-DE's game-start hook, holding the game's marker until `post` takes it.
         "keep" => {
             if let Some(rom) = Launch::parse(rest).rom {
-                crate::playing::keep(&Settings::config_dir(), &rom);
+                crate::launch::playing::keep(&Settings::config_dir(), &rom);
             }
             Some(0)
         }
         "hooks" => {
             let (ok, lines) = match rest.first().map(String::as_str) {
-                Some("install") => match crate::hooks::install() {
+                Some("install") => match crate::launch::hooks::install() {
                     Ok(steps) => (true, steps),
                     Err(why) => (false, vec![why]),
                 },
-                Some("remove") => match crate::hooks::remove() {
+                Some("remove") => match crate::launch::hooks::remove() {
                     Ok(steps) => (true, steps),
                     Err(why) => (false, vec![why]),
                 },
                 Some("status") | None => {
-                    let (ok, line) = crate::hooks::status().describe();
+                    let (ok, line) = crate::launch::hooks::status().describe();
                     (ok, vec![line])
                 }
                 Some(other) => (false, vec![format!("unknown: {other} — install, remove or status")]),
@@ -235,7 +235,7 @@ impl Context {
         // The library the window last loaded. Reading it from RomM instead would put a minute of
         // requests in front of every launch; a game added since is the cost, and opening Deckhand
         // once picks it up.
-        let library = crate::cache::load(&connection.host)
+        let library = crate::library::cache::load(&connection.host)
             .ok_or("no library on this device yet — open Deckhand once while paired")?
             .library();
         Ok(Self {
@@ -261,9 +261,9 @@ async fn game(rom: PathBuf, core: Option<String>, system: Option<String>, stage:
     let mut ctx = Context::load()?;
     let rom_id = sync::find_rom(&ctx.builds, &rom).ok();
     // `post` ends the play session `pre` started. Taken before anything that can hang, since taking it
-    // is also what lets ES-DE's `keep` go — see `crate::playing`.
+    // is also what lets ES-DE's `keep` go — see `crate::launch::playing`.
     let taken = match stage {
-        Stage::Post => crate::playing::take(&ctx.store, &rom),
+        Stage::Post => crate::launch::playing::take(&ctx.store, &rom),
         Stage::Pre => None,
     };
     // Told the system, ES-DE's own configuration says what runs the game — a core RetroArch files
@@ -382,10 +382,10 @@ async fn game(rom: PathBuf, core: Option<String>, system: Option<String>, stage:
     if (saves_owed || session_owed)
         && let Some(taken) = &taken
     {
-        crate::playing::owe(store, &rom, taken, rom_id, game.clone(), !session_owed);
+        crate::launch::playing::owe(store, &rom, taken, rom_id, game.clone(), !session_owed);
     }
     if stage == Stage::Pre {
-        crate::playing::start(store, &rom, rom_id, game);
+        crate::launch::playing::start(store, &rom, rom_id, game);
     }
     result
 }

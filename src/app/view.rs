@@ -341,12 +341,12 @@ impl App {
     }
 
     /// The filtered, sorted view of a scope, plus the grid geometry it is laid out with.
-    pub(super) fn scope_view(&self, scope: &Scope) -> (crate::view_model::SystemView<'_>, crate::grid::GridSpec) {
+    pub(super) fn scope_view(&self, scope: &Scope) -> (crate::pages::view_model::SystemView<'_>, crate::pages::grid::GridSpec) {
         let (games, letters, ratio) = {
             let entry = self.browse_entry(scope);
             (entry.games.clone(), entry.letters.clone(), entry.ratio)
         };
-        let view = crate::view_model::SystemView { games: games.into_iter().map(|at| self.library.at(at)).collect(), letters };
+        let view = crate::pages::view_model::SystemView { games: games.into_iter().map(|at| self.library.at(at)).collect(), letters };
         (view, self.grid_spec_for(ratio))
     }
 
@@ -384,10 +384,10 @@ impl App {
                     shapes
                         .into_iter()
                         .max_by_key(|(id, n)| (*n, std::cmp::Reverse(*id)))
-                        .map_or(crate::systems::SystemConfig::DEFAULT_RATIO, |(id, _)| self.library.cover_ratio(id))
+                        .map_or(crate::library::systems::SystemConfig::DEFAULT_RATIO, |(id, _)| self.library.cover_ratio(id))
                 }
             };
-            let view = crate::view_model::SystemView::of_games(games, self.filter, self.sort, &self.favourites, &installed);
+            let view = crate::pages::view_model::SystemView::of_games(games, self.filter, self.sort, &self.favourites, &installed);
             let entry = BrowseEntry {
                 games: view.games.iter().filter_map(|g| self.library.index_of(g.rom_id)).collect(),
                 letters: view.letters,
@@ -407,14 +407,14 @@ impl App {
     }
 
     /// A scope's grid geometry on the current window.
-    pub(super) fn grid_spec(&self, scope: &Scope) -> crate::grid::GridSpec {
+    pub(super) fn grid_spec(&self, scope: &Scope) -> crate::pages::grid::GridSpec {
         self.grid_spec_for(self.scope_ratio(scope))
     }
 
-    pub(super) fn grid_spec_for(&self, ratio: f32) -> crate::grid::GridSpec {
-        crate::grid::grid_for(
+    pub(super) fn grid_spec_for(&self, ratio: f32) -> crate::pages::grid::GridSpec {
+        crate::pages::grid::grid_for(
             ratio,
-            crate::grid::usable_width_for(self.content_width),
+            crate::pages::grid::usable_width_for(self.content_width),
             self.settings.ui_scale,
             self.settings.grid_density,
         )
@@ -436,8 +436,8 @@ impl App {
     /// bar, the header, the system pills and the chips, so this always over-states its viewport.
     /// That is the safe direction — a window a little too tall builds a couple of spare rows, where
     /// one too short leaves a band of the page empty.
-    pub(super) fn grid_rows(&self, spec: &crate::grid::GridSpec, row_count: usize) -> std::ops::Range<usize> {
-        crate::grid::rows_in_view(
+    pub(super) fn grid_rows(&self, spec: &crate::pages::grid::GridSpec, row_count: usize) -> std::ops::Range<usize> {
+        crate::pages::grid::rows_in_view(
             spec,
             row_count,
             self.grid_scroll,
@@ -447,7 +447,7 @@ impl App {
     }
 
     /// The same window as [`App::grid_rows`], as game indices — what the art fetch works in.
-    pub(super) fn grid_window(&self, spec: &crate::grid::GridSpec, packing: &crate::grid::Packing) -> std::ops::Range<usize> {
+    pub(super) fn grid_window(&self, spec: &crate::pages::grid::GridSpec, packing: &crate::pages::grid::Packing) -> std::ops::Range<usize> {
         let rows = self.grid_rows(spec, packing.rows().len());
         match (packing.rows().get(rows.start), rows.end.checked_sub(1).and_then(|last| packing.rows().get(last))) {
             (Some(first), Some(last)) if !rows.is_empty() => first.start..last.end,
@@ -456,16 +456,16 @@ impl App {
     }
 
     /// Each game's tile width at the grid's one height: its system's cover shape, so a collection
-    /// mixing systems shows every cover whole at its own width — see [`crate::grid::Packing`]. The
+    /// mixing systems shows every cover whole at its own width — see [`crate::pages::grid::Packing`]. The
     /// system's shape rather than each scan's measured one, because that is known before any art
     /// arrives: sized by the art, rows would re-pack under the cursor as the covers loaded.
-    pub(super) fn packing(&self, view: &crate::view_model::SystemView<'_>, spec: &crate::grid::GridSpec) -> crate::grid::Packing {
+    pub(super) fn packing(&self, view: &crate::pages::view_model::SystemView<'_>, spec: &crate::pages::grid::GridSpec) -> crate::pages::grid::Packing {
         let widths = view.games.iter().map(|g| spec.tile_h * self.library.cover_ratio(&g.system_id)).collect();
-        crate::grid::Packing::pack(widths, crate::grid::usable_width_for(self.content_width))
+        crate::pages::grid::Packing::pack(widths, crate::pages::grid::usable_width_for(self.content_width))
     }
 
     /// A scope's grid geometry and packing, for a caller that needs no more of the view.
-    pub(super) fn layout(&self, scope: &Scope) -> (crate::grid::GridSpec, crate::grid::Packing) {
+    pub(super) fn layout(&self, scope: &Scope) -> (crate::pages::grid::GridSpec, crate::pages::grid::Packing) {
         let (view, spec) = self.scope_view(scope);
         let packing = self.packing(&view, &spec);
         (spec, packing)

@@ -262,14 +262,14 @@ pub struct DetailContext<'a> {
     /// Where the cursor sits in the system, so the header can say "3 of 374".
     pub position: Option<usize>,
     /// The game's save channels on RomM, once asked — the stats strip counts them.
-    pub saves: Option<&'a crate::game_saves::GameChannels>,
+    pub saves: Option<&'a crate::sync::game_saves::GameChannels>,
     /// One of its builds is in Steam's library, added from here.
     pub in_steam: bool,
     /// One of its builds is in RomM's favourites.
     pub favourite: bool,
     /// RetroAchievements' list for the game, once asked; None while it is on its way, or for a game
     /// with none.
-    pub achievements: Option<&'a Result<std::sync::Arc<crate::achievements::GameAchievements>, String>>,
+    pub achievements: Option<&'a Result<std::sync::Arc<crate::library::achievements::GameAchievements>, String>>,
     /// RomM has extras of the build on this device to offer — see [`Action::Extras`].
     pub extras: bool,
     /// RomM has others of the game to put beside the one here — see [`Action::Versions`].
@@ -401,7 +401,7 @@ fn facts<'a>(ctx: &DetailContext<'a>) -> Element<'a, Message> {
         what = what.push(crate::ui::home::tag(words, false));
     }
     // Which playthrough a sync of this game would take, where that is worth saying — see
-    // [`crate::game_saves::GameChannels::playthrough_to_name`]. Filled, because it is this device's
+    // [`crate::sync::game_saves::GameChannels::playthrough_to_name`]. Filled, because it is this device's
     // own standing, like the eyebrow's: a playthrough is taken per device, and another device may
     // be on another.
     if let Some(label) = ctx.saves.and_then(|saves| saves.playthrough_to_name()) {
@@ -606,7 +606,7 @@ fn achievements<'a>(ctx: &DetailContext<'a>) -> Option<Element<'a, Message>> {
 }
 
 /// The opened list: a note to link an account where none is, then a row per achievement.
-fn achievement_rows<'a>(ctx: &DetailContext<'a>, game: &crate::achievements::GameAchievements) -> Element<'a, Message> {
+fn achievement_rows<'a>(ctx: &DetailContext<'a>, game: &crate::library::achievements::GameAchievements) -> Element<'a, Message> {
     let list = &game.list;
     let mut rows = column![].spacing(8);
     for achievement in list.iter().take(ACHIEVEMENTS_SHOWN) {

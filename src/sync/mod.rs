@@ -45,6 +45,7 @@ mod builds;
 mod channel_keys;
 mod conflict;
 mod file_run;
+pub mod game_saves;
 mod index;
 pub mod leftovers;
 pub(crate) mod names;
@@ -61,6 +62,7 @@ pub mod threads;
 pub mod standalone;
 pub mod states;
 pub mod units;
+pub mod watch;
 #[cfg(test)]
 mod scenarios;
 #[cfg(test)]

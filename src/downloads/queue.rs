@@ -1103,11 +1103,11 @@ mod tests {
     fn a_rom_romm_changed_since_it_was_downloaded_is_an_update_and_an_old_record_adopts_a_fingerprint() {
         let store = Store::new("updates");
         let mut downloads = store.downloads();
-        let mut games = crate::fixtures::library(2).all_games().to_vec();
+        let mut games = crate::library::fixtures::library(2).all_games().to_vec();
         games[0].fingerprint = Some(Fingerprint { bytes: 3, md5: Some("new".into()) });
         games[1].fingerprint = Some(Fingerprint { bytes: 3, md5: Some("same".into()) });
         let (a, b) = (games[0].rom_id, games[1].rom_id);
-        let library = Library::new(crate::fixtures::library(2).systems, games);
+        let library = Library::new(crate::library::fixtures::library(2).systems, games);
 
         let dir = store.0.join("roms");
         let mut changed = installed_in(&dir, a, &["a.sfc"]);
@@ -1131,10 +1131,10 @@ mod tests {
     fn an_extra_leaves_the_game_as_it_was_and_dismissing_a_failed_one_leaves_the_game_here() {
         let store = Store::new("failed-extra");
         let mut downloads = store.downloads();
-        let mut games = crate::fixtures::library(1).all_games().to_vec();
+        let mut games = crate::library::fixtures::library(1).all_games().to_vec();
         games[0].fingerprint = Some(Fingerprint { bytes: 3, md5: Some("new".into()) });
         let a = games[0].rom_id;
-        let library = Library::new(crate::fixtures::library(1).systems, games);
+        let library = Library::new(crate::library::fixtures::library(1).systems, games);
         let mut record = installed_in(&store.0.join("roms"), a, &["a.sfc"]);
         record.fingerprint = Some(Fingerprint { bytes: 3, md5: Some("old".into()) });
         downloads.enqueue(item(a));
@@ -1172,7 +1172,7 @@ mod tests {
                 ..Default::default()
             })
             .collect();
-        Library::new(crate::fixtures::library(1).systems, games)
+        Library::new(crate::library::fixtures::library(1).systems, games)
     }
 
     fn stamp(stem: &str, born: &str) -> Option<Stamp> {

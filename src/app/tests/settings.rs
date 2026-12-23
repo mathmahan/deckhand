@@ -85,7 +85,7 @@ fn settings_shows_a_section_at_a_time_walked_with_the_triggers() {
 
 #[test]
 fn a_field_takes_keys_the_pad_and_a_paste_and_is_cancelled_or_saved() {
-    use crate::gamepad::Pad;
+    use crate::input::gamepad::Pad;
     let (mut app, _) = App::new(Some(0));
     let _ = app.update(Message::TabSelected(Tab::Settings));
     let _ = app.type_launch_command();
@@ -93,7 +93,7 @@ fn a_field_takes_keys_the_pad_and_a_paste_and_is_cancelled_or_saved() {
 
     // A keyboard types, the pad presses keys, and neither reaches the page underneath.
     let _ = app.update(Message::KeyChar("ab[".into(), false));
-    let _ = app.update(Message::KeyChar(crate::search::BACKSPACE.to_string(), false));
+    let _ = app.update(Message::KeyChar(crate::pages::search::BACKSPACE.to_string(), false));
     let _ = app.update(Message::CycleTab(1));
     assert!(matches!(app.screen, Screen::Browsing(Route::Settings)), "Tab does not leave the field");
     let _ = app.update(Message::Pad(Pad::Nav(Direction::Up)));

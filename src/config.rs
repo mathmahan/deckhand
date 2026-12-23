@@ -40,7 +40,7 @@ pub struct Settings {
     pub connection: Option<Connection>,
     #[serde(default = "default_ui_scale")]
     pub ui_scale: f32,
-    /// Columns added to (or taken from) every Browse grid — see [`crate::grid::density`].
+    /// Columns added to (or taken from) every Browse grid — see [`crate::pages::grid::density`].
     #[serde(default)]
     pub grid_density: i32,
     /// The `retroarch.cfg` save sync reads, for an install it does not find on its own — a
@@ -69,7 +69,7 @@ pub struct Settings {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub storage_budget_gb: Option<u64>,
     /// Saves are synced as they change, while the window is open, not only around a launch — see
-    /// [`crate::watch`]. On unless turned off.
+    /// [`crate::sync::watch`]. On unless turned off.
     #[serde(default = "on", skip_serializing_if = "is_on")]
     pub watch_saves: bool,
     /// Play boots straight into the game's newest save state, where there is one on this device, and

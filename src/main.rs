@@ -4,51 +4,31 @@
 //! saves and states in step with it — from the window, or around a game another launcher starts
 //! (`deckhand pre|post`, in `cli`).
 
-mod achievements;
-mod animation;
-mod bios;
 mod app;
-mod cache;
 mod cli;
 mod config;
-mod collections;
 mod covers;
-mod direction;
 mod downloads;
 mod emulators;
-mod fixtures;
 mod files;
-mod focus;
-mod frames;
-mod game_saves;
-mod gamepad;
-mod grid;
-mod hooks;
+mod input;
 mod launch;
 mod library;
 mod locked;
 mod memory;
-mod playing;
+mod pages;
 mod processes;
 mod qr_pairing;
 mod release;
-mod retrodeck;
-mod search;
+mod romm;
 mod sigil;
 mod steam;
-mod romm;
-#[cfg(test)]
-mod fake_romm;
-#[cfg(test)]
-mod stub_server;
-mod switch_firmware;
 mod sync;
-mod systems;
+#[cfg(test)]
+mod testing;
 mod theme;
 mod timestamps;
 mod ui;
-mod view_model;
-mod watch;
 
 use app::App;
 

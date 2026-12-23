@@ -1689,7 +1689,7 @@ mod tests {
             "id": 77, "rom_id": 1, "file_name": "GQQZ01.s03", "emulator": "dolphin",
             "updated_at": "2026-07-01T10:00:00Z", "download_path": "/api/raw/assets/states/77.s03",
         });
-        let (host, requests) = crate::stub_server::start_recording(vec![("POST /api/states", 201, created.to_string())]).await;
+        let (host, requests) = crate::testing::stub_server::start_recording(vec![("POST /api/states", 201, created.to_string())]).await;
         let conn = Connection { host, token: "t".into(), insecure: false, token_id: None, token_name: None, device_id: None };
         let client = RommClient::new().unwrap();
         let mut run = Run::with_index(&client, &conn, &dir.join("store"), dir.clone(), "state-index.json");

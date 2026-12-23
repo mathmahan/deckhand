@@ -3,7 +3,7 @@
 //! The system list down the left edge on a glass panel, and beside it, top to bottom: the game under
 //! the cursor in a spotlight as on Home's, over its screenshot; the filter and sort pills; and the
 //! grid, with the A-Z rail pinned to its right edge. The list and the rail are part of the width
-//! budget rather than overlays, because the grid geometry in [`crate::grid`] is only meaningful if
+//! budget rather than overlays, because the grid geometry in [`crate::pages::grid`] is only meaningful if
 //! the width it divides up is the width tiles actually get.
 
 use iced::widget::text::LineHeight;
@@ -14,13 +14,13 @@ use iced_fonts::lucide;
 
 use crate::app::Message;
 use crate::covers::Covers;
-use crate::focus::{BrowseFocus, BrowseZone};
-use crate::grid::{self, GridSpec};
-use crate::collections::Scope;
+use crate::pages::focus::{BrowseFocus, BrowseZone};
+use crate::pages::grid::{self, GridSpec};
+use crate::pages::collections::Scope;
 use crate::library::Game;
 use crate::theme::{self, alpha, glass};
 use crate::ui::home;
-use crate::view_model::{Filter, Sort, SystemView};
+use crate::pages::view_model::{Filter, Sort, SystemView};
 
 /// How far an unfocused tile is dimmed.
 ///
@@ -157,9 +157,9 @@ pub struct BrowseContext<'a> {
     /// [`crate::downloads`].
     pub downloads: &'a crate::downloads::Downloads,
     pub spec: GridSpec,
-    /// Which tiles share a row, and how wide each is — see [`crate::grid::Packing`].
-    pub packing: crate::grid::Packing,
-    /// The rows worth building — see [`crate::grid::rows_in_view`]. Everything outside it is
+    /// Which tiles share a row, and how wide each is — see [`crate::pages::grid::Packing`].
+    pub packing: crate::pages::grid::Packing,
+    /// The rows worth building — see [`crate::pages::grid::rows_in_view`]. Everything outside it is
     /// replaced by a spacer of exactly the height those rows would have taken, so the grid's total
     /// height, its scroll geometry and [`row_top`] are all unchanged by the window moving.
     pub rows: std::ops::Range<usize>,
@@ -167,11 +167,11 @@ pub struct BrowseContext<'a> {
     pub sort: Sort,
     /// Chip counts, so each chip states how much it would leave you with before you press it.
     pub counts: ChipCounts,
-    /// The focus cross-fade, and the instant to read it at — see [`crate::animation`].
-    pub fade: &'a crate::animation::FocusFade,
+    /// The focus cross-fade, and the instant to read it at — see [`crate::ui::animation`].
+    pub fade: &'a crate::ui::animation::FocusFade,
     pub now: std::time::Instant,
     /// The card under the mouse pointer, if any.
-    pub hovered: Option<crate::animation::Cursor>,
+    pub hovered: Option<crate::ui::animation::Cursor>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -551,7 +551,7 @@ fn grid_column<'a>(ctx: BrowseContext<'a>, grid_focused: bool) -> Element<'a, Me
         let mut tiles = row![].spacing(grid::GAP).align_y(Alignment::Start).height(Length::Fixed(row_h));
         for i in row.clone() {
             let focused = grid_focused && focus_index == i;
-            let key = crate::animation::Cursor::BrowseTile(i);
+            let key = crate::ui::animation::Cursor::BrowseTile(i);
             let lit = fade.amount(key, focused, now);
             let size = (packing.width(i), spec.tile_h);
             tiles = tiles.push(tile(games[i], size, lit, key, hovered == Some(key), covers, downloads));
@@ -604,12 +604,12 @@ fn tile<'a>(
     game: &'a crate::library::Game,
     (w, h): (f32, f32),
     lit: f32,
-    key: crate::animation::Cursor,
+    key: crate::ui::animation::Cursor,
     hovered: bool,
     covers: &Covers,
     downloads: &crate::downloads::Downloads,
 ) -> Element<'a, Message> {
-    use crate::animation::{lerp, mix};
+    use crate::ui::animation::{lerp, mix};
 
     let (bright, rest) = home::hover_look(lit, hovered);
 
@@ -752,7 +752,7 @@ mod tests {
     }
 
     fn spec() -> GridSpec {
-        crate::grid::grid_for(1.0, crate::grid::usable_width_for(1280.0), 1.0, 0)
+        crate::pages::grid::grid_for(1.0, crate::pages::grid::usable_width_for(1280.0), 1.0, 0)
     }
 
     /// What the column actually lays out to, given the spacers and the rows between them: each

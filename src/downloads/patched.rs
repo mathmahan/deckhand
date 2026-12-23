@@ -626,7 +626,7 @@ mod tests {
     use std::io::Write;
 
     use super::*;
-    use crate::stub_server;
+    use crate::testing::stub_server;
 
     /// A game RomM keeps in a folder of its own, `Golden Tactics`: each file its id, the folder below
     /// the game's, its name and its bytes. RomM's category is the first folder's name — but a patch's,

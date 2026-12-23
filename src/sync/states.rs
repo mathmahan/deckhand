@@ -482,7 +482,7 @@ mod tests {
 
     use crate::config::Connection;
     use crate::romm::RommClient;
-    use crate::stub_server;
+    use crate::testing::stub_server;
 
     #[test]
     fn a_slot_is_named_for_the_file_retroarch_writes_it_to_and_read_back_from_it() {

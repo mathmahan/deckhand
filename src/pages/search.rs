@@ -15,7 +15,7 @@
 //! The page is an on-screen keyboard over a list of results, because a pad has no keys to type
 //! with. A real keyboard types straight into the query as well.
 
-use crate::direction::Direction;
+use crate::input::Direction;
 use crate::library::Library;
 #[cfg(test)]
 use crate::library::Game;
@@ -248,7 +248,7 @@ mod tests {
 
     #[test]
     fn a_game_is_found_by_its_other_names_too() {
-        let base = crate::fixtures::library(3);
+        let base = crate::library::fixtures::library(3);
         let mut games: Vec<Game> = base.all_games().to_vec();
         games[0].title = "Golden Tactics".into();
         games[1].title = "Tsuki no Kiroku 3".into();

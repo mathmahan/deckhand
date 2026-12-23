@@ -26,11 +26,11 @@ use iced::{
 
 use iced_fonts::lucide;
 
-use crate::animation::{lerp, mix, Backdrop, Cursor, FocusFade, Glide};
+use crate::ui::animation::{lerp, mix, Backdrop, Cursor, FocusFade, Glide};
 use crate::app::Message;
 use crate::covers::{self, Covers, Kind};
 use crate::downloads::{human_bytes, Downloads, SyncState};
-use crate::focus::HomeFocus;
+use crate::pages::focus::HomeFocus;
 use crate::library::{Game, Library, Shelf};
 use crate::theme::{self, MARGIN, alpha};
 use crate::ui::tab_bar::glyph;

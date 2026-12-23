@@ -162,7 +162,7 @@ impl App {
             }
             Message::CollectionKindPicked(index) => {
                 self.collections_focus.show(index);
-                self.collections_focus.zone = crate::collections::Zone::Cards;
+                self.collections_focus.zone = crate::pages::collections::Zone::Cards;
                 Task::batch([self.scroll_page_to_top(), self.fetch_art()])
             }
             Message::OpenDetail(rom_id) => {
@@ -207,7 +207,7 @@ impl App {
                     Screen::Browsing(route) => route.clone(),
                     _ => return Task::none(),
                 };
-                self.saves_focus = crate::game_saves::SavesFocus::opening();
+                self.saves_focus = crate::sync::game_saves::SavesFocus::opening();
                 self.screen = Screen::Browsing(Route::Saves { rom_id, from: Box::new(from) });
                 // Asked again on the way in: a launch since the detail page opened may have moved it.
                 self.load_saves(rom_id)
@@ -237,7 +237,7 @@ impl App {
                     return Task::none();
                 }
                 let fetch = match self.open_channel(rom_id) {
-                    Some(id) if self.saves_focus.level == crate::game_saves::Level::History => self.load_history(id.to_string(), None),
+                    Some(id) if self.saves_focus.level == crate::sync::game_saves::Level::History => self.load_history(id.to_string(), None),
                     _ => Task::none(),
                 };
                 Task::batch([fetch, self.fetch_art()])
@@ -337,7 +337,7 @@ impl App {
             Message::KeyChar(key, control) => {
                 if matches!(self.screen, Screen::Browsing(Route::Search { .. })) && !control {
                     for c in key.chars().flat_map(char::to_lowercase) {
-                        if c.is_alphanumeric() || c == ' ' || c == crate::search::BACKSPACE {
+                        if c.is_alphanumeric() || c == ' ' || c == crate::pages::search::BACKSPACE {
                             self.search_focus.type_char(c);
                         }
                     }
@@ -521,7 +521,7 @@ impl App {
                 // Inside a playthrough, back is out to the game's playthroughs: the Saves page has
                 // two levels, and leaving it from the second would skip the first.
                 if matches!(self.screen, Screen::Browsing(Route::Saves { .. }))
-                    && self.saves_focus.level == crate::game_saves::Level::History
+                    && self.saves_focus.level == crate::sync::game_saves::Level::History
                 {
                     self.saves_focus.leave();
                     return self.scroll_cursor_into_view();

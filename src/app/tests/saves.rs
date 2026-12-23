@@ -13,7 +13,7 @@ fn the_save_folders_are_not_looked_over_while_a_game_from_here_runs_or_a_sync_do
     app.save_sync = SaveSync::Idle;
     assert!(app.update(Message::WatchTick).units() > 0, "looked over off the UI thread");
     assert_eq!(app.update(Message::WatchTick).units(), 0, "and not twice at once");
-    let _ = app.update(Message::WatchScanned(None, crate::watch::Snapshot::default()));
+    let _ = app.update(Message::WatchScanned(None, crate::sync::watch::Snapshot::default()));
     assert!(!app.looking);
     // A setting written by default stays out of the file, and off is kept.
     let off = Settings { watch_saves: false, ..Settings::default() };
@@ -37,13 +37,13 @@ fn a_conflict_takes_the_keys_until_it_is_answered_and_the_answer_reaches_the_syn
     assert_eq!(app.conflict.as_ref().map(|c| c.keep), Some(Choice::Remote), "the cursor starts on the newer");
 
     // Played-game pad input normally goes nowhere; the chooser is the exception.
-    let _ = app.update(Message::Pad(crate::gamepad::Pad::Nav(Direction::Left)));
+    let _ = app.update(Message::Pad(crate::input::gamepad::Pad::Nav(Direction::Left)));
     assert_eq!(app.conflict.as_ref().map(|c| c.keep), Some(Choice::Local));
     let screen = matches!(app.screen, Screen::Browsing(Route::Home));
     let _ = app.update(Message::Nav(Direction::Down));
     assert!(app.conflict.is_some() && screen == matches!(app.screen, Screen::Browsing(Route::Home)), "other keys do nothing to it");
 
-    let _ = app.update(Message::Pad(crate::gamepad::Pad::Confirm));
+    let _ = app.update(Message::Pad(crate::input::gamepad::Pad::Confirm));
     assert!(app.conflict.is_none());
     assert_eq!(answer.try_recv().unwrap(), Some(Choice::Local));
     assert!(app.banner.as_deref().unwrap().contains("keeping this device's Game.srm"), "{:?}", app.banner);
@@ -51,7 +51,7 @@ fn a_conflict_takes_the_keys_until_it_is_answered_and_the_answer_reaches_the_syn
 
 #[test]
 fn x_syncs_the_saves_from_the_saves_section_and_nowhere_else() {
-    use crate::gamepad::Pad;
+    use crate::input::gamepad::Pad;
     use crate::ui::settings::Section;
     let (mut app, _) = App::new(Some(60));
     app.settings.connection = None;
@@ -66,7 +66,7 @@ fn x_syncs_the_saves_from_the_saves_section_and_nowhere_else() {
 
 #[test]
 fn the_cloud_opens_what_the_last_sync_did_and_back_returns() {
-    use crate::gamepad::Pad;
+    use crate::input::gamepad::Pad;
     use crate::ui::save_sync::Filter;
     let (mut app, _) = App::new(Some(60));
     app.banner = None;

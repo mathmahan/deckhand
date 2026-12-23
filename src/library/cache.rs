@@ -320,7 +320,7 @@ mod tests {
         let dir = crate::config::test_root().join("cache-roundtrip");
         let _ = std::fs::remove_dir_all(&dir);
         crate::config::TEST_CACHE.with(|cache| *cache.borrow_mut() = Some(dir.clone()));
-        let library = crate::fixtures::library(20);
+        let library = crate::library::fixtures::library(20);
         save("https://romm.local", &library, &[], &HashMap::from([("snes".to_string(), 5)]), Some("2026-10-12T09:00:00Z"));
         let back = load("https://romm.local/").expect("the cache this build writes, read back");
         assert_eq!(back.library().total_games, library.total_games);

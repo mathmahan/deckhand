@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn the_login_screen_is_walked_and_typed_into_with_the_pad_alone() {
-    use crate::gamepad::Pad;
+    use crate::input::gamepad::Pad;
     use crate::ui::login::Row;
     let (mut app, _) = App::new(Some(0));
     app.screen = Screen::Login(LoginState::new("https://".into()));

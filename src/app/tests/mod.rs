@@ -125,7 +125,7 @@ fn with_collections(count: usize) -> (App, Vec<i64>) {
 }
 
 /// A game's channels, and one channel's history, as the page is given them.
-fn a_games_channels(rom_id: i64, channel_id: &str, moments: &[i64]) -> (crate::game_saves::GameChannels, crate::game_saves::History) {
+fn a_games_channels(rom_id: i64, channel_id: &str, moments: &[i64]) -> (crate::sync::game_saves::GameChannels, crate::sync::game_saves::History) {
     use crate::romm::models::{Channel, Snapshot};
     let moment = |id: i64| -> Snapshot {
         serde_json::from_value(serde_json::json!({
@@ -144,13 +144,13 @@ fn a_games_channels(rom_id: i64, channel_id: &str, moments: &[i64]) -> (crate::g
     .unwrap();
     channel.current = snapshots.first().cloned();
     (
-        crate::game_saves::GameChannels {
+        crate::sync::game_saves::GameChannels {
             on_this_device: Some(channel.id.clone()),
             channels: vec![channel],
             device_id: Some("deck".into()),
             ..Default::default()
         },
-        crate::game_saves::History { snapshots, more: false },
+        crate::sync::game_saves::History { snapshots, more: false },
     )
 }
 
@@ -294,7 +294,7 @@ fn a_games_and_its_hacks_playthroughs(app: &mut App, game: &Game) {
         channel.rom_file_id = Some(HACK_FILE);
         channels.channels.push(channel);
     }
-    channels.versions = vec![crate::game_saves::VersionSaves {
+    channels.versions = vec![crate::sync::game_saves::VersionSaves {
         id: HACK,
         label: "Hack · Redux".into(),
         on_this_device: Some("01a26600-0000-7000-8000-000000000020".into()),

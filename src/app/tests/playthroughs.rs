@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn a_games_playthroughs_are_counted_on_its_page_and_its_history_is_walked_inside_one() {
-    use crate::game_saves::Level;
+    use crate::sync::game_saves::Level;
     let mut app = paired_fixtures(12);
     let game = app.library.all_games()[2].clone();
     let _ = app.update(Message::OpenDetail(game.rom_id));

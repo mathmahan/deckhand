@@ -2,13 +2,13 @@
 
 use super::*;
 
-fn retrodeck_look(presence: crate::retrodeck::Presence, scope: Option<crate::retrodeck::Scope>) -> crate::retrodeck::Look {
-    crate::retrodeck::Look { presence, scope, free: Some(40_000_000_000) }
+fn retrodeck_look(presence: crate::emulators::retrodeck::Presence, scope: Option<crate::emulators::retrodeck::Scope>) -> crate::emulators::retrodeck::Look {
+    crate::emulators::retrodeck::Look { presence, scope, free: Some(40_000_000_000) }
 }
 
 #[test]
 fn retrodeck_is_only_offered_once_paired() {
-    use crate::retrodeck::{Presence, Scope};
+    use crate::emulators::retrodeck::{Presence, Scope};
     // Signed out: nothing is offered, wherever it is asked.
     let (mut app, _) = App::new(Some(12));
     assert!(app.settings.connection.is_none());
@@ -23,7 +23,7 @@ fn retrodeck_is_only_offered_once_paired() {
     let _ = app.update(Message::RetroDeckLooked(Offering::Pairing, retrodeck_look(Presence::Missing, Some(Scope::System))));
     let pick = app.pick.as_ref().expect("the offer");
     assert_eq!(pick.picker.title, "Install RetroDECK?");
-    let download = format!("{} to download", downloads::human_bytes(crate::retrodeck::DOWNLOAD_BYTES));
+    let download = format!("{} to download", downloads::human_bytes(crate::emulators::retrodeck::DOWNLOAD_BYTES));
     assert!(pick.picker.note.contains(&download), "{}", pick.picker.note);
     assert_eq!(pick.picker.rows[0].label, "Install RetroDECK");
     assert!(matches!(pick.then, Then::RetroDeck(Some(Scope::System))));
@@ -50,7 +50,7 @@ fn retrodeck_is_only_offered_once_paired() {
 
 #[test]
 fn a_switch_game_with_no_emulator_offers_eden_and_starts_once_it_is_in() {
-    use crate::retrodeck::{Progress, Scope, Stop};
+    use crate::emulators::retrodeck::{Progress, Scope, Stop};
     let mut app = paired_fixtures(12);
     let game = app.library.all_games()[0].clone();
     let _ = app.update(Message::DownloadEvent(crate::downloads::Event::Finished(
@@ -128,8 +128,8 @@ fn pairing_offers_retrodeck_once_the_library_is_in() {
 
 #[test]
 fn retrodeck_s_install_shows_in_settings_and_its_setup_has_the_pad() {
-    use crate::gamepad::Pad;
-    use crate::retrodeck::{Event, Presence, Progress, Stop};
+    use crate::input::gamepad::Pad;
+    use crate::emulators::retrodeck::{Event, Presence, Progress, Stop};
     let mut app = paired_fixtures(12);
     app.screen = Screen::Browsing(Route::Settings);
     app.retrodeck_setup = RetroDeckSetup::Installing(None);

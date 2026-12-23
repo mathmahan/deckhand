@@ -323,7 +323,7 @@ mod tests {
     }
 
     fn game() -> Game {
-        let mut game = crate::fixtures::library(1).all_games()[0].clone();
+        let mut game = crate::library::fixtures::library(1).all_games()[0].clone();
         game.rom_id = 10;
         game.sibling_ids = vec![11];
         game.file_stems = vec![(10, "Embers (USA)".into()), (11, "Embers (Europe)".into())];

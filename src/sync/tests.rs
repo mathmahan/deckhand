@@ -12,7 +12,7 @@ use crate::library::Stamp;
 use crate::romm::RommClient;
 use crate::romm::models::ChannelKey;
 use std::path::PathBuf;
-use crate::stub_server;
+use crate::testing::stub_server;
 
 /// A playthrough holds one save, so a game that keeps several separate ones has none to carry
 /// into one — the same refusal a sweep gives it, before anything is made on RomM.
@@ -262,7 +262,7 @@ async fn a_sync_for_what_changed_takes_up_a_save_state_written_since() {
     // A game started from ES-DE without the hooks, which saved a state while the window sat
     // open: no launch of ours brackets it, so the watcher's sync is what has to carry it. Its
     // save file never changed, so only the bank says this game has anything to send.
-    let server = crate::fake_romm::FakeRomm::start().await;
+    let server = crate::testing::fake_romm::FakeRomm::start().await;
     let device = Device::new("changed-state");
     device.save(&format!("{GOLDEN}.srm"), "progress");
     let roms = device.root.join("roms/snes");

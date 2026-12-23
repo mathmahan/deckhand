@@ -13,9 +13,9 @@ use iced::widget::{self as widget, button, column, container, image, row, scroll
 use iced::{Alignment, ContentFit, Element, Length, Padding};
 
 use crate::app::Message;
-use crate::collections::{CollectionsFocus, Kind, Zone};
+use crate::pages::collections::{CollectionsFocus, Kind, Zone};
 use crate::covers::Covers;
-use crate::focus::CARD_COLS;
+use crate::pages::focus::CARD_COLS;
 use crate::theme::{self, alpha};
 use crate::ui::home::truncate;
 

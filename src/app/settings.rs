@@ -19,14 +19,14 @@ impl App {
                 Task::perform(
                     async move {
                         match off_thread(move || {
-                            let result = if remove { crate::hooks::remove() } else { crate::hooks::install() };
-                            (result, crate::hooks::status())
+                            let result = if remove { crate::launch::hooks::remove() } else { crate::launch::hooks::install() };
+                            (result, crate::launch::hooks::status())
                         })
                         .await
                         {
                             Ok(done) => done,
                             // Where things stand is still worth reading, on the pool like the rest.
-                            Err(why) => (Err(why), off_thread(crate::hooks::status).await.unwrap_or_default()),
+                            Err(why) => (Err(why), off_thread(crate::launch::hooks::status).await.unwrap_or_default()),
                         }
                     },
                     |(result, status)| Message::HooksChanged(result, status),
@@ -75,7 +75,7 @@ impl App {
                 self.set_ui_scale(scale)
             }
             SettingRow::GridDensity => {
-                let Some(&density) = crate::grid::density::STEPS.get(option) else {
+                let Some(&density) = crate::pages::grid::density::STEPS.get(option) else {
                     return Task::none();
                 };
                 self.settings.grid_density = density;
@@ -88,7 +88,7 @@ impl App {
             SettingRow::WatchSaves => {
                 self.settings.watch_saves = option == 1;
                 // Started again from a fresh look, so nothing changed while it was off counts twice.
-                self.watcher = crate::watch::Watcher::default();
+                self.watcher = crate::sync::watch::Watcher::default();
                 Task::none()
             }
             SettingRow::Budget => {

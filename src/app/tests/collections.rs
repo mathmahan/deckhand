@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn the_triggers_walk_the_collection_kinds_and_leave_the_cursor_in_its_band() {
-    use crate::collections::{Kind, Zone};
+    use crate::pages::collections::{Kind, Zone};
     let (mut app, _) = with_collections(30);
     let _ = app.update(Message::TabSelected(Tab::Collections));
     assert_eq!(app.all_collections.kinds(), [Kind::Yours, Kind::Genre]);
@@ -24,7 +24,7 @@ fn the_triggers_walk_the_collection_kinds_and_leave_the_cursor_in_its_band() {
 
 #[test]
 fn a_collection_opens_as_a_grid_that_steps_through_its_kind_and_leads_back_to_the_page() {
-    use crate::collections::Kind;
+    use crate::pages::collections::Kind;
     let (mut app, ids) = with_collections(30);
     let _ = app.update(Message::TabSelected(Tab::Collections));
     assert!(matches!(app.screen, Screen::Browsing(Route::Collections)));
@@ -77,7 +77,7 @@ fn favourites_answer(rom_ids: Vec<i64>) -> Collection {
 
 #[test]
 fn favourites_lead_the_collections_page_as_their_games_and_follow_a_heart() {
-    use crate::collections::Kind;
+    use crate::pages::collections::Kind;
     let (mut app, ids) = with_collections(30);
     let title = |app: &App, id: i64| app.library.game(id).unwrap().title.clone();
     let _ = app.update(Message::TabSelected(Tab::Collections));
@@ -132,7 +132,7 @@ fn favourites_lead_the_collections_page_as_their_games_and_follow_a_heart() {
 
 #[test]
 fn a_collection_made_on_romm_while_the_app_is_open_is_on_the_page_the_next_time_it_opens() {
-    use crate::collections::Kind;
+    use crate::pages::collections::Kind;
     let (mut app, ids) = with_collections(30);
     let testing = Collection {
         id: 2,

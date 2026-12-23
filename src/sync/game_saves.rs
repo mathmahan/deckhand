@@ -20,7 +20,7 @@ use std::path::PathBuf;
 
 use iced::futures::StreamExt;
 
-use crate::direction::Direction;
+use crate::input::Direction;
 use crate::config::Connection;
 use crate::downloads::patched;
 use crate::romm::RommClient;
@@ -336,7 +336,7 @@ mod tests {
     /// server is missing rather than passing that on, which a player can do nothing with.
     #[tokio::test]
     async fn a_romm_without_save_channels_says_what_it_needs_rather_than_its_404() {
-        let server = crate::fake_romm::FakeRomm::start().await;
+        let server = crate::testing::fake_romm::FakeRomm::start().await;
         server.without_save_channels();
         let conn = Connection {
             host: server.host.clone(),
@@ -374,7 +374,7 @@ mod tests {
             };
             serde_json::Value::from(ids.iter().map(of).collect::<Vec<_>>()).to_string()
         };
-        let (host, requests) = crate::stub_server::start_recording(vec![
+        let (host, requests) = crate::testing::stub_server::start_recording(vec![
             ("GET rom_file_id=50", 200, channels(50, &[("game", "2026-09-10T12:00:00Z")])),
             ("GET rom_file_id=51", 200, channels(51, &[("redux", "2026-09-20T12:00:00Z")])),
             ("GET rom_file_id=52", 200, channels(52, &[])),

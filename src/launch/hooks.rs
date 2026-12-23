@@ -161,7 +161,7 @@ pub fn refresh_if_installed() -> Option<String> {
 /// worth holding the launch for — `--timeout` bounds it.
 ///
 /// The game-start hook also leaves `deckhand keep` running behind it, holding the game's play-time
-/// marker until the game-end hook takes it (see [`crate::playing`]). ES-DE waits for the script, not
+/// marker until the game-end hook takes it (see [`crate::launch::playing`]). ES-DE waits for the script, not
 /// for what it leaves in the background, and the sandbox ends `keep` along with ES-DE.
 fn script(command: &str, timeout: u64) -> String {
     let config_home = Settings::config_dir().parent().map(Path::to_path_buf).unwrap_or_default();

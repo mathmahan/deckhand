@@ -18,20 +18,20 @@ use iced::keyboard::{self, key::Named};
 use iced::widget::{button, column, container, row, text, Space};
 use iced::{Alignment, Background, Border, Element, Length, Subscription, Task};
 
-use crate::animation::{Cursor, FocusFade};
+use crate::ui::animation::{Cursor, FocusFade};
 use crate::ui::reveal;
-use crate::cache;
-use crate::collections::Scope;
-use crate::frames::FrameLog;
+use crate::library::cache;
+use crate::pages::collections::Scope;
+use crate::app::frames::FrameLog;
 use crate::config::{Connection, Settings};
 use crate::covers::{self, Cover, CoverMeta, Covers};
-use crate::direction::Direction;
+use crate::input::Direction;
 use crate::downloads::{self, Downloads, QueueItem};
-use crate::focus::HomeFocus;
+use crate::pages::focus::HomeFocus;
 use crate::library::{home_shelves, Game, Library, Shelf, System};
 use crate::romm::models::{Collection, Suggestion};
 use crate::romm::{host_candidates, normalize_code, ApiError, RommClient, RomQuery, FETCH_PARALLELISM};
-use crate::systems;
+use crate::library::systems;
 use crate::theme;
 use crate::ui::home::{home_view, HomeContext};
 use crate::ui::login::{loading_view, login_view, LoginState};
@@ -48,6 +48,7 @@ mod download;
 mod eden;
 mod extras;
 mod folders;
+mod frames;
 mod installs;
 mod library;
 mod navigation;
@@ -85,7 +86,7 @@ type ArtResult = (u64, String, Option<Arc<(iced::widget::image::Handle, CoverMet
 
 /// Filter chips plus sort chips — the Chips band's width, shared by the cursor and the view so the
 /// two cannot disagree about how far Right goes.
-const CHIP_COUNT: usize = crate::view_model::Filter::ALL.len() + crate::view_model::Sort::ALL.len();
+const CHIP_COUNT: usize = crate::pages::view_model::Filter::ALL.len() + crate::pages::view_model::Sort::ALL.len();
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -115,10 +116,10 @@ pub enum Message {
     /// [`App::art_generation`].
     CoverLoaded(u64, String, Option<Arc<(iced::widget::image::Handle, CoverMeta)>>),
 
-    /// RomM's smart and generated collections arrived, or could not — see [`crate::collections`].
-    CollectionsLoaded(Result<crate::collections::Sources, String>),
+    /// RomM's smart and generated collections arrived, or could not — see [`crate::pages::collections`].
+    CollectionsLoaded(Result<crate::pages::collections::Sources, String>),
     /// The player's own collections and smart ones, asked for again as the Collections page opened —
-    /// see [`crate::collections::load_own`]. `edits` is [`App::favourite_edits`] when it was asked.
+    /// see [`crate::pages::collections::load_own`]. `edits` is [`App::favourite_edits`] when it was asked.
     OwnCollectionsLoaded { edits: u64, result: Result<(Vec<Collection>, Option<Vec<Collection>>), String> },
     /// A kind chip on the Collections page was clicked.
     CollectionKindPicked(usize),
@@ -141,8 +142,8 @@ pub enum Message {
     SimilarLoaded(i64, Result<Vec<i64>, String>),
     /// Leave the current page for the one that opened it.
     Back,
-    FilterSelected(crate::view_model::Filter),
-    SortSelected(crate::view_model::Sort),
+    FilterSelected(crate::pages::view_model::Filter),
+    SortSelected(crate::pages::view_model::Sort),
     /// Scroll the grid to a letter's first game, and put the cursor on it.
     JumpToLetter(usize),
     DetailAction(crate::ui::detail::Action),
@@ -232,13 +233,13 @@ pub enum Message {
     /// note that explains it — see [`crate::sync::leftovers`].
     OldRecordsCounted(Result<crate::sync::leftovers::Leftovers, String>),
     /// Where ES-DE's hooks stand, read off the UI thread.
-    HooksRead(crate::hooks::Status),
+    HooksRead(crate::launch::hooks::Status),
     /// A side of the waiting conflict was clicked.
     ConflictChosen(crate::sync::Choice),
     /// RomM registered this install as a device, or registered it again — see [`crate::sync::device`].
     DeviceReady(String),
     /// What installing or removing the hooks did, and where they stand after.
-    HooksChanged(Result<Vec<String>, String>, crate::hooks::Status),
+    HooksChanged(Result<Vec<String>, String>, crate::launch::hooks::Status),
     /// A save sync finished: what it did, or why it could not start.
     SavesSynced(Result<crate::sync::Report, String>),
     /// Time to ask the repository again whether there is a newer Deckhand — see [`crate::release`].
@@ -251,10 +252,10 @@ pub enum Message {
     BannerTick,
     /// The detail page scrolled to this offset — which tells Up whether the page is at its top.
     DetailScrolled(f32),
-    /// Time to look over the save folders for changes — see [`crate::watch`].
+    /// Time to look over the save folders for changes — see [`crate::sync::watch`].
     WatchTick,
     /// What the save folders hold now, looked over off the UI thread.
-    WatchScanned(Option<(Vec<std::path::PathBuf>, WatchFingerprint)>, crate::watch::Snapshot),
+    WatchScanned(Option<(Vec<std::path::PathBuf>, WatchFingerprint)>, crate::sync::watch::Snapshot),
     /// The repository's newest release, or why it could not be read.
     ReleaseChecked(Result<crate::release::Release, String>),
     /// A new version being installed said something: how far it has got, or that it is done.
@@ -311,19 +312,19 @@ pub enum Message {
     /// Where downloads go now, or why that folder could not be used.
     LocationSet(Result<std::path::PathBuf, String>),
 
-    /// A gamepad asked for something — see [`crate::gamepad`].
-    Pad(crate::gamepad::Pad),
+    /// A gamepad asked for something — see [`crate::input::gamepad`].
+    Pad(crate::input::gamepad::Pad),
 
     // Saves
     /// Open a game's Saves page, from its detail page.
     OpenSaves(i64),
     /// A game's save channels, as RomM holds them — keyed by the tile's rom id.
-    SavesLoaded(i64, Result<Arc<crate::game_saves::GameChannels>, String>),
+    SavesLoaded(i64, Result<Arc<crate::sync::game_saves::GameChannels>, String>),
     /// One channel's history, newest first — keyed by the channel's id, since a game's channels are
     /// read one at a time and each is asked for on its own.
-    HistoryLoaded(String, Result<Arc<crate::game_saves::History>, String>),
+    HistoryLoaded(String, Result<Arc<crate::sync::game_saves::History>, String>),
     /// RetroAchievements' list for a game, from RomM's detail of it, for the detail page.
-    AchievementsLoaded(i64, Result<Arc<crate::achievements::GameAchievements>, String>),
+    AchievementsLoaded(i64, Result<Arc<crate::library::achievements::GameAchievements>, String>),
     /// A channel row of the Saves page was clicked: open that channel.
     SavesChannel(usize),
     /// Pin the moment under the Saves page's cursor, or unpin one already pinned: X on the page.
@@ -339,7 +340,7 @@ pub enum Message {
     /// Open the Search page over the current one: `/`, Ctrl+F, or the header's button.
     OpenSearch,
     /// A printable key, as typed: the query on the Search page, a shortcut everywhere else.
-    /// Backspace arrives as [`crate::search::BACKSPACE`].
+    /// Backspace arrives as [`crate::pages::search::BACKSPACE`].
     KeyChar(String, bool),
     /// A key of the on-screen keyboard was pressed.
     SearchKey(char),
@@ -349,13 +350,13 @@ pub enum Message {
     // Playing
     /// News from a running launch: the game has started, or it is over — see [`crate::launch`].
     LaunchEvent(crate::launch::Event),
-    /// Where RetroDECK stands on this device, read for an offer to install it — see [`crate::retrodeck`].
-    RetroDeckLooked(Offering, crate::retrodeck::Look),
+    /// Where RetroDECK stands on this device, read for an offer to install it — see [`crate::emulators::retrodeck`].
+    RetroDeckLooked(Offering, crate::emulators::retrodeck::Look),
     /// News from RetroDECK's install, or its first-run setup.
-    RetroDeckEvent(crate::retrodeck::Event),
+    RetroDeckEvent(crate::emulators::retrodeck::Event),
     /// Where Eden would be installed, read for an offer of it: the game to start once it is in, and
     /// the installation, or None with no Flatpak to put it in — see [`App::look_for_eden`].
-    EdenLooked(Option<i64>, Option<crate::retrodeck::Scope>),
+    EdenLooked(Option<i64>, Option<crate::emulators::retrodeck::Scope>),
     /// News from Eden's install.
     EdenEvent(EdenEvent),
     /// The window is asked to close by a signal: Steam's *Exit game* on Deckhand's own shortcut, or
@@ -430,7 +431,7 @@ enum Screen {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum Route {
     Home,
-    /// Every collection, by kind — see [`crate::collections`].
+    /// Every collection, by kind — see [`crate::pages::collections`].
     Collections,
     /// A grid of one system's games, or one collection's.
     Browse { scope: Scope },
@@ -439,7 +440,7 @@ enum Route {
     Settings,
     /// Search across every system, pushed over the page it was opened from, like a detail page.
     Search { from: Box<Route> },
-    /// One game's saves and states, pushed over its detail page — see [`crate::game_saves`].
+    /// One game's saves and states, pushed over its detail page — see [`crate::sync::game_saves`].
     Saves { rom_id: i64, from: Box<Route> },
     /// What the last sync of every save did, game by game, over the page it was opened from — see
     /// [`crate::ui::save_sync`].
@@ -473,9 +474,9 @@ pub struct App {
     shelves: Vec<Shelf>,
     focus: HomeFocus,
     /// The spotlight's picture, handing over from one game to the next — see [`Backdrop`].
-    backdrop: crate::animation::Backdrop,
+    backdrop: crate::ui::animation::Backdrop,
     /// Home's shelves sliding to the one the cursor is on — see [`Glide`].
-    glide: crate::animation::Glide,
+    glide: crate::ui::animation::Glide,
     /// What a touchpad has scrolled over Home's shelves and not yet spent on a step — see
     /// [`Message::HomeWheel`].
     wheel: f32,
@@ -495,15 +496,15 @@ pub struct App {
     similar: HashMap<i64, Vec<i64>>,
     /// The game last picked at random, which the next pick is not.
     last_random: Option<i64>,
-    collections_focus: crate::collections::CollectionsFocus,
+    collections_focus: crate::pages::collections::CollectionsFocus,
     /// The smart and generated collections as RomM last answered — None until the Collections tab
     /// first asks. The player's own arrive with the library, in [`App::collections`].
-    collection_sources: Option<Result<crate::collections::Sources, String>>,
+    collection_sources: Option<Result<crate::pages::collections::Sources, String>>,
     /// All three, resolved against the library — rebuilt whenever either side changes.
-    all_collections: crate::collections::Collections,
+    all_collections: crate::pages::collections::Collections,
     /// Where the Collections page is scrolled to, mirrored the way [`App::grid_scroll`] is.
     collections_scroll: f32,
-    browse_focus: crate::focus::BrowseFocus,
+    browse_focus: crate::pages::focus::BrowseFocus,
     detail_focus: crate::ui::detail::DetailFocus,
     sync_focus: crate::ui::save_sync::SyncFocus,
     /// The achievements' list is open on game pages. For the session, across games: someone who
@@ -511,8 +512,8 @@ pub struct App {
     achievements_open: bool,
     /// The Browse page's filter and sort, kept across systems: they are a way of *reading* a
     /// library, not a property of one system, so walking to the next system keeps your view.
-    filter: crate::view_model::Filter,
-    sort: crate::view_model::Sort,
+    filter: crate::pages::view_model::Filter,
+    sort: crate::pages::view_model::Sort,
     /// Rom ids in RomM's favourites collection.
     favourites: std::collections::HashSet<i64>,
     /// Games whose favourite is on its way to RomM, by tile — a second press waits for the first.
@@ -568,17 +569,17 @@ pub struct App {
     scrolls: u32,
     covers: Covers,
     /// `rom_count` per system slug as the server last reported it. Carried so a sync can tell which
-    /// systems actually moved — see [`crate::cache`]. Empty until a load or a cache read fills it,
+    /// systems actually moved — see [`crate::library::cache`]. Empty until a load or a cache read fills it,
     /// which makes the first sync a full read by construction.
     system_counts: HashMap<String, i64>,
     /// When the library was last read from RomM, give or take [`library::SKEW`] — what the next sync
     /// asks RomM for the changes since. None until a read records one.
     library_read_at: Option<String>,
     /// Frame-interval reporting, when `DECKHAND_FRAMETIMES` asked for it. `None` normally,
-    /// and the only cost of that is this check — see [`crate::frames`].
+    /// and the only cost of that is this check — see [`crate::app::frames`].
     frame_log: Option<FrameLog>,
     /// The cross-fade between the card the cursor left and the one it landed on. One for the whole
-    /// app, driven from [`App::update`] — see [`crate::animation`].
+    /// app, driven from [`App::update`] — see [`crate::ui::animation`].
     fade: FocusFade,
     /// The game card under the mouse pointer. Kept apart from the cursor: pointing at a card
     /// highlights it, but Confirm still opens the one the cursor is on.
@@ -592,8 +593,8 @@ pub struct App {
     banner_since: Option<std::time::Instant>,
     /// The queue, what is running, and what is on disk — see [`crate::downloads`].
     downloads: Downloads,
-    downloads_focus: crate::focus::DownloadsFocus,
-    search_focus: crate::search::SearchFocus,
+    downloads_focus: crate::pages::focus::DownloadsFocus,
+    search_focus: crate::pages::search::SearchFocus,
     /// The search index and the last query's results — worked out when the library or the query
     /// changes, not on every frame. Behind a `RefCell` because the view is what first asks.
     search_cache: std::cell::RefCell<SearchCache>,
@@ -601,17 +602,17 @@ pub struct App {
     browse_cache: std::cell::RefCell<Option<BrowseEntry>>,
     /// Each game's save channels as RomM last answered, by tile rom id: asked for when its detail
     /// page opens, so the counts there and its Saves page are ready by the time they are looked at.
-    game_saves: HashMap<i64, Result<Arc<crate::game_saves::GameChannels>, String>>,
+    game_saves: HashMap<i64, Result<Arc<crate::sync::game_saves::GameChannels>, String>>,
     /// Each channel's history as RomM last answered, by channel id. Kept across pages so walking
     /// back into a channel does not ask again, and dropped with the game's channels.
-    channel_history: HashMap<String, Result<Arc<crate::game_saves::History>, String>>,
+    channel_history: HashMap<String, Result<Arc<crate::sync::game_saves::History>, String>>,
     /// Each game's RetroAchievements list as RomM last answered, by rom id: asked for when its
     /// detail page opens, for a game that has any.
-    achievements: HashMap<i64, Result<Arc<crate::achievements::GameAchievements>, String>>,
+    achievements: HashMap<i64, Result<Arc<crate::library::achievements::GameAchievements>, String>>,
     /// What RomM holds of each downloaded build in a folder of its own — its files, and what each is
     /// to the game — by rom id: asked for when its game's page opens, for the extras it offers.
     rom_files: HashMap<i64, Arc<crate::romm::models::RomDetail>>,
-    saves_focus: crate::game_saves::SavesFocus,
+    saves_focus: crate::sync::game_saves::SavesFocus,
     /// A save that changed on both sides, waiting for the player to say which to keep. While there
     /// is one, the cursor keys and the pad answer it and nothing else.
     conflict: Option<PendingConflict>,
@@ -621,10 +622,10 @@ pub struct App {
     entry: Option<PendingEntry>,
     /// Whether RetroDECK is installed, as Settings last looked.
     retrodeck: bool,
-    /// RetroDECK being installed, or open for its first-run setup — see [`crate::retrodeck`].
+    /// RetroDECK being installed, or open for its first-run setup — see [`crate::emulators::retrodeck`].
     retrodeck_setup: RetroDeckSetup,
     /// How to stop RetroDECK's install while it runs.
-    retrodeck_cancel: Option<crate::retrodeck::Cancel>,
+    retrodeck_cancel: Option<crate::emulators::retrodeck::Cancel>,
     /// Eden's install, while one runs — see [`App::install_eden`].
     eden_install: Option<EdenInstall>,
     /// Every save has been synced once since the window opened — see [`App::sweep_once`].
@@ -636,8 +637,8 @@ pub struct App {
     /// Whether Steam is installed, as Settings last looked.
     steam_found: bool,
     /// What the save folders held when last looked over, and what is waiting to settle — see
-    /// [`crate::watch`].
-    watcher: crate::watch::Watcher,
+    /// [`crate::sync::watch`].
+    watcher: crate::sync::watch::Watcher,
     /// The folders the watcher looks over, when they were worked out, and from what — see
     /// `WatchTick`.
     watch_folders: Option<(Vec<std::path::PathBuf>, std::time::Instant, WatchFingerprint)>,
@@ -662,7 +663,7 @@ pub struct App {
     /// The last Up on a page had nowhere to go — see [`App::navigate`].
     up_stopped: bool,
     /// Where ES-DE's hooks stand, as Settings last read it. None while it is being read.
-    hooks: Option<crate::hooks::Status>,
+    hooks: Option<crate::launch::hooks::Status>,
     /// The game being played, from the press until its save has gone back up. One at a time: two
     /// emulators would fight over the screen and the pad, and two syncs over one save.
     playing: Option<i64>,
@@ -761,8 +762,8 @@ impl App {
             favouriting: Default::default(),
             favourite_edits: 0,
             version_edits: 0,
-            content_width: crate::grid::REFERENCE_CONTENT_W,
-            content_height: crate::grid::REFERENCE_CONTENT_H,
+            content_width: crate::pages::grid::REFERENCE_CONTENT_W,
+            content_height: crate::pages::grid::REFERENCE_CONTENT_H,
             fullscreen: false,
             window: (0.0, 0.0),
             applied_scale: std::cell::Cell::new(1.0),
@@ -803,9 +804,9 @@ impl App {
             swept: false,
             steam_bindings: crate::steam::Bindings::load(),
             steam_found: false,
-            watcher: crate::watch::Watcher::default(),
+            watcher: crate::sync::watch::Watcher::default(),
             watch_folders: None,
-            watch_lock: fixtures.is_none().then(|| crate::watch::claim(&Settings::config_dir())).flatten(),
+            watch_lock: fixtures.is_none().then(|| crate::sync::watch::claim(&Settings::config_dir())).flatten(),
             download_workers: HashMap::new(),
             installs: Installs::default(),
             install_requests: HashMap::new(),
@@ -844,11 +845,11 @@ impl App {
             let _ = off_thread(covers::prune_caches).await;
             // ES-DE's hooks run a copy of this binary; an update leaves them on the old one until
             // this. Never in fixture mode, which is what the tests run in.
-            if real && let Ok(Some(note)) = off_thread(crate::hooks::refresh_if_installed).await {
+            if real && let Ok(Some(note)) = off_thread(crate::launch::hooks::refresh_if_installed).await {
                 eprintln!("deckhand: {note}");
             }
             // The saves and playtime of a game that ended along with the Deckhand that ran it — see
-            // `crate::playing`. Not in fixture mode either.
+            // `crate::launch::playing`. Not in fixture mode either.
             if real {
                 crate::launch::finish_left(&launch).await;
             }
@@ -879,7 +880,7 @@ impl App {
             // rather than carried, because every path that reads one would otherwise reach a real
             // server with rom ids that only exist here — a download press most of all.
             app.settings.connection = None;
-            app.library = Arc::new(crate::fixtures::library(count));
+            app.library = Arc::new(crate::library::fixtures::library(count));
             app.rebuild_collections();
             app.rebuild_shelves();
             app.screen = Screen::Browsing(Route::Home);
@@ -1036,7 +1037,7 @@ impl App {
         // break moving the caret inside the URL field — so it hears only the pad, and the keys only
         // while the on-screen keyboard or a QR code is up.
         if let Screen::Login(state) = &self.screen {
-            let pad = Subscription::run(crate::gamepad::stream).map(Message::Pad);
+            let pad = Subscription::run(crate::input::gamepad::stream).map(Message::Pad);
             if self.entry.is_none() && state.qr.is_none() {
                 return pad;
             }
@@ -1077,13 +1078,13 @@ impl App {
             keyboard::Key::Character(c) => Some(Message::KeyChar(c.to_string(), modifiers.control())),
             keyboard::Key::Named(Named::Space) => Some(Message::KeyChar(" ".into(), modifiers.control())),
             keyboard::Key::Named(Named::Backspace) => {
-                Some(Message::KeyChar(crate::search::BACKSPACE.to_string(), false))
+                Some(Message::KeyChar(crate::pages::search::BACKSPACE.to_string(), false))
             }
                 _ => None,
             }
         });
 
-        let pad = Subscription::run(crate::gamepad::stream).map(Message::Pad);
+        let pad = Subscription::run(crate::input::gamepad::stream).map(Message::Pad);
         let mut subscriptions = vec![keys, resizes, rescales, pad];
 
         // Frames, but only while a fade is actually running. `subscription` is re-read after every
@@ -1111,7 +1112,7 @@ impl App {
         // Saves synced as they change — see `watch`. Only for the Deckhand on the device that holds
         // the watch, and not while a game started here runs: its launch syncs when it ends.
         if self.watch_lock.is_some() && self.settings.watch_saves && self.settings.connection.is_some() && self.playing.is_none() {
-            subscriptions.push(iced::time::every(crate::watch::EVERY).map(|_| Message::WatchTick));
+            subscriptions.push(iced::time::every(crate::sync::watch::EVERY).map(|_| Message::WatchTick));
         }
 
         // Installs queued for this device in RomM's web app — by the Deckhand that watches saves, so
@@ -1160,7 +1161,7 @@ impl App {
             let cache = &mut *cache;
             let stale = cache.index.as_ref().is_none_or(|index| index.generation != self.library.generation());
             if stale {
-                cache.index = Some(crate::search::Index::of(&self.library));
+                cache.index = Some(crate::pages::search::Index::of(&self.library));
             }
             if stale || cache.query != self.search_focus.query {
                 cache.query.clone_from(&self.search_focus.query);
@@ -1221,7 +1222,7 @@ impl App {
                 }
             }
             Screen::Browsing(Route::Browse { .. })
-                if self.browse_focus.zone() == crate::focus::BrowseZone::Grid =>
+                if self.browse_focus.zone() == crate::pages::focus::BrowseZone::Grid =>
             {
                 Cursor::BrowseTile(self.browse_focus.index())
             }
@@ -1511,11 +1512,11 @@ enum Then {
     /// Have the version chosen stand for its game.
     MainVersion { versions: Vec<downloads::choice::Version> },
     /// Install RetroDECK into this installation, or set up the one here: the first row says yes.
-    RetroDeck(Option<crate::retrodeck::Scope>),
+    RetroDeck(Option<crate::emulators::retrodeck::Scope>),
     /// Stop RetroDECK's install: the first row says yes.
     StopRetroDeck,
     /// Install Eden into this installation, then start `play`: the first row says yes.
-    Eden { scope: crate::retrodeck::Scope, play: Option<i64> },
+    Eden { scope: crate::emulators::retrodeck::Scope, play: Option<i64> },
     /// Install ES-DE's hooks: the first row says yes.
     EsDeHooks,
     /// Turn RetroArch's state pictures on: the first row says yes, the second no for good.
@@ -1524,12 +1525,12 @@ enum Then {
     OldRecords,
 }
 
-/// Where RetroDECK's install has got — see [`crate::retrodeck`].
+/// Where RetroDECK's install has got — see [`crate::emulators::retrodeck`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum RetroDeckSetup {
     Idle,
     /// Before `flatpak` has said anything, its progress is None.
-    Installing(Option<crate::retrodeck::Progress>),
+    Installing(Option<crate::emulators::retrodeck::Progress>),
     /// Installed and open for its first-run setup, which has the screen and the pad.
     SettingUp,
 }
@@ -1543,9 +1544,9 @@ pub struct EdenInstall {
 /// What Eden's install says while it runs.
 #[derive(Debug, Clone)]
 pub enum EdenEvent {
-    Progress(crate::retrodeck::Progress),
+    Progress(crate::emulators::retrodeck::Progress),
     /// It is over: installed, or why it went no further.
-    Done(Result<(), crate::retrodeck::Stop>),
+    Done(Result<(), crate::emulators::retrodeck::Stop>),
 }
 
 /// What an offer of RetroDECK answers.
@@ -1584,8 +1585,8 @@ const WATCH_FOLDERS_FOR: std::time::Duration = std::time::Duration::from_secs(60
 #[derive(Debug, Clone, PartialEq)]
 struct BrowseKey {
     scope: Scope,
-    filter: crate::view_model::Filter,
-    sort: crate::view_model::Sort,
+    filter: crate::pages::view_model::Filter,
+    sort: crate::pages::view_model::Sort,
     library: u64,
     installed: u64,
     favourites: u64,
@@ -1604,7 +1605,7 @@ struct BrowseEntry {
 /// What [`App::search_results`] keeps between asks.
 #[derive(Default)]
 struct SearchCache {
-    index: Option<crate::search::Index>,
+    index: Option<crate::pages::search::Index>,
     /// The query the results are for.
     query: String,
     results: Vec<i64>,

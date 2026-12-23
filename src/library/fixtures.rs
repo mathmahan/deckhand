@@ -7,7 +7,7 @@
 //! wrong, because it is the one you never see on a healthy server.
 
 use crate::library::{Game, Library, System};
-use crate::systems;
+use crate::library::systems;
 
 const SYSTEMS: &[(&str, &str)] = &[
     ("snes", "Super Nintendo"),

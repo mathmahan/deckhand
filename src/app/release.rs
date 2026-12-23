@@ -144,7 +144,7 @@ impl App {
     /// The keys and buttons that answer a waiting conflict: Left and Right pick a side, confirm sends
     /// it, back keeps the newer. None for anything else, which goes on as usual.
     pub(super) fn answer_conflict(&mut self, message: &Message) -> Option<Task<Message>> {
-        use crate::gamepad::Pad;
+        use crate::input::gamepad::Pad;
         use crate::sync::Choice;
         let pending = self.conflict.as_mut()?;
         let pick = |keep: Choice| if keep == Choice::Local { Choice::Remote } else { Choice::Local };

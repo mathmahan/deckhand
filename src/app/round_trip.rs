@@ -7,7 +7,7 @@
 //! rather than on the tile.
 
 use super::*;
-use crate::stub_server;
+use crate::testing::stub_server;
 
 fn exchange_ok() -> (&'static str, u16, String) {
     (

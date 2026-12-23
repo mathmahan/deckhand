@@ -28,7 +28,7 @@ use iced::{Alignment, Background, Border, ContentFit, Element, Length, Padding};
 use crate::app::Message;
 use crate::covers::Covers;
 use crate::downloads::human_bytes;
-use crate::game_saves::{GameChannels, History, Level, SavesFocus};
+use crate::sync::game_saves::{GameChannels, History, Level, SavesFocus};
 use crate::library::Game;
 use crate::romm::models::{Channel, ScreenshotRef, Snapshot, SnapshotKind};
 use crate::theme::{self, alpha, glass};
@@ -293,8 +293,8 @@ fn levels<'a>(ctx: &SavesContext<'a>, channels: Option<&GameChannels>) -> Elemen
     let here = ctx.focus.level;
     let pills = row![
         container(key("L2")).padding([0, 4]),
-        chip(all, here == Level::Channels, false, Message::Nav(crate::direction::Direction::Left)),
-        chip(open, here == Level::History, false, Message::Nav(crate::direction::Direction::Right)),
+        chip(all, here == Level::Channels, false, Message::Nav(crate::input::Direction::Left)),
+        chip(open, here == Level::History, false, Message::Nav(crate::input::Direction::Right)),
         container(key("R2")).padding([0, 4]),
     ]
     .spacing(4)

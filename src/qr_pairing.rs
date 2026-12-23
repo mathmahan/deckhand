@@ -169,7 +169,7 @@ pub fn start_for_test(host: &str) -> QrPairing {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::stub_server;
+    use crate::testing::stub_server;
 
     #[test]
     fn the_qr_code_is_drawn_and_the_identifier_is_stable_and_opaque() {

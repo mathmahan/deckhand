@@ -30,7 +30,7 @@ use futures::SinkExt;
 use futures::channel::mpsc::Sender;
 use gilrs::{Axis, Button, EventType, Gilrs};
 
-use crate::direction::Direction;
+use crate::input::Direction;
 
 /// What a pad asked for, in this app's terms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

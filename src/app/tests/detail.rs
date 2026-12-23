@@ -104,7 +104,7 @@ fn the_detail_page_asks_for_a_game_s_achievements_once_and_scrolls_down_to_them(
         "ra_progression": { "results": [{ "rom_ra_id": 7, "earned_achievements": [{ "id": "2", "date": "2026-08-06 19:19:21" }] }] }
     }))
     .unwrap();
-    let game = crate::achievements::GameAchievements::new(list, Some(&user), Some(7));
+    let game = crate::library::achievements::GameAchievements::new(list, Some(&user), Some(7));
     assert_eq!(game.earned_count(), 1);
     let _ = app.update(Message::AchievementsLoaded(with, Ok(Arc::new(game))));
     assert!(app.load_achievements(with).units() > 0, "asked again on every visit: earning happens in between");
@@ -204,7 +204,7 @@ fn a_screenshot_opens_over_the_window_steps_along_and_closes_back_to_the_page() 
     assert!(matches!(app.screen, Screen::Browsing(Route::Detail { .. })));
     assert_eq!(app.detail_focus.viewing, Some(2));
 
-    let _ = app.update(Message::Pad(crate::gamepad::Pad::Back));
+    let _ = app.update(Message::Pad(crate::input::gamepad::Pad::Back));
     assert_eq!(app.detail_focus.viewing, None);
     assert!(matches!(app.screen, Screen::Browsing(Route::Detail { .. })), "Back closes the picture, not the page");
     assert_eq!((app.detail_focus.zone, app.detail_focus.shot), (Zone::Shots, 2), "the cursor on the last one looked at");

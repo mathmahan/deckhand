@@ -1,6 +1,6 @@
 //! A Switch emulator's keys and firmware, from what RomM holds for the Switch platform.
 //!
-//! The BIOS sync ([`crate::bios`]) puts a platform's files in RetroArch's BIOS folder, where a Switch
+//! The BIOS sync ([`crate::launch::bios`]) puts a platform's files in RetroArch's BIOS folder, where a Switch
 //! emulator of its own never looks. Neither of the two Deckhand plays Switch games with needs its
 //! menus for them, though: keys and firmware are files in its data folder, laid out as its own
 //! installer lays them.
