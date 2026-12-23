@@ -30,7 +30,7 @@
 //! A game's save states go up inside its snapshot, as that moment's bank: a save and the states
 //! that belonged with it are one moment, so they travel together and are never half-sent. Every
 //! game a sweep syncs whose core it knows is banked, not only the ones a launch brackets, and a
-//! state written while the window sat open therefore counts as its game changing — see [`sweep::banks`].
+//! state written while the window sat open therefore counts as its game changing — see [`sweep`].
 //! A standalone emulator's states are not a bank: they are files of the emulator's own naming
 //! rather than slots, and go up beside the save through [`states`].
 //!
