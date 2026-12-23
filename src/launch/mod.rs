@@ -32,18 +32,28 @@
 //! before its first launch, which is what makes "download it here, carry on from where I was" work
 //! without a launch in between.
 
-use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, Ordering};
-use std::time::{Duration, SystemTime};
+use std::sync::atomic::AtomicU32;
+use std::time::SystemTime;
 
 use crate::config::{Connection, Settings};
 use crate::downloads::Installed;
 use crate::emulators::{Access, Emulator, Launcher, Plan, with_access};
-use crate::romm::{RommClient, HEARTBEAT_LASTS};
-use crate::romm::models::PlaySession;
+use crate::romm::RommClient;
 use crate::sync::{self, Report};
+
+mod process;
+mod resume;
+mod session;
+
+pub use process::{Exit, Stop, run, stop_signals};
+pub use resume::AutoLoad;
+pub use session::play_session;
+
+use process::{GRACE, unless_stopped};
+use resume::{Resume, Start, auto_load_file, start_in, states_here};
+use session::{record_session, while_playing};
 
 /// What the BIOS and save steps need from the app: the pairing, and where its own records live.
 #[derive(Clone)]
@@ -486,275 +496,6 @@ pub async fn play(ctx: Context, settings: Settings, installed: Installed, stop: 
 /// What a launch says of a game asked to stop that did not close within [`GRACE`].
 const NOT_CLOSED: &str = "asked to stop, it had not closed in time — its saves and playtime go to RomM the next time Deckhand starts";
 
-/// A request for a running game to close, from whatever started it: a signal to `deckhand play`
-/// (Steam's *Exit game*), or the window being asked to close. A clone is the same request.
-#[derive(Debug, Clone)]
-pub struct Stop(Arc<tokio::sync::watch::Sender<bool>>);
-
-impl Default for Stop {
-    fn default() -> Self {
-        Stop(Arc::new(tokio::sync::watch::channel(false).0))
-    }
-}
-
-impl Stop {
-    pub fn ask(&self) {
-        self.0.send_replace(true);
-    }
-
-    pub fn asked(&self) -> bool {
-        *self.0.borrow()
-    }
-
-    async fn wait(&self) {
-        let _ = self.0.subscribe().wait_for(|asked| *asked).await;
-    }
-}
-
-/// Every SIGTERM, SIGHUP and SIGINT this process gets from the first poll on: how Steam's *Exit game*,
-/// the session ending or a terminal's Ctrl+C asks it to stop. Listening replaces dying on the spot,
-/// so whoever listens decides what stopping means.
-pub fn stop_signals() -> impl futures::Stream<Item = ()> {
-    use futures::StreamExt;
-    // Set up on the first poll, which is inside the runtime the listeners need.
-    futures::stream::once(async {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{SignalKind, signal};
-            let kinds = [SignalKind::terminate(), SignalKind::hangup(), SignalKind::interrupt()];
-            let each = kinds
-                .into_iter()
-                .filter_map(|kind| signal(kind).ok())
-                .map(|mut listener| futures::stream::poll_fn(move |cx| listener.poll_recv(cx)).boxed());
-            futures::stream::select_all(each).boxed()
-        }
-        #[cfg(not(unix))]
-        futures::stream::pending::<()>().boxed()
-    })
-    .flatten()
-}
-
-/// How long a game asked to stop is given to close: an emulator writing its saves as it quits takes
-/// a moment, and whoever asked will not wait for ever. Past it, its closing is left to its marker.
-const GRACE: Duration = Duration::from_secs(10);
-
-/// How often a running game's processes are looked over, so a request to stop can still find them
-/// once the process Deckhand started has gone — see [`crate::processes`].
-const LOOK_OVER: Duration = Duration::from_secs(2);
-
-/// `game` to its end — unless `stop` is asked while it runs. Then every process of the game is asked
-/// to close (`pid`, the one Deckhand started, and what is under it) and given `grace` — [`GRACE`] —
-/// to: the game has closed once all of them have, those its launcher left behind included. None when
-/// they did not in time.
-async fn unless_stopped<T>(stop: &Stop, pid: &AtomicU32, grace: Duration, game: impl Future<Output = T>) -> Option<T> {
-    let mut game = std::pin::pin!(game);
-    let mut tree = crate::processes::Tree::default();
-    let mut looks = tokio::time::interval(LOOK_OVER);
-    loop {
-        tokio::select! {
-            out = &mut game => return Some(out),
-            _ = looks.tick() => tree.look(pid.load(Ordering::Relaxed)),
-            () = stop.wait() => break,
-        }
-    }
-    tree.look(pid.load(Ordering::Relaxed));
-    tree.ask_to_close();
-    let closed = async {
-        let out = game.await;
-        while !tree.gone() {
-            tokio::time::sleep(Duration::from_millis(100)).await;
-        }
-        out
-    };
-    tokio::time::timeout(grace, closed).await.ok()
-}
-
-/// How often RomM hears that a game is still running: a third of [`HEARTBEAT_LASTS`], so one lost on
-/// the way does not show the game as stopped.
-const HEARTBEAT: Duration = Duration::from_secs(HEARTBEAT_LASTS.as_secs() / 3);
-
-/// Await `game` while telling RomM, every [`HEARTBEAT`], that this device is playing `rom_id`, so its
-/// web app shows the game as being played here — and, once it ends, that it has stopped. `held`, the
-/// game's marker, is touched every [`crate::playing::TICK`] meanwhile, RomM or not.
-///
-/// Best effort, like every step around a game. A RomM that has no such thing (before 5.4), does not
-/// know this device or does not let it say so is not asked again this session; any other failure is
-/// one heartbeat missed, and the next goes as usual.
-async fn while_playing<T>(ctx: &Context, rom_id: i64, held: Option<&crate::playing::Held>, game: impl Future<Output = T>) -> T {
-    // Each of these runs until the game ends, so each ends in waiting forever. That wait is the
-    // block's last word rather than something returned: `return` of a wait that never finishes is
-    // dead code, and Rust 1.100 says so.
-    let ticks = async {
-        if let Some(held) = held {
-            loop {
-                tokio::time::sleep(crate::playing::TICK).await;
-                held.touch();
-            }
-        }
-        std::future::pending::<std::convert::Infallible>().await
-    };
-    let Some((conn, device)) = ctx.connection.as_ref().and_then(|c| Some((c, c.device_id.as_deref()?))) else {
-        return tokio::select! {
-            out = game => out,
-            never = ticks => match never {},
-        };
-    };
-    let beats = async {
-        loop {
-            if let Err(e) = ctx.client.heartbeat(conn, device, rom_id).await
-                && matches!(e.status, 401 | 403 | 404 | 405 | 422)
-            {
-                break;
-            }
-            tokio::time::sleep(HEARTBEAT).await;
-        }
-        std::future::pending::<std::convert::Infallible>().await
-    };
-    let out = tokio::select! {
-        out = game => out,
-        never = beats => match never {},
-        never = ticks => match never {},
-    };
-    let _ = ctx.client.clear_heartbeat(conn, device).await;
-    out
-}
-
-/// Where a resumed game starts: in RetroArch's state slot N, or in the auto slot's state, which
-/// RetroArch loads by itself on start when its Auto Load State is on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Resume {
-    Slot(u32),
-    Auto,
-}
-
-/// A game RetroArch runs, as far as starting it in a state goes.
-struct Here {
-    /// Its newest save state on this device that RetroArch can start in: any numbered slot
-    /// `--entryslot` takes, or the auto slot.
-    newest: Option<Resume>,
-    /// It has a state in the auto slot, which RetroArch's Auto Load State would start it in.
-    auto: bool,
-    /// RetroArch as the game sees it, its overrides laid over.
-    install: sync::retroarch::Install,
-}
-
-/// The game's save states on this device, if RetroArch runs it and they can be found.
-fn states_here(ctx: &Context, plan: &Plan) -> Option<Here> {
-    let core = plan.emulator.syncs()?;
-    let install = sync::retroarch::locate(ctx.retroarch_config.as_deref()).ok()?.for_game(&plan.rom, core);
-    let dir = install.game_states_dir(&plan.rom, core).ok()?;
-    let stem = plan.rom.file_stem()?.to_string_lossy().into_owned();
-    let mut states = sync::states::on_disk(&dir, &stem);
-    states.sort_by_key(|(_, written)| std::cmp::Reverse(*written));
-    let auto = states.iter().any(|(slot, _)| *slot == sync::states::Slot::Auto);
-    let newest = states.into_iter().find_map(|(slot, _)| match slot {
-        // `--entryslot` takes 0 to 999.
-        sync::states::Slot::Number(n) => (n <= 999).then_some(Resume::Slot(n)),
-        sync::states::Slot::Auto => Some(Resume::Auto),
-    });
-    Some(Here { newest, auto, install })
-}
-
-/// How RetroArch is started: in a numbered state slot, and with its own Auto Load State laid over
-/// for this launch alone — None leaves it as it is.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-struct Start {
-    slot: Option<u32>,
-    auto_load: Option<bool>,
-}
-
-/// How a game RetroArch runs starts, so that *Resume from the newest state* (`resume`) decides
-/// whether it resumes — not RetroArch's own Auto Load State (`loads_auto`), which on its own loads
-/// the auto slot's state (`auto`) at every start, whatever Deckhand asked.
-///
-/// Resuming, a numbered slot is named, which RetroArch loads instead of the auto slot's state; the
-/// auto slot's state, when it is the newest (`newest`), needs RetroArch's Auto Load State on. Not
-/// resuming, it needs it off where there is an auto state to load. Either is laid over RetroArch's
-/// own only where it differs, so a launch where nothing would load is left as it always was. Only
-/// into a state that is there: RetroArch refuses to start at all over a missing one.
-fn start_in(resume: bool, newest: Option<Resume>, auto: bool, loads_auto: bool) -> Start {
-    match (resume, newest) {
-        (true, Some(Resume::Slot(slot))) => Start { slot: Some(slot), auto_load: None },
-        (true, Some(Resume::Auto)) => Start { slot: None, auto_load: (!loads_auto).then_some(true) },
-        (false, _) if auto && loads_auto => Start { slot: None, auto_load: Some(false) },
-        _ => Start::default(),
-    }
-}
-
-/// The config a launch lays over RetroArch's own: its Auto Load State, one line.
-fn auto_load_file(store: &Path) -> PathBuf {
-    store.join("retroarch-auto-load.cfg")
-}
-
-/// RetroArch's own Auto Load State in `config`, which a launch laid `set` over for itself
-/// (`--appendconfig`), `was` before — put back once the game has closed. RetroArch, saving its
-/// settings as it quits, writes what was laid over them into its own config; a launch's marker
-/// carries this, so it is put back even when Deckhand did not see the game close.
-///
-/// A core's or a game's own override that sets it goes over what a launch lays, and RetroArch then
-/// saves nothing as it quits: such a game starts the way its override says.
-#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct AutoLoad {
-    config: PathBuf,
-    was: bool,
-    set: bool,
-}
-
-impl AutoLoad {
-    /// Write the config that turns RetroArch's Auto Load State `set` for a launch. None when it
-    /// cannot be written: the launch then leaves RetroArch's setting as it is.
-    fn lay(store: &Path, config: &Path, set: bool) -> Option<AutoLoad> {
-        let line = format!("{} = \"{set}\"\n", sync::retroarch::AUTO_LOAD);
-        crate::files::write_atomic(&auto_load_file(store), line.as_bytes()).ok()?;
-        let was = sync::retroarch::setting(config, sync::retroarch::AUTO_LOAD).is_some_and(|v| v.eq_ignore_ascii_case("true"));
-        Some(AutoLoad { config: config.to_path_buf(), was, set })
-    }
-
-    /// Put RetroArch's own setting back where it is what the launch laid over it. Anything else there
-    /// is the player's doing since, and stays.
-    pub fn put_back(&self) {
-        let key = sync::retroarch::AUTO_LOAD;
-        let now = sync::retroarch::setting(&self.config, key).map(|v| v.eq_ignore_ascii_case("true"));
-        if self.was != self.set && now == Some(self.set) {
-            let _ = sync::retroarch::set_setting(&self.config, key, if self.was { "true" } else { "false" });
-        }
-    }
-}
-
-/// A session shorter than this is a game that crashed on boot or was closed from its menu, not play.
-pub const MIN_SESSION: Duration = Duration::from_secs(20);
-
-/// The time between `start` and `end` as a play session of `rom_id`, if it was long enough to be one.
-pub fn play_session(rom_id: i64, start: SystemTime, end: SystemTime) -> Option<PlaySession> {
-    let duration = end.duration_since(start).unwrap_or_default();
-    (duration >= MIN_SESSION).then(|| PlaySession {
-        rom_id: Some(rom_id),
-        save_slot: Some(sync::threads::AUTOSAVE.into()),
-        start_time: crate::timestamps::format_timestamp(start),
-        end_time: crate::timestamps::format_timestamp(end),
-        duration_ms: duration.as_millis() as u64,
-    })
-}
-
-/// Make sure RomM has the session, answering when it ended if it counted as play, and whether it is
-/// still owed to RomM — which could not be reached, so the session waits in its marker for next time.
-///
-/// It goes on its own: a save goes up as a moment of the game's playthrough now, which opens no
-/// RomM sync session for a play session to close with. RomM is what keeps `last_played`, which
-/// orders *Continue playing* on every device, and the playtime. Whether or not RomM took it, the answer is still the end time: the game was
-/// played here, and Home should say so now rather than after the next library sync.
-async fn record_session(ctx: &Context, play: Option<PlaySession>, notes: &mut Vec<String>) -> (Option<String>, bool) {
-    let Some(play) = play else { return (None, false) };
-    let mut owed = false;
-    if let Some(conn) = &ctx.connection
-        && let Err(e) = ctx.client.post_play_session(conn, &play).await
-    {
-        notes.push(format!("playtime not recorded on RomM yet: {e}"));
-        owed = true;
-    }
-    (Some(play.end_time), owed)
-}
-
 /// Steps 1 and 2 for a game that has just finished downloading, so its first launch — here or from
 /// anywhere else that opens these files — starts from the progress RomM already holds.
 pub async fn after_download(ctx: Context, settings: Settings, installed: Installed) -> Vec<String> {
@@ -764,58 +505,12 @@ pub async fn after_download(ctx: Context, settings: Settings, installed: Install
     }
 }
 
-/// How a game's process ended.
-#[derive(Debug, Clone)]
-pub struct Exit {
-    pub success: bool,
-    pub code: Option<i32>,
-    /// The last thing it printed, for a launch that failed — usually the reason.
-    pub last_line: Option<String>,
-}
-
-/// Step 3: run `command` and wait for it. Blocking — the caller puts it on a thread of its own.
-///
-/// Both outputs are drained as they come, because a child whose pipe fills stops, and only the last
-/// line of each is kept: an emulator can print every frame for hours. Stderr's wins, since that is
-/// where a launcher says why it gave up.
-pub fn run(command: &[String], pid: &AtomicU32) -> Result<Exit, String> {
-    let (program, args) = command.split_first().ok_or("the launch command is empty")?;
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("could not start {program}: {e}"))?;
-    pid.store(child.id(), Ordering::Relaxed);
-    let stdout = child.stdout.take().map(last_line);
-    let stderr = child.stderr.take().map(last_line);
-    let status = child.wait().map_err(|e| format!("lost track of {program}: {e}"))?;
-    let joined = |reader: Option<std::thread::JoinHandle<Option<String>>>| reader.and_then(|r| r.join().ok().flatten());
-    let (stderr, stdout) = (joined(stderr), joined(stdout));
-    Ok(Exit { success: status.success(), code: status.code(), last_line: stderr.or(stdout) })
-}
-
-/// Read `pipe` to the end on a thread of its own, keeping its last non-blank line.
-fn last_line(pipe: impl std::io::Read + Send + 'static) -> std::thread::JoinHandle<Option<String>> {
-    std::thread::spawn(move || {
-        use std::io::BufRead;
-        let mut last = None;
-        for line in std::io::BufReader::new(pipe).split(b'\n').map_while(Result::ok) {
-            let line = String::from_utf8_lossy(&line).trim().to_string();
-            if !line.is_empty() {
-                last = Some(line);
-            }
-        }
-        last
-    })
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::library::Stamp;
     use std::fs;
+    use std::time::Duration;
 
     fn installed(files: &[&str]) -> Installed {
         Installed {
@@ -829,24 +524,6 @@ mod tests {
             bytes: 0,
             ..Default::default()
         }
-    }
-
-    #[test]
-    fn the_resume_setting_decides_whether_a_game_resumes_whatever_retroarch_s_own_says() {
-        let (slot, auto) = (Some(Resume::Slot(3)), Some(Resume::Auto));
-        let start = |slot: Option<u32>, auto_load: Option<bool>| Start { slot, auto_load };
-        // Resuming: a numbered slot is named, which RetroArch loads instead of the auto state.
-        assert_eq!(start_in(true, slot, true, true), start(Some(3), None));
-        assert_eq!(start_in(true, slot, false, false), start(Some(3), None));
-        // The auto state, by RetroArch's own Auto Load State — turned on for this launch if it is off.
-        assert_eq!(start_in(true, auto, true, true), start(None, None));
-        assert_eq!(start_in(true, auto, true, false), start(None, Some(true)));
-        assert_eq!(start_in(true, None, false, false), start(None, None), "nothing to resume from");
-        // Not resuming: RetroArch's Auto Load State is turned off where it would load something.
-        assert_eq!(start_in(false, auto, true, true), start(None, Some(false)));
-        assert_eq!(start_in(false, slot, true, true), start(None, Some(false)), "the auto state, older or not");
-        assert_eq!(start_in(false, slot, false, true), start(None, None), "no auto state to load");
-        assert_eq!(start_in(false, auto, true, false), start(None, None), "RetroArch would not load it anyway");
     }
 
     /// A downloaded game, a RetroArch to play it with, and a RomM holding its BIOS and a save from
@@ -1011,91 +688,6 @@ mod tests {
         let _ = fs::remove_dir_all(&root);
     }
 
-    #[tokio::test]
-    async fn a_session_long_enough_to_be_play_is_posted_and_a_short_one_is_not() {
-        let (host, requests) = crate::stub_server::start_recording(vec![("POST /api/play-sessions", 200, "{}".into())]).await;
-        let ctx = Context {
-            client: RommClient::new().unwrap(),
-            connection: Some(Connection { host, token: "t".into(), insecure: false, token_id: None, token_name: None, device_id: None }),
-            retroarch_config: None,
-            store: PathBuf::new(),
-        };
-        let start = SystemTime::UNIX_EPOCH + Duration::from_secs(1_782_900_000);
-        let mut notes = Vec::new();
-        let short = play_session(1, start, start + Duration::from_secs(5));
-        assert_eq!(short, None, "a crash on boot is not play");
-        assert_eq!(record_session(&ctx, short, &mut notes).await, (None, false));
-        assert!(requests.lock().unwrap().is_empty());
-
-        let long = play_session(1, start, start + Duration::from_secs(600));
-        assert_eq!(long.as_ref().map(|p| (p.duration_ms, p.save_slot.as_deref())), Some((600_000, Some("autosave"))));
-        let (ended, owed) = record_session(&ctx, long.clone(), &mut notes).await;
-        assert_eq!(ended.as_deref(), Some("2026-07-01T10:10:00Z"));
-        assert!(!owed);
-        assert!(notes.is_empty(), "{notes:?}");
-        assert_eq!(requests.lock().unwrap().len(), 1);
-
-        // RomM out of reach as the game closes: still owed, so its marker stays for the next time.
-        let refusing = crate::stub_server::start(vec![("POST /api/play-sessions", 503, "{}".into())]).await;
-        let ctx = Context { connection: ctx.connection.map(|c| Connection { host: refusing, ..c }), ..ctx };
-        let (ended, owed) = record_session(&ctx, long, &mut notes).await;
-        assert!(ended.is_some() && owed);
-        assert!(notes.iter().any(|n| n.starts_with("playtime not recorded on RomM yet")), "{notes:?}");
-    }
-
-    #[tokio::test]
-    async fn romm_hears_a_game_is_being_played_until_it_ends() {
-        let (host, requests) = crate::stub_server::start_recording(vec![
-            ("POST /api/activity/heartbeat", 200, "{}".into()),
-            ("DELETE /api/activity/heartbeat", 204, String::new()),
-        ])
-        .await;
-        let device = |id: Option<&str>| Context {
-            client: RommClient::new().unwrap(),
-            connection: Some(Connection { host: host.clone(), token: "t".into(), insecure: false, token_id: None, token_name: None, device_id: id.map(str::to_string) }),
-            retroarch_config: None,
-            store: PathBuf::new(),
-        };
-        let game = tokio::time::sleep(Duration::from_millis(300));
-        while_playing(&device(Some("deck-1")), 42, None, game).await;
-        let lines = requests.lock().unwrap().clone();
-        assert_eq!(lines.len(), 2, "{lines:?}");
-        assert!(lines[0].starts_with("POST /api/activity/heartbeat"));
-        assert!(lines[1].starts_with("DELETE /api/activity/heartbeat?device_id=deck-1"));
-
-        // Not yet a device RomM knows: nobody to say it of.
-        requests.lock().unwrap().clear();
-        assert_eq!(while_playing(&device(None), 42, None, async { 7 }).await, 7);
-        assert!(requests.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn a_romm_without_activity_is_not_asked_again_while_the_game_runs() {
-        let (host, requests) = crate::stub_server::start_recording(vec![]).await;
-        let ctx = Context {
-            client: RommClient::new().unwrap(),
-            connection: Some(Connection { host, token: "t".into(), insecure: false, token_id: None, token_name: None, device_id: Some("d".into()) }),
-            retroarch_config: None,
-            store: PathBuf::new(),
-        };
-        let finished = while_playing(&ctx, 42, None, async {
-            tokio::time::sleep(Duration::from_millis(300)).await;
-            "exit"
-        });
-        assert_eq!(finished.await, "exit", "the game's own answer, whatever RomM said");
-        let beats = requests.lock().unwrap().iter().filter(|l| l.starts_with("POST")).count();
-        assert_eq!(beats, 1);
-    }
-
-    #[test]
-    fn a_process_is_waited_on_and_its_last_word_kept() {
-        let ok = run(&["sh".into(), "-c".into(), "echo starting; echo done".into()], &AtomicU32::new(0)).unwrap();
-        assert!(ok.success);
-        let failed = run(&["sh".into(), "-c".into(), "echo out; echo 'no such game' >&2; exit 3".into()], &AtomicU32::new(0)).unwrap();
-        assert_eq!((failed.success, failed.code, failed.last_line.as_deref()), (false, Some(3), Some("no such game")));
-        assert!(run(&["/nonexistent/launcher".into()], &AtomicU32::new(0)).unwrap_err().contains("could not start"));
-    }
-
     /// RomM rebuilt under the device, and Steam starts a game by the id it had: the game plays, and
     /// nothing of it — its save, that it is being played — goes to the game RomM keeps there now.
     #[tokio::test]
@@ -1179,18 +771,6 @@ mod tests {
         stopped.ask();
         assert!(play(ctx, settings, game, stopped, |_| {}).await.unwrap_err().contains("before it started"));
         let _ = fs::remove_dir_all(&root);
-    }
-
-    #[tokio::test]
-    async fn a_game_that_does_not_close_in_time_is_left_to_its_marker() {
-        let mut child = Command::new("sh").args(["-c", "trap '' TERM; while :; do sleep 0.1; done"]).spawn().unwrap();
-        let pid = AtomicU32::new(child.id());
-        let stop = Stop::default();
-        stop.ask();
-        let game = std::future::pending::<()>();
-        assert_eq!(unless_stopped(&stop, &pid, Duration::from_millis(300), game).await, None);
-        child.kill().unwrap();
-        child.wait().unwrap();
     }
 
     /// Deckhand ended with its game, which wrote a new save first: whichever Deckhand starts next
