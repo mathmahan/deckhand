@@ -414,7 +414,7 @@ pub(super) const SKEW: std::time::Duration = std::time::Duration::from_secs(10 *
 
 /// Now, as a library read's time — see [`SKEW`].
 fn read_time() -> String {
-    crate::sync::format_timestamp(std::time::SystemTime::now() - SKEW)
+    crate::timestamps::format_timestamp(std::time::SystemTime::now() - SKEW)
 }
 
 /// Every game of one platform, page by page — or None when a page could not be read, so a platform

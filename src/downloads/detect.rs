@@ -46,7 +46,7 @@ pub fn detect(root: &Path, wanted: &[Wanted], taken: &HashSet<PathBuf>) -> Vec<I
     let mut used: HashSet<PathBuf> = HashSet::new();
     for (system, games) in by_system {
         let mut folders = vec![root.join(safe_name(system))];
-        let es = root.join(crate::launch::es_system(system));
+        let es = root.join(crate::emulators::es_system(system));
         if !folders.contains(&es) {
             folders.push(es);
         }

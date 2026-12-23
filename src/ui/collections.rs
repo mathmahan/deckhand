@@ -75,7 +75,7 @@ pub struct CollectionsContext<'a> {
 }
 
 pub fn collections_view<'a>(ctx: &CollectionsContext<'a>) -> Element<'a, Message> {
-    let margin = crate::ui::tab_bar::MARGIN;
+    let margin = crate::theme::MARGIN;
     let Some(kind) = ctx.kinds.get(ctx.focus.kind).copied() else {
         let empty = text(
             "No collections yet — favourite a game and it is listed here. RomM builds genres, franchises and more \

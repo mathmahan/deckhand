@@ -35,7 +35,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
-use crate::library::Stamp;
+use crate::emulators::Game;
 use crate::locked::Locked;
 use crate::romm::models::PlaySession;
 
@@ -52,24 +52,6 @@ const LONGEST: Duration = Duration::from_secs(24 * 3600);
 /// How often [`keep`] looks for its marker being taken: the game has closed, and ES-DE may be about
 /// to start another.
 const LOOK: Duration = Duration::from_secs(1);
-
-/// What syncing a game's saves needs, as a launch worked it out: kept in its marker, so the sync can
-/// be finished by a Deckhand that never saw the launch.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct Game {
-    pub title: String,
-    /// The file the emulator was handed.
-    pub rom: PathBuf,
-    /// ES-DE's system: `psx`, `gc`.
-    pub system: String,
-    pub emulator: crate::launch::Emulator,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub stamp: Option<Stamp>,
-    /// For a version RomM keeps inside a game's folder, that game: whose time played it is — see
-    /// [`crate::downloads::patched`].
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub inside: Option<i64>,
-}
 
 /// What a marker says. A build before these markers wrote the start alone, as seconds; that still
 /// reads, as a marker never kept.
@@ -220,7 +202,7 @@ fn rewrite(file: &File, path: &Path, change: impl FnOnce(&mut Note)) {
 /// hook then starts [`keep`] to hold it.
 pub fn start(store: &Path, rom: &Path, rom_id: Option<i64>, game: Option<Game>) {
     let note = Note { start: secs(SystemTime::now()), rom_id, kept: false, game, sent: false, auto_load: None };
-    let _ = crate::sync::write_atomic(&path(store, rom), &note.bytes());
+    let _ = crate::files::write_atomic(&path(store, rom), &note.bytes());
 }
 
 /// A session's marker as a `post` took it.
@@ -266,7 +248,7 @@ pub fn owe(store: &Path, rom: &Path, taken: &Taken, rom_id: Option<i64>, game: O
         return;
     }
     let note = Note { start: secs(taken.start), rom_id: Some(rom_id), kept: true, game: taken.game.clone().or(game), sent, auto_load: None };
-    if crate::sync::write_atomic(&path, &note.bytes()).is_ok()
+    if crate::files::write_atomic(&path, &note.bytes()).is_ok()
         && let Ok(file) = OpenOptions::new().write(true).open(&path)
     {
         let _ = file.set_modified(taken.end);
@@ -386,6 +368,7 @@ pub fn left(store: &Path) -> Vec<Left> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::library::Stamp;
 
     struct Store(PathBuf);
 
@@ -405,7 +388,7 @@ mod tests {
         fn left(&self, kept: bool, ago: u64, quiet: u64) {
             let now = SystemTime::now();
             let note = Note { start: secs(now - Duration::from_secs(ago)), rom_id: Some(7), kept, game: Some(game()), sent: false, auto_load: None };
-            crate::sync::write_atomic(&self.marker(), &note.bytes()).unwrap();
+            crate::files::write_atomic(&self.marker(), &note.bytes()).unwrap();
             OpenOptions::new().write(true).open(self.marker()).unwrap().set_modified(now - Duration::from_secs(quiet)).unwrap();
         }
     }
@@ -423,7 +406,7 @@ mod tests {
             title: "Some Game (USA)".into(),
             rom: ROM.into(),
             system: "snes".into(),
-            emulator: crate::launch::Emulator::Core("snes9x".into()),
+            emulator: crate::emulators::Emulator::Core("snes9x".into()),
             stamp: Some(Stamp { stem: "Some Game (USA)".into(), born: None }),
             inside: None,
         }
@@ -512,7 +495,7 @@ mod tests {
     #[test]
     fn a_marker_from_before_these_reads_as_its_start() {
         let store = Store::new("legacy");
-        crate::sync::write_atomic(&store.marker(), b"1782900000").unwrap();
+        crate::files::write_atomic(&store.marker(), b"1782900000").unwrap();
         let taken = take(&store.0, Path::new(ROM)).unwrap();
         assert_eq!((taken.start, taken.rom_id, &taken.game), (at(1_782_900_000), None, &None));
         assert!(taken.session(Some(7)).is_none(), "and, ended a day later, is no session");

@@ -27,7 +27,7 @@ use serde_json::{Value, json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 
-use crate::sync::names::format_timestamp_precise;
+use crate::timestamps::format_timestamp_precise;
 use crate::sync::hash;
 
 /// Where the clock starts: a September 2026 afternoon.

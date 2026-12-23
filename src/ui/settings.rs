@@ -385,7 +385,7 @@ pub struct SettingsContext<'a> {
 
 pub fn settings_view<'a>(ctx: &SettingsContext<'_>) -> Element<'a, Message> {
     let section = ctx.focus.section();
-    let margin = crate::ui::tab_bar::MARGIN;
+    let margin = crate::theme::MARGIN;
 
     let mut top = row![heading(section)].align_y(Alignment::Start);
     if section == Section::Saves {
@@ -687,7 +687,7 @@ fn parts(setting: Row, ctx: &SettingsContext<'_>) -> Vec<Part> {
             Part::Act("Sign out", true),
         ],
         Row::Launcher => match ctx.settings.launch_command.as_deref().filter(|c| !c.is_empty()) {
-            Some(words) => vec![Part::Words(crate::launch::join_command(words), Tone::Plain), Part::Act("Change", false)],
+            Some(words) => vec![Part::Words(crate::emulators::join_command(words), Tone::Plain), Part::Act("Change", false)],
             None if let Some((words, stops)) = &ctx.retrodeck_setup => {
                 let mut row = vec![Part::Words(words.clone(), Tone::Accent)];
                 if *stops {

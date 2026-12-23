@@ -26,7 +26,7 @@ use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use crate::launch::RETRODECK;
+use crate::emulators::RETRODECK;
 
 /// What RetroDECK costs, from Flathub's listing when this was written — before its KDE runtime,
 /// when that is not here yet.
@@ -50,7 +50,7 @@ pub enum Presence {
 
 /// Where RetroDECK stands on this device now.
 pub fn presence() -> Presence {
-    if crate::launch::RetroDeck::detect().is_some() {
+    if crate::emulators::RetroDeck::detect().is_some() {
         Presence::Ready
     } else if installed().is_some() {
         Presence::NotSetUp
@@ -225,7 +225,7 @@ pub enum Stop {
 }
 
 /// Install `app` into `scope` from Flathub, telling `tell` how far it has got: RetroDECK, or Eden
-/// for Switch games, which RetroDECK cannot play ([`crate::launch::switch_emulator`]). Blocks until
+/// for Switch games, which RetroDECK cannot play ([`crate::emulators::switch_emulator`]). Blocks until
 /// `flatpak` is done — or until [`Cancel::cancel`].
 pub fn install(app: &str, scope: Scope, cancel: &Cancel, mut tell: impl FnMut(Progress)) -> Result<(), Stop> {
     let failed = |e: std::io::Error| Stop::Failed(format!("flatpak could not be started ({e})"));

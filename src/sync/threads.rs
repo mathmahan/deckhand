@@ -144,7 +144,7 @@ impl Thread {
     pub(crate) fn put(&self, bytes: &[u8], made: Option<SystemTime>, server_name: &str) -> Result<(String, Vec<PathBuf>), String> {
         match &self.place {
             Place::File(path) => {
-                super::write_atomic(path, bytes).map_err(|e| e.to_string())?;
+                crate::files::write_atomic(path, bytes).map_err(|e| e.to_string())?;
                 // RomM's time rather than now: a later conflict weighs when the progress was made,
                 // not when it was copied here.
                 if let Some(time) = made

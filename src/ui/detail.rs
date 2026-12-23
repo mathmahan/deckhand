@@ -311,7 +311,7 @@ pub fn detail_view<'a>(ctx: &DetailContext<'a>) -> Element<'a, Message> {
     for section in [screenshots(ctx), about(game), similar(ctx), achievements(ctx)].into_iter().flatten() {
         page = page.push(Space::new().height(Length::Fixed(SECTION_GAP))).push(section);
     }
-    let margin = crate::ui::tab_bar::MARGIN;
+    let margin = crate::theme::MARGIN;
     let page = page
         .push(Space::new().height(Length::Fixed(SECTION_GAP)))
         .padding(Padding { top: 8.0, right: margin, bottom: 0.0, left: margin });

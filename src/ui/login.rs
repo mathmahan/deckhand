@@ -20,8 +20,8 @@ use iced_fonts::lucide;
 
 use crate::app::Message;
 use crate::romm::normalize_code;
-use crate::theme::{self, alpha, glass};
-use crate::ui::tab_bar::{glyph, MARGIN, TAB_BAR_HEIGHT};
+use crate::theme::{self, MARGIN, alpha, glass};
+use crate::ui::tab_bar::{glyph, TAB_BAR_HEIGHT};
 
 /// The pairing code is 8 alphanumerics. RomM shows it grouped `ABCD-EFGH`, and its copy button
 /// includes the dash — so what is *typed* may be longer than what is sent.

@@ -93,7 +93,7 @@ pub struct Location {
 /// Every place downloads can go: the default first — RetroDECK's roms folder, or home's Games folder
 /// — then each drive mounted here, then the folder in use now when it is none of those.
 pub fn locations(current: &Path, default: &Path) -> Vec<Location> {
-    let name = if crate::launch::retrodeck_roms().as_deref() == Some(default) { "RetroDECK" } else { "Home" };
+    let name = if crate::emulators::retrodeck_roms().as_deref() == Some(default) { "RetroDECK" } else { "Home" };
     let mut out = vec![place(name.into(), default.to_path_buf(), current, true)];
     for (name, mount) in drives() {
         let path = mount.join("Games").join("Deckhand");

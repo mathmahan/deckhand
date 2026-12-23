@@ -139,7 +139,7 @@ impl Index {
         }
         self.entries.insert(key(save), entry);
         let json = serde_json::to_vec_pretty(&self.entries).map_err(std::io::Error::other)?;
-        super::write_atomic(&self.file, &json)
+        crate::files::write_atomic(&self.file, &json)
     }
 }
 

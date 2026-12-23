@@ -46,7 +46,7 @@ pub struct Game<'a> {
 
 impl<'a> Game<'a> {
     /// A downloaded game, as a launch works it out, held to `stamp`.
-    pub fn of(plan: &'a crate::launch::Plan, stamp: Option<&'a Stamp>) -> Self {
+    pub fn of(plan: &'a crate::emulators::Plan, stamp: Option<&'a Stamp>) -> Self {
         Game { rom_id: plan.rom_id, rom: &plan.rom, system: &plan.system, title: &plan.title, stamp }
     }
 }
@@ -410,7 +410,7 @@ fn retroarch(game: Game<'_>, core: Option<&str>, install: &Install) -> Result<(s
         ("flycast", Some(system)) => system.join("dc"),
         _ => save.path.parent().map(Path::to_path_buf).ok_or("its save has no folder")?,
     };
-    let platform = sigil::platform_of(&crate::launch::es_system(game.system)).map(str::to_string);
+    let platform = sigil::platform_of(&crate::emulators::es_system(game.system)).map(str::to_string);
     let core_options = core.as_deref().map(|c| install.core_options(game.rom, c)).unwrap_or_default();
     let options = sigil::layout(&layout)
         .map(|row| row.options)
@@ -687,7 +687,7 @@ mod tests {
         let host = settings.connection.as_ref().map(|c| c.host.clone()).unwrap_or_default();
         let install = super::super::retroarch::locate(settings.retroarch_config.as_deref());
         for installed in crate::downloads::installed(&store, &host) {
-            let plan = crate::launch::Plan::new(&settings, &installed);
+            let plan = crate::emulators::Plan::new(&settings, &installed);
             let Some(runner) = super::super::runner(&plan) else {
                 println!("{:<44} {:?}: not synced", plan.title, plan.emulator);
                 continue;

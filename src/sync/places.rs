@@ -105,7 +105,7 @@ impl Book {
 
     fn save(&self, store: &Path) -> Result<(), String> {
         let json = serde_json::to_vec_pretty(self).map_err(|e| e.to_string())?;
-        super::write_atomic(&store.join(BOOK), &json).map_err(|e| format!("can't write {BOOK}: {e}"))
+        crate::files::write_atomic(&store.join(BOOK), &json).map_err(|e| format!("can't write {BOOK}: {e}"))
     }
 }
 
@@ -309,7 +309,7 @@ fn hand_over(store: &Path, spot: &Spot, rom_id: i64, original: i64, keys: &[Path
     } else {
         let packed = spot.request.collect(None).map_err(|e| format!("sigil could not read its saves: {e}"))?;
         if let Some(bytes) = &packed.data {
-            super::write_atomic(&theirs.join("card"), bytes).map_err(|e| format!("can't keep a copy of them ({e})"))?;
+            crate::files::write_atomic(&theirs.join("card"), bytes).map_err(|e| format!("can't keep a copy of them ({e})"))?;
             aside.card = Some(packed.artifact);
             taken.borrowed = true;
         }
@@ -404,7 +404,7 @@ fn shift(from: &Path, to: &Path) -> std::io::Result<()> {
         let file = fs::File::options().write(true).open(&part)?;
         file.set_modified(changed.max(UNIX_EPOCH + Duration::from_secs(1)).min(SystemTime::now()))?;
         file.sync_all()?;
-        super::move_over(&part, to)
+        crate::files::move_over(&part, to)
     });
     if copied.is_err() {
         let _ = fs::remove_file(&part);

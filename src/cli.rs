@@ -16,10 +16,11 @@
 //! Both always exit 0. The launch options chain them with `&&`, so a failure would stop the game from
 //! starting, and a sync is never worth that.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::Duration;
 
 use crate::config::Settings;
+use crate::emulators::{core_id, core_path};
 use crate::romm::RommClient;
 use crate::romm::models::PlaySession;
 use crate::sync::{self, Report};
@@ -164,21 +165,6 @@ impl Launch {
     }
 }
 
-/// The path after RetroArch's `-L` / `--libretro`, in either spelling.
-pub fn core_path(tokens: &[String]) -> Option<String> {
-    tokens.iter().enumerate().find_map(|(i, token)| match token.as_str() {
-        "-L" | "--libretro" => tokens.get(i + 1).cloned(),
-        _ => token.strip_prefix("--libretro=").map(str::to_string),
-    })
-}
-
-/// A core's id from its file: `…/cores/snes9x_libretro.so` is `snes9x`.
-pub fn core_id(path: &str) -> Option<String> {
-    let stem = Path::new(path).file_stem()?.to_str()?;
-    let id = stem.strip_suffix("_libretro").unwrap_or(stem).to_lowercase();
-    (!id.is_empty()).then_some(id)
-}
-
 /// The game's file: the last word that is a file on this machine, other than the core. Last,
 /// because a launch command names its program and its core before the content it loads — and
 /// Steam's own wrapper puts several more of its files in front of all of that.
@@ -271,7 +257,7 @@ enum Stage {
 }
 
 async fn game(rom: PathBuf, core: Option<String>, system: Option<String>, stage: Stage) -> Result<Report, String> {
-    use crate::launch::Emulator;
+    use crate::emulators::Emulator;
     let mut ctx = Context::load()?;
     let rom_id = sync::find_rom(&ctx.builds, &rom).ok();
     // `post` ends the play session `pre` started. Taken before anything that can hang, since taking it
@@ -282,16 +268,16 @@ async fn game(rom: PathBuf, core: Option<String>, system: Option<String>, stage:
     };
     // Told the system, ES-DE's own configuration says what runs the game — a core RetroArch files
     // saves by, or a standalone emulator with saves of its own. A core named outright wins.
-    let emulator = match (&core, &system, crate::launch::RetroDeck::detect()) {
+    let emulator = match (&core, &system, crate::emulators::RetroDeck::detect()) {
         (None, Some(system), Some(rd)) => rd.emulator(system, &rom),
         _ => Emulator::RetroArch,
     };
     let build = rom_id.and_then(|rom_id| ctx.builds.iter().find(|b| b.rom_id == rom_id));
     // What finishing this game's saves needs, for its marker: the same as this run works out.
-    let game = build.map(|build| crate::playing::Game {
+    let game = build.map(|build| crate::emulators::Game {
         title: rom.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
         rom: rom.clone(),
-        system: system.clone().unwrap_or_else(|| crate::launch::es_system(&build.system_id)),
+        system: system.clone().unwrap_or_else(|| crate::emulators::es_system(&build.system_id)),
         emulator: match (&emulator, &core) {
             (Emulator::RetroArch, Some(core)) => Emulator::Core(core.clone()),
             (emulator, _) => emulator.clone(),
@@ -611,13 +597,6 @@ mod tests {
             vec!["/usr/bin/retroarch", "-L", "/cores/a b.so", "/roms/Game (USA).sfc"]
         );
         assert_eq!(split_command("  a  \"\"  b "), vec!["a", "", "b"]);
-    }
-
-    #[test]
-    fn a_core_id_is_its_file_name_without_the_libretro_tail() {
-        assert_eq!(core_id("/app/lib/libretro/snes9x_libretro.so").as_deref(), Some("snes9x"));
-        assert_eq!(core_id("cores/Genesis_Plus_GX_libretro.dll").as_deref(), Some("genesis_plus_gx"));
-        assert_eq!(core_path(&args(&["retroarch", "--libretro=/cores/mgba_libretro.so"])).as_deref(), Some("/cores/mgba_libretro.so"));
     }
 
     #[test]

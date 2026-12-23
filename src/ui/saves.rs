@@ -65,9 +65,9 @@ pub fn screenshot_url(shot: Option<&ScreenshotRef>, host: &str) -> Option<String
 /// A timestamp as the page says it: UTC, to the minute. RomM's records carry no zone of the
 /// player's, so none is invented.
 pub fn when(iso: Option<&str>) -> String {
-    iso.and_then(crate::sync::parse_timestamp)
+    iso.and_then(crate::timestamps::parse_timestamp)
         .map(|t| {
-            let stamp = crate::sync::format_timestamp(t);
+            let stamp = crate::timestamps::format_timestamp(t);
             format!("{} {}", &stamp[..10], &stamp[11..16])
         })
         .unwrap_or_else(|| "—".to_string())
@@ -151,7 +151,7 @@ impl<'a> SavesContext<'a> {
 }
 
 pub fn saves_view<'a>(ctx: &SavesContext<'a>) -> Element<'a, Message> {
-    let margin = crate::ui::tab_bar::MARGIN;
+    let margin = crate::theme::MARGIN;
     let channels = ctx.loaded();
     let heading = match (ctx.focus.level, ctx.channel()) {
         (Level::History, Some(channel)) => label_of(channel),

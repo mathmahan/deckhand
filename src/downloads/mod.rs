@@ -246,7 +246,7 @@ impl Installed {
         [self.played_at.as_deref(), self.installed_at.as_deref(), played]
             .into_iter()
             .flatten()
-            .filter_map(crate::sync::parse_timestamp)
+            .filter_map(crate::timestamps::parse_timestamp)
             .max()
     }
 
@@ -1303,7 +1303,7 @@ pub async fn fetch(
         installed_at: existing
             .as_ref()
             .and_then(|e| e.installed_at.clone())
-            .or_else(|| Some(crate::sync::format_timestamp(std::time::SystemTime::now()))),
+            .or_else(|| Some(crate::timestamps::format_timestamp(std::time::SystemTime::now()))),
         played_at: existing.and_then(|e| e.played_at),
     })
 }
@@ -1325,7 +1325,7 @@ fn another_game(detail: &RomDetail, now: &Stamp) -> String {
 /// The folder a system's games go in, under the downloads folder.
 fn system_dir(roms_root: &Path, slug: &str) -> PathBuf {
     // In RetroDECK's roms folder, ES-DE's name for the system: the folders it scans are its own.
-    let folder = if crate::launch::retrodeck_roms().as_deref() == Some(roms_root) { crate::launch::es_system(slug) } else { slug.to_string() };
+    let folder = if crate::emulators::retrodeck_roms().as_deref() == Some(roms_root) { crate::emulators::es_system(slug) } else { slug.to_string() };
     roms_root.join(layout::safe_name(&folder))
 }
 
@@ -2403,7 +2403,7 @@ mod round_trip {
         assert!(!root.0.join("psx/Game (USA).zip").exists(), "the archive is gone once unpacked");
         assert_eq!(installed.bytes, 64 + 21);
         assert!(phases.iter().any(|p| matches!(p, Phase::Unpacking(_))));
-        assert_eq!(crate::launch::target(&installed), root.0.join("psx/Game (USA).cue"), "and it launches from what was inside");
+        assert_eq!(crate::emulators::target(&installed), root.0.join("psx/Game (USA).cue"), "and it launches from what was inside");
     }
 
     #[tokio::test(flavor = "multi_thread")]
@@ -2505,7 +2505,7 @@ mod round_trip {
         // ES-DE skips a folder holding one, so the update is not listed as a game of its own.
         assert_eq!(fs::read(root.0.join("switch/Game/update/noload.txt")).unwrap(), b"");
         assert_eq!(installed.bytes, 7 + 3 + 4);
-        assert_eq!(crate::launch::target(&installed), root.0.join("switch/Game/Game.xci"), "the game is what starts, not its update");
+        assert_eq!(crate::emulators::target(&installed), root.0.join("switch/Game/Game.xci"), "the game is what starts, not its update");
         assert_eq!(installed.subset, None, "and it is the whole game");
     }
 
@@ -2622,7 +2622,7 @@ mod round_trip {
             .await
             .expect("the download succeeds");
         assert_eq!(installed.files, ["Game/demo/Game (Demo).iso"], "and not hidden from ES-DE: it is all there is");
-        assert_eq!(crate::launch::target(&installed), root.0.join("psx/Game/demo/Game (Demo).iso"));
+        assert_eq!(crate::emulators::target(&installed), root.0.join("psx/Game/demo/Game (Demo).iso"));
     }
 
     #[tokio::test]

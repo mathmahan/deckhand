@@ -32,8 +32,8 @@ use crate::covers::{self, Covers, Kind};
 use crate::downloads::{human_bytes, Downloads, SyncState};
 use crate::focus::HomeFocus;
 use crate::library::{Game, Library, Shelf};
-use crate::theme::{self, alpha};
-use crate::ui::tab_bar::{glyph, MARGIN};
+use crate::theme::{self, MARGIN, alpha};
+use crate::ui::tab_bar::glyph;
 
 /// How tall a cover is on every shelf. One height for every shelf, so every shelf is one height —
 /// which is what lets the column slide a whole shelf at a time.

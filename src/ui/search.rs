@@ -40,7 +40,7 @@ pub fn scroll_offset(index: usize, list_h: f32) -> f32 {
 }
 
 pub fn search_view<'a>(focus: &SearchFocus, results: &[&'a Game], library: &'a Library, downloads: &Downloads, covers: &Covers) -> Element<'a, Message> {
-    let margin = crate::ui::tab_bar::MARGIN;
+    let margin = crate::theme::MARGIN;
     let widest = ROWS.iter().map(|r| r.chars().count()).max().unwrap_or(1) as f32;
     let keyboard_w = widest * KEY_W + (widest - 1.0) * KEY_GAP;
 

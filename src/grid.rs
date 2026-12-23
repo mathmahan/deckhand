@@ -27,7 +27,7 @@ pub const GRID_PADDING: f32 = 16.0;
 pub const SYSTEM_LIST_W: f32 = 240.0;
 
 /// Left of the system list: the header's margin, so the list lines up under the wordmark.
-pub const LIST_LEFT: f32 = crate::ui::tab_bar::MARGIN;
+pub const LIST_LEFT: f32 = crate::theme::MARGIN;
 
 /// Between the system list and the grid's own padding.
 pub const LIST_GAP: f32 = 16.0;
@@ -37,7 +37,7 @@ pub const RAIL_INSET: f32 = 4.0;
 
 /// Right of the alphabet rail: the header's margin less the rail's own inset, so the rail's glass
 /// lines up under the header's icons.
-pub const RAIL_RIGHT: f32 = crate::ui::tab_bar::MARGIN - RAIL_INSET;
+pub const RAIL_RIGHT: f32 = crate::theme::MARGIN - RAIL_INSET;
 
 /// Everything beside the tiles: the margin and the system list, the page padding on both sides of
 /// the grid, and the alphabet rail with the margin after it.

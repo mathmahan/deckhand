@@ -3444,13 +3444,13 @@ fn a_system_gets_an_emulator_of_its_own_walked_to_typed_or_given_back() {
     let program = dir.join(if cfg!(windows) { "duckstation-qt.exe" } else { "duckstation-qt" });
     std::fs::write(&program, "").unwrap();
     // Written as any download is, unable to run until it is made so.
-    crate::folders::make_runnable(&program).unwrap();
+    folders::make_runnable(&program).unwrap();
     app.pick = None;
     let _ = app.browse(Browsing::Emulator("psx".into()), dir, None);
     let at = app.pick.as_ref().unwrap().picker.rows.iter().position(|r| r.label.starts_with("duckstation-qt")).expect("a program to pick");
     let _ = app.update(Message::Picked(at));
     let words = vec![program.display().to_string(), "-batch".into(), "{rom}".into()];
-    assert_eq!(app.entry.as_ref().expect("the command, to check").entry.text, crate::launch::join_command(&words));
+    assert_eq!(app.entry.as_ref().expect("the command, to check").entry.text, crate::emulators::join_command(&words));
     let _ = app.update(Message::Activate);
     assert_eq!(app.settings.system_commands.get("psx"), Some(&words));
     assert!(app.banner.as_deref().unwrap().starts_with("PlayStation games now start with:"));
@@ -3465,7 +3465,7 @@ fn a_system_gets_an_emulator_of_its_own_walked_to_typed_or_given_back() {
     };
     let typed = choices.iter().position(|c| *c == EmulatorChoice::Type).unwrap();
     let _ = app.update(Message::Picked(typed));
-    assert_eq!(app.entry.as_ref().unwrap().entry.text, crate::launch::join_command(&words), "starts from the one in use");
+    assert_eq!(app.entry.as_ref().unwrap().entry.text, crate::emulators::join_command(&words), "starts from the one in use");
     let shared = choices.iter().position(|c| *c == EmulatorChoice::Shared).unwrap();
     app.entry = None;
     let _ = app.update(Message::SettingsClicked(settings_row(SettingRow::SystemEmulators)));
@@ -4331,7 +4331,7 @@ fn a_switch_game_with_no_emulator_offers_eden_and_starts_once_it_is_in() {
 
     // It could not start for want of a Switch emulator: Eden is offered, to start it once it is in.
     app.playing = Some(game.rom_id);
-    let _ = app.update(Message::LaunchEvent(crate::launch::Event::Ended(game.rom_id, Err(crate::launch::NO_SWITCH_EMULATOR.into()))));
+    let _ = app.update(Message::LaunchEvent(crate::launch::Event::Ended(game.rom_id, Err(crate::emulators::NO_SWITCH_EMULATOR.into()))));
     let pick = app.pick.as_ref().expect("the offer");
     assert_eq!(pick.picker.title, "Install Eden?");
     assert!(pick.picker.note.contains("starts once it's in"), "{}", pick.picker.note);

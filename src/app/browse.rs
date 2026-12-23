@@ -613,7 +613,7 @@ impl App {
             async move {
                 // Both read config files and ES-DE's tables: off the UI thread.
                 let (install, plan) = off_thread(move || {
-                    (crate::sync::retroarch::locate(settings.retroarch_config.as_deref()), crate::launch::Plan::new(&settings, &installed))
+                    (crate::sync::retroarch::locate(settings.retroarch_config.as_deref()), crate::emulators::Plan::new(&settings, &installed))
                 })
                 .await?;
                 crate::sync::start_playthrough(&client, &connection, install.as_ref().map_err(String::as_str), &store, &plan, &label, from).await
@@ -760,7 +760,7 @@ impl App {
             async move {
                 // Both read config files and ES-DE's tables: off the UI thread.
                 let (install, plan) = off_thread(move || {
-                    (crate::sync::retroarch::locate(settings.retroarch_config.as_deref()), crate::launch::Plan::new(&settings, &installed))
+                    (crate::sync::retroarch::locate(settings.retroarch_config.as_deref()), crate::emulators::Plan::new(&settings, &installed))
                 })
                 .await?;
                 crate::sync::restore_snapshot(
