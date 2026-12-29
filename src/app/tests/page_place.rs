@@ -167,18 +167,18 @@ fn back_from_a_game_is_back_to_the_part_of_the_grid_it_was_opened_from() {
     }
     let grid = crate::ui::browse::grid_id();
     let was = window.offset(&app, grid.clone());
-    let row = app.browse_focus.index();
-    assert!(was > 0.0 && near(was, app.grid_scroll), "six rows down is past the window: {was}, {}", app.grid_scroll);
+    let row = app.browse.focus.index();
+    assert!(was > 0.0 && near(was, app.browse.grid_scroll), "six rows down is past the window: {was}, {}", app.browse.grid_scroll);
 
     // A game opened at random, and one opened under the cursor.
     for open in [Message::RandomGame, Message::Activate] {
         window.send(&mut app, open);
         assert!(page_open(&app).is_some());
         window.send(&mut app, Message::Back);
-        assert_eq!(app.browse_focus.index(), row);
+        assert_eq!(app.browse.focus.index(), row);
         let now = window.offset(&app, grid.clone());
         assert!(near(now, was), "with the cursor's row on screen, not at the top: {now}, was {was}");
-        assert!(near(app.grid_scroll, was), "which is also what says whose covers to fetch");
+        assert!(near(app.browse.grid_scroll, was), "which is also what says whose covers to fetch");
     }
 }
 
@@ -207,7 +207,7 @@ fn back_from_a_similar_game_shows_the_card_it_was_opened_from() {
     window.send(&mut app, Message::Back);
     assert_eq!(window.offset(&app, page), was);
     assert_eq!(window.along(&app, strip), along);
-    assert!(near(app.detail_offset, was), "and Up reads back up the page from there");
+    assert!(near(app.detail.offset, was), "and Up reads back up the page from there");
 }
 
 #[test]

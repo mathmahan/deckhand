@@ -6,10 +6,26 @@ use super::*;
 use crate::ui::detail::{self, Zone};
 use crate::ui::reveal;
 
+#[derive(Default)]
+pub(super) struct DetailState {
+    pub(super) focus: crate::ui::detail::DetailFocus,
+    /// How far the detail page is scrolled, so Up at its top can go on to the tab bar.
+    pub(super) offset: f32,
+    /// The achievements' list is open on game pages. For the session, across games: someone who
+    /// opens it on one is reading them, and finds it open on the next.
+    pub(super) achievements_open: bool,
+    /// Each game's RetroAchievements list as RomM last answered, by rom id: asked for when its
+    /// detail page opens, for a game that has any.
+    pub(super) achievements: HashMap<i64, Result<Arc<crate::library::achievements::GameAchievements>, String>>,
+    /// What RomM holds of each downloaded build in a folder of its own — its files, and what each is
+    /// to the game — by rom id: asked for when its game's page opens, for the extras it offers.
+    pub(super) rom_files: HashMap<i64, Arc<crate::romm::models::RomDetail>>,
+}
+
 impl App {
     /// The game whose page is open, and which of its screenshots is open over it, if one is.
     pub(super) fn shot_open(&self) -> Option<(&Game, usize)> {
-        let index = self.detail_focus.viewing?;
+        let index = self.detail.focus.viewing?;
         let Screen::Browsing(Route::Detail { rom_id, .. }) = &self.screen else { return None };
         Some((self.library.game(*rom_id)?, index))
     }
@@ -39,34 +55,34 @@ impl App {
         let zones = self.detail_zones();
         // A row that is not there now — screenshots that never came — gives the cursor back to the
         // actions.
-        if !zones.contains(&self.detail_focus.zone) {
-            self.detail_focus.zone = Zone::Actions;
+        if !zones.contains(&self.detail.focus.zone) {
+            self.detail.focus.zone = Zone::Actions;
         }
-        let at = zones.iter().position(|zone| *zone == self.detail_focus.zone).unwrap_or(0);
+        let at = zones.iter().position(|zone| *zone == self.detail.focus.zone).unwrap_or(0);
         let read = |step: f32| scroll_by(detail::detail_id(), AbsoluteOffset { x: 0.0, y: step });
-        match (self.detail_focus.zone, direction) {
+        match (self.detail.focus.zone, direction) {
             (Zone::Actions, Direction::Left | Direction::Right) => {
                 let last = self.detail_actions().len().saturating_sub(1);
-                let action = self.detail_focus.action.min(last);
-                self.detail_focus.action = if direction == Direction::Left { action.saturating_sub(1) } else { (action + 1).min(last) };
+                let action = self.detail.focus.action.min(last);
+                self.detail.focus.action = if direction == Direction::Left { action.saturating_sub(1) } else { (action + 1).min(last) };
                 Task::none()
             }
             (Zone::Shots, Direction::Left | Direction::Right) => {
                 let last = self.page_shots().saturating_sub(1);
-                let shot = self.detail_focus.shot.min(last);
-                self.detail_focus.shot = if direction == Direction::Left { shot.saturating_sub(1) } else { (shot + 1).min(last) };
+                let shot = self.detail.focus.shot.min(last);
+                self.detail.focus.shot = if direction == Direction::Left { shot.saturating_sub(1) } else { (shot + 1).min(last) };
                 self.scroll_cursor_into_view()
             }
             (Zone::Similar, Direction::Left | Direction::Right) => {
                 let last = self.page_similar().len().saturating_sub(1);
-                let at = self.detail_focus.similar.min(last);
-                self.detail_focus.similar = if direction == Direction::Left { at.saturating_sub(1) } else { (at + 1).min(last) };
+                let at = self.detail.focus.similar.min(last);
+                self.detail.focus.similar = if direction == Direction::Left { at.saturating_sub(1) } else { (at + 1).min(last) };
                 self.scroll_cursor_into_view()
             }
             (Zone::Achievements, Direction::Left | Direction::Right) => Task::none(),
             (_, Direction::Down) => match zones.get(at + 1) {
                 Some(next) => {
-                    self.detail_focus.zone = *next;
+                    self.detail.focus.zone = *next;
                     self.scroll_cursor_into_view()
                 }
                 // Under the last row, Down reads on down the page: the description, an opened list
@@ -74,7 +90,7 @@ impl App {
                 None => read(detail::READ_STEP),
             },
             // At the page's top, Up goes on to the tab bar.
-            (Zone::Actions, Direction::Up) if self.detail_offset <= 0.5 => {
+            (Zone::Actions, Direction::Up) if self.detail.offset <= 0.5 => {
                 self.up_stopped = true;
                 Task::none()
             }
@@ -89,13 +105,13 @@ impl App {
     /// Where a step up the page went: on up the page, or — the row's top in view — to the row above.
     pub(super) fn detail_climbed(&mut self, to: Option<f32>) -> Task<Message> {
         if let Some(offset) = to {
-            self.detail_offset = offset;
+            self.detail.offset = offset;
             return Task::none();
         }
         let zones = self.detail_zones();
-        match zones.iter().position(|zone| *zone == self.detail_focus.zone) {
+        match zones.iter().position(|zone| *zone == self.detail.focus.zone) {
             Some(at) if at > 0 => {
-                self.detail_focus.zone = zones[at - 1];
+                self.detail.focus.zone = zones[at - 1];
                 self.scroll_cursor_into_view()
             }
             _ => Task::none(),
@@ -110,12 +126,12 @@ impl App {
     /// Back from a game opened out of `to`'s row of similar ones: the cursor on the card it was
     /// opened from, so the next can be looked at, rather than at the top of a page already seen.
     pub(super) fn back_to_similar(&mut self, left: i64, to: i64) -> Task<Message> {
-        self.detail_focus = Default::default();
-        self.detail_offset = 0.0;
+        self.detail.focus = Default::default();
+        self.detail.offset = 0.0;
         let top = self.scroll_page_to_top();
         let Some(at) = self.similar_games(to).iter().position(|game| game.rom_id == left) else { return top };
-        self.detail_focus.zone = Zone::Similar;
-        self.detail_focus.similar = at;
+        self.detail.focus.zone = Zone::Similar;
+        self.detail.focus.similar = at;
         // The top first, then down to the row: the page being left has another game's height.
         top.chain(self.scroll_cursor_into_view())
     }
@@ -123,16 +139,16 @@ impl App {
     /// Bring the row the cursor is on into view, and on the screenshots and the similar games the one
     /// it is on.
     pub(super) fn reveal_detail_cursor(&self) -> Task<Message> {
-        let zone = self.detail_focus.zone;
+        let zone = self.detail.focus.zone;
         let page = reveal::reveal_part(detail::detail_id(), detail::part_id(zone), detail::REVEAL_MARGIN).map(Message::DetailScrolled);
         match (zone, self.detail_game()) {
             (Zone::Shots, Some(game)) => {
-                let (left, right) = detail::shot_span(game, &self.covers, self.detail_focus.shot);
+                let (left, right) = detail::shot_span(game, &self.covers, self.detail.focus.shot);
                 // With a peek of the next, so the row says it goes on.
                 Task::batch([page, reveal::reveal_across(detail::shots_strip_id(), left, right, 48.0).discard()])
             }
             (Zone::Similar, Some(_)) => {
-                let (left, right) = detail::similar_span(&self.page_similar(), &self.covers, &self.library, self.detail_focus.similar);
+                let (left, right) = detail::similar_span(&self.page_similar(), &self.covers, &self.library, self.detail.focus.similar);
                 Task::batch([page, reveal::reveal_across(detail::similar_strip_id(), left, right, 48.0).discard()])
             }
             _ => page,
@@ -142,18 +158,18 @@ impl App {
     /// Confirm on the game page: the action under the cursor, the screenshot opened over the
     /// window, the similar game opened on its own page, or the achievements opened or folded away.
     pub(super) fn activate_detail(&mut self) -> Task<Message> {
-        match self.detail_focus.zone {
+        match self.detail.focus.zone {
             Zone::Actions => {
                 let actions = self.detail_actions();
-                match actions.get(self.detail_focus.action.min(actions.len().saturating_sub(1))) {
+                match actions.get(self.detail.focus.action.min(actions.len().saturating_sub(1))) {
                     Some(action) => self.update(Message::DetailAction(*action)),
                     None => Task::none(),
                 }
             }
-            Zone::Shots => self.view_shot(self.detail_focus.shot),
+            Zone::Shots => self.view_shot(self.detail.focus.shot),
             Zone::Similar => {
                 let similar = self.page_similar();
-                match similar.get(self.detail_focus.similar.min(similar.len().saturating_sub(1))).map(|game| game.rom_id) {
+                match similar.get(self.detail.focus.similar.min(similar.len().saturating_sub(1))).map(|game| game.rom_id) {
                     Some(rom_id) => self.update(Message::OpenDetail(rom_id)),
                     None => Task::none(),
                 }
@@ -170,9 +186,9 @@ impl App {
             return Task::none();
         }
         let index = index.min(shots - 1);
-        self.detail_focus.viewing = Some(index);
-        self.detail_focus.zone = Zone::Shots;
-        self.detail_focus.shot = index;
+        self.detail.focus.viewing = Some(index);
+        self.detail.focus.zone = Zone::Shots;
+        self.detail.focus.shot = index;
         // Its full-size copy, and its neighbours' ahead of a step.
         self.fetch_art()
     }
@@ -180,15 +196,15 @@ impl App {
     /// Close the screenshot open over the window, with the row scrolled to it: a few steps along,
     /// it may be past the ones the row showed.
     pub(super) fn close_shot(&mut self) -> Task<Message> {
-        self.detail_focus.viewing = None;
+        self.detail.focus.viewing = None;
         self.scroll_cursor_into_view()
     }
 
     /// Open the achievements' list, or fold it away — and put the cursor on its heading, where
     /// Confirm does the same.
     pub(super) fn toggle_achievements(&mut self) -> Task<Message> {
-        self.achievements_open = !self.achievements_open;
-        self.detail_focus.zone = Zone::Achievements;
+        self.detail.achievements_open = !self.detail.achievements_open;
+        self.detail.focus.zone = Zone::Achievements;
         // The badges are asked for only while the list shows them.
         Task::batch([self.fetch_art(), self.scroll_cursor_into_view()])
     }
@@ -197,7 +213,7 @@ impl App {
     /// and Confirm and Back close it. The rest wait until it is closed, as the pointer does: a
     /// key that walked the page under it, or left it, would act on what cannot be seen.
     pub(super) fn answer_viewer(&mut self, message: &Message) -> Option<Task<Message>> {
-        let index = self.detail_focus.viewing?;
+        let index = self.detail.focus.viewing?;
         Some(match message {
             Message::Nav(Direction::Left) => match index.checked_sub(1) {
                 Some(before) => self.view_shot(before),

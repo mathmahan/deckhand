@@ -17,7 +17,7 @@ fn the_pad_drives_the_app_except_while_a_game_has_it() {
     let _ = app.update(Message::Pad(Pad::Back));
     assert!(matches!(app.screen, Screen::Browsing(Route::Settings)));
 
-    app.playing = Some(1);
+    app.playback.rom_id = Some(1);
     let _ = app.update(Message::Pad(Pad::Select));
     assert!(matches!(app.screen, Screen::Browsing(Route::Settings)), "the game's buttons are not the app's");
 }
@@ -36,16 +36,16 @@ fn the_system_list_opens_what_its_cursor_is_on_and_gives_back_the_grid_it_left()
 
     // Down a row, then off its left edge into the list.
     let _ = app.update(Message::Nav(Direction::Down));
-    let tile = app.browse_focus.index();
+    let tile = app.browse.focus.index();
     let _ = app.update(Message::Nav(Direction::Left));
-    assert_eq!(app.browse_focus.zone(), BrowseZone::SystemList);
-    assert_eq!(app.browse_focus.system, first_index, "the list opens on the system you are in");
+    assert_eq!(app.browse.focus.zone(), BrowseZone::SystemList);
+    assert_eq!(app.browse.focus.system, first_index, "the list opens on the system you are in");
     let _ = app.view();
 
     // Right straight back undoes it: same system, same tile, not reopened at the top.
     let _ = app.update(Message::Nav(Direction::Right));
-    assert_eq!(app.browse_focus.zone(), BrowseZone::Grid);
-    assert_eq!(app.browse_focus.index(), tile);
+    assert_eq!(app.browse.focus.zone(), BrowseZone::Grid);
+    assert_eq!(app.browse.focus.index(), tile);
     assert_eq!(open(&app), first);
 
     // Walking the list moves only its cursor; Enter opens the system it is on.
@@ -54,7 +54,7 @@ fn the_system_list_opens_what_its_cursor_is_on_and_gives_back_the_grid_it_left()
     assert_eq!(open(&app), first, "walking the list opens nothing");
     let _ = app.update(Message::Activate);
     assert_eq!(open(&app), app.library.systems[first_index + 1].id);
-    assert_eq!(app.browse_focus.zone(), BrowseZone::Grid, "and lands in its grid");
+    assert_eq!(app.browse.focus.zone(), BrowseZone::Grid, "and lands in its grid");
 }
 
 #[test]
@@ -102,20 +102,20 @@ fn every_scroll_changes_the_background_by_less_than_a_display_can_show() {
 fn a_cursor_step_leaves_the_grid_to_the_layout_but_a_letter_still_goes_to_the_top() {
     let (mut app, _) = App::new(Some(60));
     let _ = app.update(Message::TabSelected(Tab::Browse));
-    assert_eq!(app.browse_focus.zone(), crate::pages::focus::BrowseZone::Grid);
+    assert_eq!(app.browse.focus.zone(), crate::pages::focus::BrowseZone::Grid);
 
     // A step no longer pins its row to the top. Whether the page moves at all is measured
     // against the real viewport, which only the runtime has, so the mirror waits for that.
     let _ = app.update(Message::Nav(Direction::Down));
     let _ = app.update(Message::Nav(Direction::Down));
-    assert_eq!(app.grid_scroll, 0.0);
+    assert_eq!(app.browse.grid_scroll, 0.0);
 
     // A letter is a jump to a heading, and still puts its row at the top.
     let Screen::Browsing(Route::Browse { scope }) = &app.screen else { panic!("on Browse") };
     let (spec, packing) = app.layout(scope);
     let target = packing.rows()[3].start;
     let _ = app.update(Message::JumpToLetter(target));
-    assert_eq!(app.grid_scroll, crate::ui::browse::row_top(&spec, 3));
+    assert_eq!(app.browse.grid_scroll, crate::ui::browse::row_top(&spec, 3));
 }
 
 #[test]
@@ -151,7 +151,7 @@ fn every_destination_is_reached_with_the_shoulders_and_with_the_d_pad_alone() {
     let _ = app.view();
     let _ = app.update(Message::Pad(Pad::Nav(Direction::Down)));
     assert_eq!(app.chrome, None, "down is into the page");
-    assert_eq!(app.settings_focus.row(), SettingRow::ServerAddress);
+    assert_eq!(app.settings_page.focus.row(), SettingRow::ServerAddress);
     let _ = app.update(Message::Pad(Pad::Nav(Direction::Up)));
     assert_eq!(app.chrome, Some(Chrome::Tabs), "and up from its first row is the bar again");
     let _ = app.update(Message::Pad(Pad::Back));
@@ -215,7 +215,7 @@ fn up_from_anywhere_on_browse_reaches_the_bar_with_the_pointer_resting_on_a_tile
                 break;
             }
         }
-        assert_eq!(app.chrome, Some(Chrome::Tabs), "round {round}: stuck on the page after {walk:?}: {:?}", app.browse_focus);
+        assert_eq!(app.chrome, Some(Chrome::Tabs), "round {round}: stuck on the page after {walk:?}: {:?}", app.browse.focus);
         let _ = app.update(Message::PointerUsed);
         assert_eq!(app.chrome, None, "the mouse in use is the page in use");
     }

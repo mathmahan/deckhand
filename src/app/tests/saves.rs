@@ -5,16 +5,16 @@ use super::*;
 #[test]
 fn the_save_folders_are_not_looked_over_while_a_game_from_here_runs_or_a_sync_does() {
     let mut app = paired_fixtures(12);
-    app.playing = Some(app.library.all_games()[0].rom_id);
+    app.playback.rom_id = Some(app.library.all_games()[0].rom_id);
     assert_eq!(app.update(Message::WatchTick).units(), 0, "the launch syncs when it ends");
-    app.playing = None;
-    app.save_sync = SaveSync::Running;
+    app.playback.rom_id = None;
+    app.sync.status = SaveSync::Running;
     assert_eq!(app.update(Message::WatchTick).units(), 0, "one sync at a time");
-    app.save_sync = SaveSync::Idle;
+    app.sync.status = SaveSync::Idle;
     assert!(app.update(Message::WatchTick).units() > 0, "looked over off the UI thread");
     assert_eq!(app.update(Message::WatchTick).units(), 0, "and not twice at once");
     let _ = app.update(Message::WatchScanned(None, crate::sync::watch::Snapshot::default()));
-    assert!(!app.looking);
+    assert!(!app.watch.looking);
     // A setting written by default stays out of the file, and off is kept.
     let off = Settings { watch_saves: false, ..Settings::default() };
     assert!(serde_json::to_string(&Settings::default()).unwrap().find("watch_saves").is_none());
@@ -29,7 +29,7 @@ fn a_conflict_takes_the_keys_until_it_is_answered_and_the_answer_reaches_the_syn
     use crate::sync::{Choice, Conflict};
     let mut app = paired_fixtures(12);
     let rom_id = app.library.all_games()[0].rom_id;
-    app.playing = Some(rom_id);
+    app.playback.rom_id = Some(rom_id);
     let (reply, mut answer) = futures::channel::oneshot::channel();
     let conflict = Conflict { name: "Game.srm".into(), local_time: None, remote_time: None, local_bytes: 8192, newer: Choice::Remote };
     let _ = app.update(Message::LaunchEvent(crate::launch::Event::Conflict(rom_id, conflict, crate::launch::Reply::new(reply))));
@@ -57,10 +57,10 @@ fn x_syncs_the_saves_from_the_saves_section_and_nowhere_else() {
     app.settings.connection = None;
     let _ = app.update(Message::TabSelected(Tab::Settings));
     let _ = app.update(Message::Pad(Pad::Erase));
-    assert!(matches!(app.save_sync, SaveSync::Idle), "not from the server's section");
+    assert!(matches!(app.sync.status, SaveSync::Idle), "not from the server's section");
     let _ = app.update(Message::SettingsSection(Section::Saves));
     let _ = app.update(Message::Pad(Pad::Erase));
-    assert!(matches!(&app.save_sync, SaveSync::Failed(why) if why.contains("not paired")), "X is the card's Sync now");
+    assert!(matches!(&app.sync.status, SaveSync::Failed(why) if why.contains("not paired")), "X is the card's Sync now");
     let _ = app.view();
 }
 
@@ -81,18 +81,18 @@ fn the_cloud_opens_what_the_last_sync_did_and_back_returns() {
     let cards: Vec<Option<i64>> = app.sync_groups().iter().map(|g| g.game.map(|g| g.rom_id)).collect();
     assert_eq!(cards, [Some(ids[2]), Some(ids[0]), None]);
     let _ = app.update(Message::Nav(Direction::Down));
-    assert_eq!(app.sync_focus.card, 1);
+    assert_eq!(app.sync.focus.card, 1);
 
     // The triggers walk the filters the run has anything for.
     let _ = app.update(Message::CycleSystem(1));
-    assert_eq!((app.sync_focus.filter, app.sync_focus.card), (Filter::Up, 0), "Went up, from its first card");
+    assert_eq!((app.sync.focus.filter, app.sync.focus.card), (Filter::Up, 0), "Went up, from its first card");
     let _ = app.update(Message::CycleSystem(-1));
-    assert_eq!(app.sync_focus.filter, Filter::All);
+    assert_eq!(app.sync.focus.filter, Filter::All);
     let _ = app.view();
 
     // X syncs again — here, unpaired, it says why.
     let _ = app.update(Message::Pad(Pad::Erase));
-    assert!(matches!(&app.save_sync, SaveSync::Failed(why) if why.contains("not paired")));
+    assert!(matches!(&app.sync.status, SaveSync::Failed(why) if why.contains("not paired")));
     with_a_sync(&mut app);
 
     // A on a game's card is its page; back from there is back here, and back again is Settings.
@@ -126,7 +126,7 @@ fn syncing_saves_unpaired_says_why_instead_of_starting() {
     app.settings.connection = None;
     let _ = app.update(Message::TabSelected(Tab::Settings));
     let _ = app.update(Message::SyncNow);
-    assert!(matches!(&app.save_sync, SaveSync::Failed(why) if why.contains("not paired")));
+    assert!(matches!(&app.sync.status, SaveSync::Failed(why) if why.contains("not paired")));
 }
 
 #[test]
@@ -142,25 +142,25 @@ fn a_save_sync_runs_once_at_a_time_and_its_answer_lands_on_the_page() {
     });
     let _ = app.update(Message::TabSelected(Tab::Settings));
     let _ = app.update(Message::SyncNow);
-    assert!(matches!(app.save_sync, SaveSync::Running));
+    assert!(matches!(app.sync.status, SaveSync::Running));
 
     // Leaving and coming back while it runs does not lose it, or start a second.
     let _ = app.update(Message::TabSelected(Tab::Home));
     let _ = app.update(Message::TabSelected(Tab::Settings));
-    assert!(matches!(app.save_sync, SaveSync::Running));
+    assert!(matches!(app.sync.status, SaveSync::Running));
 
     let folder = std::path::PathBuf::from("/saves");
     let report = crate::sync::Report { folder: folder.clone(), in_sync: 2, ..Default::default() };
-    assert!(app.save_synced_at.is_none(), "nothing has finished yet to count from");
+    assert!(app.sync.finished_at.is_none(), "nothing has finished yet to count from");
     let _ = app.update(Message::SavesSynced(Ok(report)));
-    assert!(matches!(&app.save_sync, SaveSync::Done(r) if r.in_sync == 2));
-    assert!(app.save_synced_at.is_some_and(|at| at.elapsed().as_secs() < 5), "the card counts its \"ago\" from now");
-    assert!(matches!(&app.save_folder, Some(Ok(f)) if *f == folder));
+    assert!(matches!(&app.sync.status, SaveSync::Done(r) if r.in_sync == 2));
+    assert!(app.sync.finished_at.is_some_and(|at| at.elapsed().as_secs() < 5), "the card counts its \"ago\" from now");
+    assert!(matches!(&app.settings_page.save_folder, Some(Ok(f)) if *f == folder));
 
     // The next run keeps that one's outcome for the card to go on showing while it runs.
     let _ = app.update(Message::SyncNow);
-    assert!(matches!(app.save_sync, SaveSync::Running));
-    assert!(matches!(&app.sync_before, SaveSync::Done(r) if r.in_sync == 2));
+    assert!(matches!(app.sync.status, SaveSync::Running));
+    assert!(matches!(&app.sync.previous, SaveSync::Done(r) if r.in_sync == 2));
     let _ = app.view();
 }
 
@@ -171,7 +171,7 @@ fn the_saves_from_before_playthroughs_are_explained_once_and_only_when_there_are
 
     // A sync finished and RomM still holds what this device sent the old way: said, with numbers.
     assert!(app.explain_old_records().units() > 0, "counted first");
-    assert!(app.old_records_counted);
+    assert!(app.settings_page.old_records_counted);
     let _ = app.update(Message::OldRecordsCounted(Ok(Leftovers { saves: 2, states: 1 })));
     let pick = app.pick.as_ref().expect("the note");
     assert!(pick.picker.note.contains("2 saves and 1 save state"), "{}", pick.picker.note);
@@ -180,7 +180,7 @@ fn the_saves_from_before_playthroughs_are_explained_once_and_only_when_there_are
     // Read: remembered, and never brought up again.
     let _ = app.update(Message::Picked(0));
     assert!(app.settings.old_records_explained);
-    app.old_records_counted = false;
+    app.settings_page.old_records_counted = false;
     assert_eq!(app.explain_old_records().units(), 0, "said once");
 
     // A device that only ever synced through playthroughs is told nothing, and is not counted again.
@@ -191,7 +191,7 @@ fn the_saves_from_before_playthroughs_are_explained_once_and_only_when_there_are
 
     // RomM could not be asked: nothing is claimed either way, and the next sync tries again.
     let mut app = paired_fixtures(12);
-    app.old_records_counted = true;
+    app.settings_page.old_records_counted = true;
     let _ = app.update(Message::OldRecordsCounted(Err("RomM is out of reach".into())));
     assert!(app.pick.is_none() && !app.settings.old_records_explained);
     assert!(app.explain_old_records().units() > 0, "asked again");

@@ -3,13 +3,39 @@
 use super::*;
 
 impl App {
+    /// Delete the art caches, then report what is left — a fetch in flight may already have put
+    /// something back.
+    pub(super) fn clear_image_cache(&mut self) -> Task<Message> {
+        self.settings_page.image_cache_bytes = None;
+        Task::perform(
+            async {
+                off_thread(|| {
+                    covers::clear_disk_caches();
+                    covers::disk_usage()
+                })
+                .await
+                .unwrap_or(0)
+            },
+            Message::ImageCacheMeasured,
+        )
+    }
+
+    /// Resolve a host-relative RomM asset path against the connected server.
+    pub(super) fn asset_url(&self, path: &str) -> String {
+        match &self.settings.connection {
+            _ if path.starts_with("http://") || path.starts_with("https://") => path.to_string(),
+            Some(c) => format!("{}{}", c.host.trim_end_matches('/'), path),
+            None => path.to_string(),
+        }
+    }
+
     /// Every piece of art the page on screen, the hero and Home's shelves draw: its URL, the box it
     /// is drawn into, and how it is prepared.
     pub(super) fn wanted_art(&self) -> Vec<(String, covers::Target, covers::Kind)> {
         let mut wanted: Vec<(String, covers::Target, covers::Kind)> = Vec::new();
         // Every height below is in layout units, the way the views state them; this is what turns
         // them into the pixels the panel will actually draw.
-        let px = |units: f32| units * self.layout_scale() * self.panel_density;
+        let px = |units: f32| units * self.layout_scale() * self.window.panel_density;
 
         // Whatever page is open asks for its own art first, so the thing being looked at resolves
         // before Home's shelves finish filling in behind it.
@@ -60,10 +86,10 @@ impl App {
                     }
                     // The screenshot open over the window, fitted to it, and those either side
                     // ahead of a step.
-                    if let Some(index) = self.detail_focus.viewing {
+                    if let Some(index) = self.detail.focus.viewing {
                         let shots = crate::ui::detail::shown_shots(game, &self.covers);
                         let (side, end) = crate::ui::detail::VIEWER_MARGIN;
-                        let (w, h) = ((self.content_width - 2.0 * side).max(1.0), (self.content_height - 2.0 * end).max(1.0));
+                        let (w, h) = ((self.window.content_width - 2.0 * side).max(1.0), (self.window.content_height - 2.0 * end).max(1.0));
                         let fitted = covers::Target { height_px: px(h), box_ratio: Some(w / h) };
                         for i in [Some(index), index.checked_sub(1), Some(index + 1)].into_iter().flatten() {
                             if let Some(url) = shots.get(i) {
@@ -76,8 +102,8 @@ impl App {
                         wanted.push((url.to_string(), covers::Target::tall(px(crate::ui::home::COVER_H)), covers::Kind::Art));
                     }
                     // The badges only while the list showing them is open.
-                    if self.achievements_open
-                        && let Some(Ok(game)) = self.achievements.get(rom_id)
+                    if self.detail.achievements_open
+                        && let Some(Ok(game)) = self.detail.achievements.get(rom_id)
                     {
                         for achievement in game.list.iter().take(crate::ui::detail::ACHIEVEMENTS_SHOWN) {
                             if let Some(url) = crate::ui::detail::achievement_badge(achievement, game.locked(achievement), self.host()) {
@@ -112,7 +138,7 @@ impl App {
                 // The current kind's covers, for the rows on screen and a couple either side — a
                 // kind runs to hundreds of cards (one server here has 378 companies), and decoding
                 // every one of them for a page showing fifteen is the waste the game grid avoids.
-                let window = crate::ui::collections::cards_in_view(self.collections_scroll, self.content_height);
+                let window = crate::ui::collections::cards_in_view(self.collections_page.scroll, self.window.content_height);
                 let cards = self.collection_cards();
                 let window = window.start.min(cards.len())..window.end.min(cards.len());
                 for card in &cards[window] {
@@ -130,10 +156,10 @@ impl App {
                 // picture small rather than asking for a second copy. The channels' newest moments,
                 // and every moment of the open channel's history.
                 let mut shots: Vec<Option<&crate::romm::models::ScreenshotRef>> = Vec::new();
-                if let Some(Ok(channels)) = self.game_saves.get(rom_id) {
+                if let Some(Ok(channels)) = self.saves.channels(*rom_id) {
                     shots.extend(channels.channels.iter().map(|c| c.current.as_ref().and_then(|s| s.thumbnail.as_ref())));
                 }
-                if let Some(Ok(history)) = self.open_channel(*rom_id).and_then(|id| self.channel_history.get(id)) {
+                if let Some(Ok(history)) = self.saves.open_channel(*rom_id).and_then(|id| self.saves.history(id)) {
                     shots.extend(history.snapshots.iter().map(|s| s.thumbnail.as_ref()));
                 }
                 for shot in shots.into_iter().take(60) {

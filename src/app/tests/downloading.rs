@@ -73,11 +73,11 @@ fn an_install_asked_in_romm_is_downloaded_and_answered_and_one_called_off_there_
 
     let taken = vec![request("a", first.rom_id), request("b", second.rom_id), request("c", here.rom_id)];
     let _ = app.update(Message::InstallsClaimed(Ok(taken.clone())));
-    assert_eq!(app.installs, Installs::Taking, "RomM answered: this device takes installs");
+    assert_eq!(app.remote_installs.status, Installs::Taking, "RomM answered: this device takes installs");
     assert!(matches!(app.downloads.state(first.rom_id), SyncState::Downloading(_)));
     assert!(matches!(app.downloads.state(second.rom_id), SyncState::Downloading(_)));
     assert!(app.banner.as_deref().is_some_and(|b| b.starts_with("RomM sent")), "{:?}", app.banner);
-    assert!(!app.install_requests.contains_key("c"), "one already here is answered at once");
+    assert!(!app.remote_installs.requests.contains_key("c"), "one already here is answered at once");
 
     // RomM hands back what it holds taken until it is answered: none of it is taken twice.
     let _ = app.update(Message::InstallsClaimed(Ok(taken)));
@@ -93,11 +93,11 @@ fn an_install_asked_in_romm_is_downloaded_and_answered_and_one_called_off_there_
         first.rom_id,
         Ok(Box::new(installed(first.rom_id, &first.title, 1 << 20))),
     )));
-    assert!(app.install_requests.is_empty());
+    assert!(app.remote_installs.requests.is_empty());
 
     // A game added to RomM since the library was read: RomM is asked what it is, then it comes.
     let _ = app.update(Message::InstallsClaimed(Ok(vec![request("d", 9_999)])));
-    assert!(app.install_requests.contains_key("d"), "held while RomM is asked, so it is not taken twice");
+    assert!(app.remote_installs.requests.contains_key("d"), "held while RomM is asked, so it is not taken twice");
     let detail: crate::romm::models::RomDetail =
         serde_json::from_value(serde_json::json!({ "id": 9_999, "name": "New Arrival", "platform_slug": "snes", "files": [] })).unwrap();
     let _ = app.update(Message::InstallDetail(request("d", 9_999), Ok(Box::new(detail))));
@@ -109,22 +109,22 @@ fn an_install_asked_in_romm_is_downloaded_and_answered_and_one_called_off_there_
 #[test]
 fn a_token_romm_tied_to_no_device_takes_no_installs_and_settings_says_how_to() {
     let mut app = paired_fixtures(4);
-    assert!(app.installs.taking(), "asked until RomM says otherwise");
+    assert!(app.remote_installs.status.taking(), "asked until RomM says otherwise");
     let refused = |status| ApiError { status, message: String::new(), detail: None };
 
     // Out of reach: asked again next time.
     let _ = app.update(Message::InstallsClaimed(Err(refused(-1))));
-    assert!(app.installs.taking());
+    assert!(app.remote_installs.status.taking());
 
     // Paired by code: RomM will not hand this token any.
     let _ = app.update(Message::InstallsClaimed(Err(refused(403))));
-    assert_eq!(app.installs, Installs::NotTied);
-    assert!(!app.installs.taking(), "and is not asked again this run");
+    assert_eq!(app.remote_installs.status, Installs::NotTied);
+    assert!(!app.remote_installs.status.taking(), "and is not asked again this run");
 
     // A RomM before 5.4, or with installs off.
-    app.installs = Installs::Unknown;
+    app.remote_installs.status = Installs::Unknown;
     let _ = app.update(Message::InstallsClaimed(Err(refused(404))));
-    assert_eq!(app.installs, Installs::Unavailable);
+    assert_eq!(app.remote_installs.status, Installs::Unavailable);
 }
 
 #[test]
@@ -200,10 +200,10 @@ fn a_game_s_extras_on_romm_get_a_button_that_comes_in_without_moving_the_cursor(
         let _ = app.update(Message::Nav(Direction::Right));
     }
     let (with, _) = with_extras_on_romm(false);
-    let detail = with.rom_files.get(&game.rom_id).cloned().expect("the answer kept");
+    let detail = with.detail.rom_files.get(&game.rom_id).cloned().expect("the answer kept");
     let _ = app.update(Message::FilesLoaded(game.rom_id, Ok(Box::new((*detail).clone()))));
     assert!(app.detail_actions().contains(&Action::Extras));
-    assert_eq!(app.detail_actions()[app.detail_focus.action], Action::Favourite, "the cursor stays on the action it was on");
+    assert_eq!(app.detail_actions()[app.detail.focus.action], Action::Favourite, "the cursor stays on the action it was on");
 }
 
 #[test]

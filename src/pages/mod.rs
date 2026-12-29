@@ -4,5 +4,6 @@
 pub mod collections;
 pub mod focus;
 pub mod grid;
+pub mod saves;
 pub mod search;
 pub mod view_model;

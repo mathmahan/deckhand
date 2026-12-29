@@ -22,8 +22,8 @@ fn the_detail_pages_action_row_does_what_it_says_at_each_stage() {
         Ok(Box::new(installed(game.rom_id, &game.title, 1 << 20))),
     )));
     let _ = app.update(Message::DetailAction(Action::Download));
-    assert_eq!(app.playing, Some(game.rom_id));
-    assert!(app.handover.is_some_and(|h| h.rom_id == game.rom_id && !h.closing), "the window says it is opening");
+    assert_eq!(app.playback.rom_id, Some(game.rom_id));
+    assert!(app.playback.handover.is_some_and(|h| h.rom_id == game.rom_id && !h.closing), "the window says it is opening");
     let _ = app.view();
     let _ = app.update(Message::DetailAction(Action::Download));
     assert!(app.banner.as_deref().unwrap().contains("still running"), "{:?}", app.banner);
@@ -35,9 +35,9 @@ fn the_detail_pages_action_row_does_what_it_says_at_each_stage() {
 
     // It runs, then closes and its save goes up while the window says so; then it is over.
     let _ = app.update(Message::LaunchEvent(crate::launch::Event::Running(game.rom_id)));
-    assert!(app.handover.is_none(), "the game has the screen");
+    assert!(app.playback.handover.is_none(), "the game has the screen");
     let _ = app.update(Message::LaunchEvent(crate::launch::Event::Saving(game.rom_id)));
-    assert!(app.handover.is_some_and(|h| h.closing));
+    assert!(app.playback.handover.is_some_and(|h| h.closing));
     let _ = app.view();
 
     // It ends, saying what went wrong and that its save went up.
@@ -49,8 +49,8 @@ fn the_detail_pages_action_row_does_what_it_says_at_each_stage() {
         report: None,
     };
     let _ = app.update(Message::LaunchEvent(crate::launch::Event::Ended(game.rom_id, Ok(session))));
-    assert_eq!(app.playing, None);
-    assert!(app.handover.is_none());
+    assert_eq!(app.playback.rom_id, None);
+    assert!(app.playback.handover.is_none());
     let banner = app.banner.clone().unwrap();
     assert!(banner.contains("code 1: no BIOS") && banner.contains("saves synced"), "{banner}");
     assert_eq!(
@@ -110,7 +110,7 @@ fn the_detail_page_asks_for_a_game_s_achievements_once_and_scrolls_down_to_them(
     assert!(app.load_achievements(with).units() > 0, "asked again on every visit: earning happens in between");
     let _ = app.view();
     assert!(app.update(Message::Nav(Direction::Down)).units() > 0, "Down scrolls the page");
-    assert_eq!(app.detail_focus.zone, crate::ui::detail::Zone::Achievements, "to their heading");
+    assert_eq!(app.detail.focus.zone, crate::ui::detail::Zone::Achievements, "to their heading");
 }
 
 #[test]
@@ -147,28 +147,28 @@ fn the_game_pages_cursor_walks_the_actions_the_screenshots_and_the_achievements(
     assert_eq!(app.detail_zones(), [Zone::Actions, Zone::Shots, Zone::Achievements]);
 
     let _ = app.update(Message::Nav(Direction::Down));
-    assert_eq!(app.detail_focus.zone, Zone::Shots);
+    assert_eq!(app.detail.focus.zone, Zone::Shots);
     for _ in 0..4 {
         let _ = app.update(Message::Nav(Direction::Right));
     }
-    assert_eq!(app.detail_focus.shot, 2, "held at the last");
+    assert_eq!(app.detail.focus.shot, 2, "held at the last");
     let _ = app.update(Message::Nav(Direction::Down));
-    assert_eq!(app.detail_focus.zone, Zone::Achievements);
-    assert!(!app.achievements_open, "folded until opened");
+    assert_eq!(app.detail.focus.zone, Zone::Achievements);
+    assert!(!app.detail.achievements_open, "folded until opened");
     let _ = app.update(Message::Activate);
-    assert!(app.achievements_open);
+    assert!(app.detail.achievements_open);
     let _ = app.view();
     let _ = app.update(Message::Activate);
-    assert!(!app.achievements_open, "and folded again");
+    assert!(!app.detail.achievements_open, "and folded again");
 
     // Up reads an opened list back up before the cursor leaves it: the page says which.
     let _ = app.update(Message::DetailClimbed(Some(300.0)));
-    assert_eq!(app.detail_focus.zone, Zone::Achievements, "a step up the list keeps the cursor in it");
+    assert_eq!(app.detail.focus.zone, Zone::Achievements, "a step up the list keeps the cursor in it");
     let _ = app.update(Message::DetailClimbed(None));
-    assert_eq!(app.detail_focus.zone, Zone::Shots, "the heading in view, on to the row above");
+    assert_eq!(app.detail.focus.zone, Zone::Shots, "the heading in view, on to the row above");
     let _ = app.update(Message::DetailClimbed(None));
-    assert_eq!(app.detail_focus.zone, Zone::Actions);
-    assert_eq!(app.detail_focus.shot, 2, "the screenshots keep their place for the way back");
+    assert_eq!(app.detail.focus.zone, Zone::Actions);
+    assert_eq!(app.detail.focus.shot, 2, "the screenshots keep their place for the way back");
     let _ = app.update(Message::Nav(Direction::Up));
     assert_eq!(app.chrome, None, "scrolled down the page, Up goes up it first");
     let _ = app.update(Message::DetailScrolled(0.0));
@@ -179,7 +179,7 @@ fn the_game_pages_cursor_walks_the_actions_the_screenshots_and_the_achievements(
     let (mut app, _) = detail_with(0, 0);
     assert_eq!(app.detail_zones(), [Zone::Actions]);
     assert!(app.update(Message::Nav(Direction::Down)).units() > 0);
-    assert_eq!(app.detail_focus.zone, Zone::Actions);
+    assert_eq!(app.detail.focus.zone, Zone::Actions);
 }
 
 #[test]
@@ -189,7 +189,7 @@ fn a_screenshot_opens_over_the_window_steps_along_and_closes_back_to_the_page() 
     let _ = app.update(Message::Nav(Direction::Down));
     let _ = app.update(Message::Nav(Direction::Right));
     let _ = app.update(Message::Activate);
-    assert_eq!(app.detail_focus.viewing, Some(1));
+    assert_eq!(app.detail.focus.viewing, Some(1));
     let full: Vec<String> = app.wanted_art().into_iter().filter(|(_, _, kind)| *kind == covers::Kind::Full).map(|(url, _, _)| url).collect();
     assert_eq!(full, [game.screenshots[1].clone(), game.screenshots[0].clone(), game.screenshots[2].clone()], "the one open first, then either side");
     let _ = app.view();
@@ -197,22 +197,22 @@ fn a_screenshot_opens_over_the_window_steps_along_and_closes_back_to_the_page() 
     for _ in 0..2 {
         let _ = app.update(Message::Nav(Direction::Right));
     }
-    assert_eq!(app.detail_focus.viewing, Some(2), "held at the last");
+    assert_eq!(app.detail.focus.viewing, Some(2), "held at the last");
     // Keys that would act on the page under it wait until it is closed.
     let _ = app.update(Message::CycleTab(1));
     let _ = app.update(Message::Nav(Direction::Down));
     assert!(matches!(app.screen, Screen::Browsing(Route::Detail { .. })));
-    assert_eq!(app.detail_focus.viewing, Some(2));
+    assert_eq!(app.detail.focus.viewing, Some(2));
 
     let _ = app.update(Message::Pad(crate::input::gamepad::Pad::Back));
-    assert_eq!(app.detail_focus.viewing, None);
+    assert_eq!(app.detail.focus.viewing, None);
     assert!(matches!(app.screen, Screen::Browsing(Route::Detail { .. })), "Back closes the picture, not the page");
-    assert_eq!((app.detail_focus.zone, app.detail_focus.shot), (Zone::Shots, 2), "the cursor on the last one looked at");
+    assert_eq!((app.detail.focus.zone, app.detail.focus.shot), (Zone::Shots, 2), "the cursor on the last one looked at");
 
     // A click on one opens it too, and a click on the backdrop closes it.
     let _ = app.update(Message::ViewShot(0));
-    assert_eq!(app.detail_focus.viewing, Some(0));
+    assert_eq!(app.detail.focus.viewing, Some(0));
     let _ = app.update(Message::CloseShot);
-    assert_eq!(app.detail_focus.viewing, None);
+    assert_eq!(app.detail.focus.viewing, None);
     assert!(app.wanted_art().iter().all(|(_, _, kind)| *kind != covers::Kind::Full), "nothing full-size kept asking once closed");
 }

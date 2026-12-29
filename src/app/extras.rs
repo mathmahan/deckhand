@@ -23,7 +23,7 @@ impl App {
     /// each with where it goes, and whether it is here. Empty until RomM has said.
     fn extras_of(&self, rom_id: i64) -> Vec<Extra> {
         let Some(record) = self.extras_build(rom_id) else { return Vec::new() };
-        let Some(detail) = self.rom_files.get(&record.rom_id) else { return Vec::new() };
+        let Some(detail) = self.detail.rom_files.get(&record.rom_id) else { return Vec::new() };
         extras(detail, record)
     }
 
@@ -38,7 +38,7 @@ impl App {
         let Some(game) = self.game_of(rom_id) else { return false };
         self.game_state(rom_id).is_here()
             && (game.builds().count() > 1
-                || self.rom_files.get(&game.rom_id).is_some_and(|d| !downloads::patched::versions(d, &game.file_stems).is_empty()))
+                || self.detail.rom_files.get(&game.rom_id).is_some_and(|d| !downloads::patched::versions(d, &game.file_stems).is_empty()))
     }
 
     /// Whether `rom_id`'s game has more than one build, so one of them can be chosen to stand for it —
@@ -86,10 +86,10 @@ impl App {
         // A failed ask leaves what was known: the button is a convenience, not worth a banner.
         let Ok(detail) = result else { return Task::none() };
         let before = self.detail_actions();
-        self.rom_files.insert(build, Arc::from(detail));
+        self.detail.rom_files.insert(build, Arc::from(detail));
         let after = self.detail_actions();
-        if let Some(at) = before.get(self.detail_focus.action).and_then(|action| after.iter().position(|a| a == action)) {
-            self.detail_focus.action = at;
+        if let Some(at) = before.get(self.detail.focus.action).and_then(|action| after.iter().position(|a| a == action)) {
+            self.detail.focus.action = at;
         }
         Task::none()
     }

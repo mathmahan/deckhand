@@ -153,7 +153,7 @@ impl App {
                     Ok(Presence::Ready) => {
                         self.retrodeck = true;
                         self.say("RetroDECK is ready: games start through it now.".into());
-                        if !self.hooks.as_ref().is_some_and(|s| s.describe().0) {
+                        if !self.settings_page.hooks.as_ref().is_some_and(|s| s.describe().0) {
                             self.offer_hooks();
                         }
                         // Back to the front from RetroDECK. A compositor may refuse; then it is one

@@ -3,10 +3,64 @@
 use super::*;
 use crate::ui::picker::Row;
 
+#[derive(Default)]
+pub(super) struct Playback {
+    /// The game being played, from the press until its save has gone back up. One at a time: two
+    /// emulators would fight over the screen and the pad, and two syncs over one save.
+    pub(super) rom_id: Option<i64>,
+    /// How to ask the game being played to close, while there is one.
+    stop: Option<crate::launch::Stop>,
+    /// Asked to close while a game ran: the window goes once the game's closing is seen to.
+    closing: bool,
+    /// The game being handed to its emulator, or back, while its saves move — see [`Handover`].
+    pub(super) handover: Option<Handover>,
+}
+
+impl Playback {
+    fn begin(&mut self, rom_id: i64) -> crate::launch::Stop {
+        let stop = crate::launch::Stop::default();
+        self.rom_id = Some(rom_id);
+        self.stop = Some(stop.clone());
+        // Acknowledge the press while the BIOS and saves are being prepared.
+        self.handover = Some(Handover::new(rom_id, false));
+        stop
+    }
+
+    /// The session ended. Return whether the window was asked to close with it.
+    fn finish(&mut self) -> bool {
+        std::mem::take(self).closing
+    }
+}
+
 impl App {
+    /// The keys and buttons that answer a waiting conflict: Left and Right pick a side, confirm sends
+    /// it, back keeps the newer. None for anything else, which goes on as usual.
+    pub(super) fn answer_conflict(&mut self, message: &Message) -> Option<Task<Message>> {
+        use crate::input::gamepad::Pad;
+        use crate::sync::Choice;
+        let pending = self.conflict.as_mut()?;
+        let pick = |keep: Choice| if keep == Choice::Local { Choice::Remote } else { Choice::Local };
+        let send = match message {
+            Message::Nav(Direction::Left | Direction::Right) | Message::Pad(Pad::Nav(Direction::Left | Direction::Right)) => {
+                pending.keep = pick(pending.keep);
+                return Some(Task::none());
+            }
+            Message::Activate | Message::Pad(Pad::Confirm) => pending.keep,
+            Message::Dismiss | Message::Pad(Pad::Back) => pending.conflict.newer,
+            Message::ConflictChosen(choice) => *choice,
+            _ => return None,
+        };
+        let pending = self.conflict.take()?;
+        pending.reply.send(send);
+        let title = self.title_of(pending.rom_id);
+        let side = if send == Choice::Local { "this device's" } else { "RomM's" };
+        self.say(format!("\"{title}\": keeping {side} {}.", pending.conflict.name));
+        Some(Task::none())
+    }
+
     /// Play a game that is on this device — see [`crate::launch::play`].
     pub(super) fn play(&mut self, rom_id: i64) -> Task<Message> {
-        if let Some(other) = self.playing {
+        if let Some(other) = self.playback.rom_id {
             // A press while a launch is getting ready, or while the app is back up between a game
             // closing and its save going up. Either way the first one is not finished.
             self.say(format!("\"{}\" is still running.", self.title_of(other)));
@@ -17,15 +71,9 @@ impl App {
             self.say(format!("\"{title}\" isn't on this device — download it first."));
             return Task::none();
         };
-        self.playing = Some(rom_id);
-        // The BIOS and save steps can take a few seconds with nothing else moving, so the press is
-        // acknowledged now, across the whole window, rather than when the game appears.
-        self.handover = Some(Handover::new(rom_id, false));
+        let stop = self.playback.begin(rom_id);
         let ctx = self.launch_context();
         let settings = self.settings.clone();
-        // What the window being asked to close asks of the game — see `crate::launch::Stop`.
-        let stop = crate::launch::Stop::default();
-        self.stop = Some(stop.clone());
         Task::run(
             iced::stream::channel(2, move |mut output: Sender<crate::launch::Event>| async move {
                 let mut stages = output.clone();
@@ -82,10 +130,10 @@ impl App {
     /// or been left in its marker for the next start (see `crate::launch::playing`). Asked again meanwhile,
     /// it goes at once: the marker has it.
     pub(super) fn stop_asked(&mut self) -> Task<Message> {
-        match &self.stop {
-            Some(stop) if !self.closing => {
+        match &self.playback.stop {
+            Some(stop) if !self.playback.closing => {
                 stop.ask();
-                self.closing = true;
+                self.playback.closing = true;
                 Task::none()
             }
             _ => iced::exit(),
@@ -129,7 +177,7 @@ impl App {
                 Task::none()
             }
             Event::Running(rom_id) => {
-                self.handover = None;
+                self.playback.handover = None;
                 self.say(format!(
                     "Playing \"{}\" — its save goes up to RomM when it closes.",
                     self.title_of(rom_id)
@@ -142,17 +190,14 @@ impl App {
             Event::Saving(rom_id) => {
                 // The window to the front for it: the game's has gone, and quitting this one now
                 // would cut its save short.
-                self.handover = Some(Handover::new(rom_id, true));
+                self.playback.handover = Some(Handover::new(rom_id, true));
                 iced::window::latest().and_then(iced::window::gain_focus)
             }
             Event::Ended(rom_id, result) => {
-                self.watcher.rebase();
-                self.playing = None;
-                self.handover = None;
-                self.stop = None;
+                self.watch.rebase();
                 // Asked to close while the game ran: it has, and what its closing owed is done or left
                 // in its marker, so the window goes too.
-                if self.closing {
+                if self.playback.finish() {
                     return iced::exit();
                 }
                 // The sync around the game has moved its saves; the counts and the page follow.
@@ -163,7 +208,7 @@ impl App {
                         self.load_saves(tile)
                     }
                     _ => {
-                        self.game_saves.remove(&tile);
+                        self.saves.invalidate(tile);
                         Task::none()
                     }
                 };
@@ -175,11 +220,8 @@ impl App {
                     report
                 });
                 let pictureless = report.as_ref().is_some_and(|r| r.pictureless > 0);
-                if let Some(report) = report
-                    && !matches!(self.save_sync, SaveSync::Running)
-                {
-                    self.save_sync = SaveSync::Done(report);
-                    self.save_synced_at = Some(std::time::Instant::now());
+                if let Some(report) = report {
+                    self.sync.after_play(report);
                 }
                 let no_emulator = matches!(&result, Err(why) if why == crate::emulators::NO_EMULATOR);
                 let no_switch_emulator = matches!(&result, Err(why) if why == crate::emulators::NO_SWITCH_EMULATOR);
@@ -229,78 +271,6 @@ impl App {
                 // Back to the front for the result. A compositor may refuse; then it is one click away.
                 Task::batch([iced::window::latest().and_then(iced::window::gain_focus), refresh, for_you, retrodeck, pictures, old])
             }
-        }
-    }
-
-    /// The Downloads page's rows, which both the view and the cursor are measured against.
-    pub(super) fn download_rows(&self) -> Vec<crate::ui::downloads::Entry<'_>> {
-        crate::ui::downloads::entries(&self.library, &self.downloads)
-    }
-
-    /// A game's title, for a banner. Falls back to the queue's copy, then to the id: a download can
-    /// finish for a game the library no longer holds, and a resumed queue can name one it has never
-    /// held.
-    pub(super) fn title_of(&self, rom_id: i64) -> String {
-        self.library
-            .game(rom_id)
-            .map(|g| g.title.clone())
-            .or_else(|| {
-                self.downloads.installed(rom_id).map(|i| i.title.clone()).or_else(|| {
-                    self.downloads
-                        .in_progress()
-                        .find(|(i, _)| i.rom_id == rom_id)
-                        .map(|(i, _)| i.title.clone())
-                })
-            })
-            .unwrap_or_else(|| format!("#{rom_id}"))
-    }
-
-    /// Rebuild Home's shelves against the current installed set, keeping the cursor in bounds.
-    ///
-    /// Needed because a shelf holds *cloned* games rather than borrowing them, so "On this device"
-    /// cannot follow a download finishing on its own.
-    pub(super) fn rebuild_shelves(&mut self) {
-        let was = self.focus.shelf_pos();
-        // Where the page opens is whichever card leads it, until the player moves from there. From
-        // anywhere else the cursor stays on its shelf, whatever comes or goes above it.
-        let on = self.shelves.get(was).filter(|shelf| was > 0 || self.focus.index_of(shelf) > 0).map(|shelf| shelf.id.clone());
-        self.shelves = home_shelves(&self.library, &self.collections, &self.downloads.installed_ids(), &self.for_you);
-        if let Some(on) = on {
-            self.focus.follow(&on, &self.shelves);
-            if self.focus.shelf_pos() != was {
-                // There at once, not slid to: the shelf has only got another number.
-                self.glide.jump(self.focus.shelf_pos());
-            }
-        }
-        self.focus.reconcile(&self.shelves);
-        // A refresh may have rewritten what a game says about itself.
-        self.spotlight_text.borrow_mut().clear();
-        self.hero_titles.borrow_mut().clear();
-    }
-
-    /// Delete the art caches, then report what is left — a fetch in flight may already have put
-    /// something back.
-    pub(super) fn clear_image_cache(&mut self) -> Task<Message> {
-        self.image_cache_bytes = None;
-        Task::perform(
-            async {
-                off_thread(|| {
-                    covers::clear_disk_caches();
-                    covers::disk_usage()
-                })
-                .await
-                .unwrap_or(0)
-            },
-            Message::ImageCacheMeasured,
-        )
-    }
-
-    /// Resolve a host-relative RomM asset path against the connected server.
-    pub(super) fn asset_url(&self, path: &str) -> String {
-        match &self.settings.connection {
-            _ if path.starts_with("http://") || path.starts_with("https://") => path.to_string(),
-            Some(c) => format!("{}{}", c.host.trim_end_matches('/'), path),
-            None => path.to_string(),
         }
     }
 }

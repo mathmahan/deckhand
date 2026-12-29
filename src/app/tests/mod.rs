@@ -107,7 +107,7 @@ fn with_collections(count: usize) -> (App, Vec<i64>) {
         kind: "genre".into(),
         rom_ids,
     };
-    app.collection_sources = Some(Ok((
+    app.collections_page.sources = Some(Ok((
         Vec::new(),
         vec![genre("g-1", "Action", ids[..6].to_vec()), genre("g-2", "Puzzle", vec![ids[6], ids[7]])],
     )));
@@ -209,8 +209,8 @@ fn with_a_sync(app: &mut App) -> Vec<i64> {
         event(Some(ids[2]), "c.srm", false, Happened::Failed("RomM refused it (HTTP 404)".into())),
         event(None, "Loose Thing.srm", false, Happened::LeftAlone(crate::sync::NO_GAME.into())),
     ];
-    app.save_sync = SaveSync::Done(Box::new(Report { events, in_sync: 1, pushed: vec!["a.srm".into()], ..Default::default() }));
-    app.save_synced_at = Some(std::time::Instant::now());
+    app.sync.status = SaveSync::Done(Box::new(Report { events, in_sync: 1, pushed: vec!["a.srm".into()], ..Default::default() }));
+    app.sync.finished_at = Some(std::time::Instant::now());
     ids
 }
 
@@ -280,7 +280,7 @@ fn with_a_hack(here: &[i64]) -> (App, Game) {
 
 /// What RomM said of the folder, as Download is answered it.
 fn its_folder(app: &App, game: &Game) -> Vec<crate::romm::models::RomDetail> {
-    vec![(**app.rom_files.get(&game.rom_id).expect("RomM's answer")).clone()]
+    vec![(**app.detail.rom_files.get(&game.rom_id).expect("RomM's answer")).clone()]
 }
 
 /// The game's two playthroughs and one of its hack's — the device on the first of each.

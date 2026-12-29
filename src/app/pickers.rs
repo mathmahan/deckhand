@@ -617,7 +617,7 @@ impl App {
             Typing::NewPlaythrough(build) => {
                 let tile = self.game_of(build).map_or(build, |g| g.rom_id);
                 let version = downloads::patched::is_version(build).then_some(build);
-                let taken = self.game_saves.get(&tile).and_then(|loaded| loaded.as_ref().ok()).is_some_and(|loaded| {
+                let taken = self.saves.channels(tile).and_then(|loaded| loaded.as_ref().ok()).is_some_and(|loaded| {
                     // Those of the same build: a hack's and the game's can go by one name.
                     let mut beside = loaded.channels.iter().filter(|c| loaded.version_of(c).map(|v| v.id) == version);
                     beside.any(|c| c.label.eq_ignore_ascii_case(&text))

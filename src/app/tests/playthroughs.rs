@@ -4,7 +4,7 @@ use super::*;
 
 #[test]
 fn a_games_playthroughs_are_counted_on_its_page_and_its_history_is_walked_inside_one() {
-    use crate::sync::game_saves::Level;
+    use crate::pages::saves::Level;
     let mut app = paired_fixtures(12);
     let game = app.library.all_games()[2].clone();
     let _ = app.update(Message::OpenDetail(game.rom_id));
@@ -16,12 +16,12 @@ fn a_games_playthroughs_are_counted_on_its_page_and_its_history_is_walked_inside
 
     let _ = app.update(Message::DetailAction(crate::ui::detail::Action::Saves));
     assert!(matches!(&app.screen, Screen::Browsing(Route::Saves { rom_id, .. }) if *rom_id == game.rom_id));
-    assert_eq!(app.saves_focus.level, Level::Channels, "the playthroughs come first");
+    assert_eq!(app.saves.focus.level, Level::Channels, "the playthroughs come first");
     let _ = app.view();
 
     // A opens the one under the cursor, which asks RomM for its history.
     let _ = app.update(Message::Activate);
-    assert_eq!(app.saves_focus.level, Level::History);
+    assert_eq!(app.saves.focus.level, Level::History);
     let _ = app.view();
     let _ = app.update(Message::HistoryLoaded(channel.to_string(), Ok(Arc::new(history))));
     let _ = app.view();
@@ -30,12 +30,12 @@ fn a_games_playthroughs_are_counted_on_its_page_and_its_history_is_walked_inside
     for _ in 0..5 {
         let _ = app.update(Message::Nav(Direction::Down));
     }
-    assert_eq!(app.saves_focus.row(3), 2, "clamped at the oldest moment");
+    assert_eq!(app.saves.focus.row(3), 2, "clamped at the oldest moment");
     let _ = app.view();
 
     // Back is out to the playthroughs, keeping the row it went in on; only then off the page.
     let _ = app.update(Message::Dismiss);
-    assert_eq!(app.saves_focus.level, Level::Channels);
+    assert_eq!(app.saves.focus.level, Level::Channels);
     assert!(matches!(&app.screen, Screen::Browsing(Route::Saves { .. })), "still on the page");
     let _ = app.update(Message::Dismiss);
     assert!(matches!(&app.screen, Screen::Browsing(Route::Detail { rom_id, .. }) if *rom_id == game.rom_id));
@@ -146,7 +146,7 @@ fn either_way_a_named_playthrough_is_under_way_once_the_question_is_answered() {
 /// start are told apart.
 #[test]
 fn what_is_said_of_a_playthrough_that_was_asked_for() {
-    use crate::app::browse::started;
+    use crate::app::saves::started;
     use crate::sync::channels::Start;
     use crate::sync::{Event, Happened, Report};
     let report = |fill: fn(&mut Report)| {
@@ -304,8 +304,8 @@ fn a_moment_is_pinned_from_inside_a_playthrough_and_the_row_keeps_its_place() {
     }))
     .unwrap();
     let _ = app.update(Message::SnapshotPinned(1, Ok(Box::new(pinned))));
-    assert_eq!(app.saves_focus.row(2), 1, "the cursor did not move");
-    let held = app.channel_history.get(channel).unwrap().as_ref().unwrap();
+    assert_eq!(app.saves.focus.row(2), 1, "the cursor did not move");
+    let held = app.saves.history(channel).unwrap().as_ref().unwrap();
     assert!(held.snapshots[1].is_pinned, "the row shows the pin");
     assert_eq!(held.snapshots.len(), 2, "and the rest of the history is untouched");
     assert!(app.banner.as_deref().unwrap().contains("Pinned"), "{:?}", app.banner);

@@ -115,7 +115,7 @@ impl App {
             let at = self.scope_view(scope).0.position_of(rom_id);
             if let Some(at) = at {
                 let (_, packing) = self.layout(scope);
-                self.browse_focus.focus_index(at, &packing);
+                self.browse.focus.focus_index(at, &packing);
             }
         }
         Task::batch([

@@ -7,18 +7,18 @@ fn the_triggers_walk_the_collection_kinds_and_leave_the_cursor_in_its_band() {
     use crate::pages::collections::{Kind, Zone};
     let (mut app, _) = with_collections(30);
     let _ = app.update(Message::TabSelected(Tab::Collections));
-    assert_eq!(app.all_collections.kinds(), [Kind::Yours, Kind::Genre]);
+    assert_eq!(app.collections_page.resolved.kinds(), [Kind::Yours, Kind::Genre]);
     let _ = app.update(Message::Nav(Direction::Right));
     let _ = app.update(Message::CycleSystem(1));
-    assert_eq!((app.collections_focus.kind, app.collections_focus.zone, app.collections_focus.cards.index()), (1, Zone::Cards, 0), "R2: genres, from its first card");
+    assert_eq!((app.collections_page.focus.kind, app.collections_page.focus.zone, app.collections_page.focus.cards.index()), (1, Zone::Cards, 0), "R2: genres, from its first card");
     let _ = app.update(Message::CycleSystem(1));
-    assert_eq!(app.collections_focus.kind, 1, "nothing past the last kind");
+    assert_eq!(app.collections_page.focus.kind, 1, "nothing past the last kind");
     let _ = app.view();
 
     // Up on the strip, the triggers still walk it, and the cursor stays up there.
     let _ = app.update(Message::Nav(Direction::Up));
     let _ = app.update(Message::CycleSystem(-1));
-    assert_eq!((app.collections_focus.kind, app.collections_focus.zone), (0, Zone::Kinds));
+    assert_eq!((app.collections_page.focus.kind, app.collections_page.focus.zone), (0, Zone::Kinds));
     let _ = app.view();
 }
 
@@ -28,7 +28,7 @@ fn a_collection_opens_as_a_grid_that_steps_through_its_kind_and_leads_back_to_th
     let (mut app, ids) = with_collections(30);
     let _ = app.update(Message::TabSelected(Tab::Collections));
     assert!(matches!(app.screen, Screen::Browsing(Route::Collections)));
-    assert_eq!(app.all_collections.kinds(), [Kind::Yours, Kind::Genre], "the player's own first");
+    assert_eq!(app.collections_page.resolved.kinds(), [Kind::Yours, Kind::Genre], "the player's own first");
     let _ = app.view();
 
     // Up off the cards to the chips, over to genres, down into its cards, and open the first.
@@ -60,7 +60,7 @@ fn a_collection_opens_as_a_grid_that_steps_through_its_kind_and_leads_back_to_th
     assert_eq!(open(&app).0, "virtual:g-2");
     let _ = app.update(Message::Dismiss);
     assert!(matches!(app.screen, Screen::Browsing(Route::Collections)));
-    assert_eq!(app.collections_focus.kind, 1, "where it was left");
+    assert_eq!(app.collections_page.focus.kind, 1, "where it was left");
 }
 
 fn favourites_answer(rom_ids: Vec<i64>) -> Collection {
@@ -81,7 +81,7 @@ fn favourites_lead_the_collections_page_as_their_games_and_follow_a_heart() {
     let (mut app, ids) = with_collections(30);
     let title = |app: &App, id: i64| app.library.game(id).unwrap().title.clone();
     let _ = app.update(Message::TabSelected(Tab::Collections));
-    assert_eq!(app.all_collections.kinds(), [Kind::Yours, Kind::Genre], "no favourites, no chip for them");
+    assert_eq!(app.collections_page.resolved.kinds(), [Kind::Yours, Kind::Genre], "no favourites, no chip for them");
 
     // Over to the genres, then two hearts pressed: the chip comes in ahead, and the cursor stays on
     // the genres it was on.
@@ -89,8 +89,8 @@ fn favourites_lead_the_collections_page_as_their_games_and_follow_a_heart() {
     let _ = app.update(Message::Nav(Direction::Right));
     let _ = app.toggle_favourite(ids[20]);
     let _ = app.toggle_favourite(ids[4]);
-    assert_eq!(app.all_collections.kinds(), [Kind::Favourites, Kind::Yours, Kind::Genre]);
-    assert_eq!(app.collections_focus.kind, 2, "still on the genres");
+    assert_eq!(app.collections_page.resolved.kinds(), [Kind::Favourites, Kind::Yours, Kind::Genre]);
+    assert_eq!(app.collections_page.focus.kind, 2, "still on the genres");
     for tile in [ids[20], ids[4]] {
         let result = Ok(favourites_answer(vec![ids[4], ids[20]]));
         let _ = app.update(Message::FavouriteChanged { tile, adding: true, ids: vec![tile], result });
@@ -120,13 +120,13 @@ fn favourites_lead_the_collections_page_as_their_games_and_follow_a_heart() {
     let _ = app.update(Message::Back);
     assert!(matches!(app.screen, Screen::Browsing(Route::Collections)));
     assert_eq!(app.collection_cards().len(), 1);
-    assert_eq!(app.collections_focus.cards.index(), 0);
+    assert_eq!(app.collections_page.focus.cards.index(), 0);
     let _ = app.view();
 
     // The last one out takes the chip with it, and the cursor to the kind now in its place.
     let _ = app.toggle_favourite(ids[4]);
-    assert_eq!(app.all_collections.kinds(), [Kind::Yours, Kind::Genre]);
-    assert_eq!(app.collections_focus.kind, 0);
+    assert_eq!(app.collections_page.resolved.kinds(), [Kind::Yours, Kind::Genre]);
+    assert_eq!(app.collections_page.focus.kind, 0);
     let _ = app.view();
 }
 
@@ -148,7 +148,7 @@ fn a_collection_made_on_romm_while_the_app_is_open_is_on_the_page_the_next_time_
     let _ = app.update(Message::TabSelected(Tab::Collections));
     let edits = app.favourite_edits;
     let _ = app.update(Message::OwnCollectionsLoaded { edits, result: Ok((own.clone(), None)) });
-    let yours: Vec<&str> = app.all_collections.of_kind(Kind::Yours).map(|c| c.name.as_str()).collect();
+    let yours: Vec<&str> = app.collections_page.resolved.of_kind(Kind::Yours).map(|c| c.name.as_str()).collect();
     assert_eq!(yours, ["Couch co-op", "Testing"]);
     assert!(app.shelves.iter().any(|s| s.title == "Testing"), "and on Home, as a shelf of its own");
 
@@ -156,18 +156,18 @@ fn a_collection_made_on_romm_while_the_app_is_open_is_on_the_page_the_next_time_
     own.push(favourites_answer(vec![ids[0]]));
     let _ = app.update(Message::OwnCollectionsLoaded { edits, result: Ok((own.clone(), None)) });
     assert!(app.favourites.contains(&ids[0]));
-    assert_eq!(app.all_collections.favourites(), [ids[0]]);
+    assert_eq!(app.collections_page.resolved.favourites(), [ids[0]]);
 
     // An answer asked for before a heart was pressed here does not undo it.
     let _ = app.toggle_favourite(ids[1]);
     let _ = app.update(Message::OwnCollectionsLoaded { edits, result: Ok((own.clone(), None)) });
     assert!(app.favourites.contains(&ids[1]));
-    assert_eq!(app.all_collections.favourites(), [ids[0], ids[1]]);
+    assert_eq!(app.collections_page.resolved.favourites(), [ids[0], ids[1]]);
 
     // One that fails leaves the page as it was.
     let edits = app.favourite_edits;
     let _ = app.update(Message::OwnCollectionsLoaded { edits, result: Err("timed out".into()) });
-    assert!(app.all_collections.get("manual:2").is_some());
+    assert!(app.collections_page.resolved.get("manual:2").is_some());
     let _ = app.view();
 }
 
@@ -224,16 +224,16 @@ fn a_failed_collections_refresh_keeps_the_ones_on_screen() {
     let ids: Vec<i64> = app.library.all_games()[..3].iter().map(|g| g.rom_id).collect();
     let genre = VirtualCollection { id: "genre-action".into(), name: Some("Action".into()), kind: "genre".into(), rom_ids: ids };
     let _ = app.update(Message::CollectionsLoaded(Ok((Vec::new(), vec![genre]))));
-    let kinds = app.all_collections.kinds().len();
+    let kinds = app.collections_page.resolved.kinds().len();
     assert!(kinds > 0, "the genre is a kind on the page");
 
     // The refresh after a sync fails: what was there stays, rather than an error in its place.
     let _ = app.update(Message::CollectionsLoaded(Err("timed out".into())));
-    assert!(matches!(app.collection_sources, Some(Ok(_))));
-    assert_eq!(app.all_collections.kinds().len(), kinds);
+    assert!(matches!(app.collections_page.sources, Some(Ok(_))));
+    assert_eq!(app.collections_page.resolved.kinds().len(), kinds);
 
     // With nothing to show, the page says why.
     let (mut fresh, _) = App::new(Some(30));
     let _ = fresh.update(Message::CollectionsLoaded(Err("timed out".into())));
-    assert!(matches!(fresh.collection_sources, Some(Err(_))));
+    assert!(matches!(fresh.collections_page.sources, Some(Err(_))));
 }
