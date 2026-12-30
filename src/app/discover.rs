@@ -20,6 +20,17 @@ fn roll() -> u64 {
     std::collections::hash_map::RandomState::new().build_hasher().finish()
 }
 
+#[derive(Default)]
+pub(super) struct Discovery {
+    /// What RomM would have this user play next, best first, as it last said: Home's *For you*. Empty
+    /// until it has, and with a RomM from before it made picks.
+    pub(super) for_you: Vec<crate::library::Pick>,
+    /// The games RomM finds most like each game whose page has been opened, best first, by rom id.
+    pub(super) similar: HashMap<i64, Vec<i64>>,
+    /// The game last picked at random, which the next pick is not.
+    last_random: Option<i64>,
+}
+
 impl App {
     /// Open the page of a game picked at random from what this page shows: on Home the whole library,
     /// on a system's or a collection's grid the games in it under the filter chosen, so that with
@@ -28,7 +39,7 @@ impl App {
     /// A game RomM has no file for is never picked unless it is on this device.
     pub(super) fn random_game(&mut self) -> Task<Message> {
         // A question on screen is answered first: the page would change under it.
-        if self.pick.is_some() || self.entry.is_some() || self.conflict.is_some() || self.handover.is_some() {
+        if self.pick.is_some() || self.entry.is_some() || self.conflict.is_some() || self.playback.handover.is_some() {
             return Task::none();
         }
         let games: Vec<&Game> = match &self.screen {
@@ -38,15 +49,15 @@ impl App {
         };
         let installed = self.downloads.installed_ids();
         let playable = games.into_iter().filter(|g| !g.missing() || g.builds().any(|id| installed.contains(&id)));
-        let Some(rom_id) = picked(playable.map(|g| g.rom_id).collect(), self.last_random, roll()) else {
+        let Some(rom_id) = picked(playable.map(|g| g.rom_id).collect(), self.discovery.last_random, roll()) else {
             return Task::none();
         };
-        self.last_random = Some(rom_id);
+        self.discovery.last_random = Some(rom_id);
         self.chrome = None;
         self.update(Message::OpenDetail(rom_id))
     }
 
-    /// Ask RomM what it would have this user play next — see [`App::for_you`]. `refresh` once a game
+    /// Ask RomM what it would have this user play next — see [`Discovery::for_you`]. `refresh` once a game
     /// has just been played, which changes the answer.
     pub(super) fn load_for_you(&self, refresh: bool) -> Task<Message> {
         let Some(connection) = self.settings.connection.clone() else { return Task::none() };
@@ -61,7 +72,7 @@ impl App {
         // A RomM from before it made picks answers that there is no such page, and one that cannot be
         // reached not at all. Either way the picks it made last stay, and with none there is no shelf.
         let Ok(picks) = result else { return Task::none() };
-        self.for_you = picks.into_iter().map(|pick| Pick { rom_id: pick.rom.id, seed: pick.seed_rom_id, seed_name: pick.seed_rom_name }).collect();
+        self.discovery.for_you = picks.into_iter().map(|pick| Pick { rom_id: pick.rom.id, seed: pick.seed_rom_id, seed_name: pick.seed_rom_name }).collect();
         self.rebuild_shelves();
         // The shelf's covers are known now.
         self.fetch_art()
@@ -71,7 +82,7 @@ impl App {
     pub(super) fn picked_because(&self) -> Option<&str> {
         let shelf = self.shelves.get(self.focus.shelf_pos()).filter(|shelf| shelf.id == crate::library::FOR_YOU)?;
         let game = shelf.games.get(self.focus.index_of(shelf))?;
-        let pick = self.for_you.iter().find(|pick| self.library.game_of_build(pick.rom_id).is_some_and(|g| g.rom_id == game.rom_id))?;
+        let pick = self.discovery.for_you.iter().find(|pick| self.library.game_of_build(pick.rom_id).is_some_and(|g| g.rom_id == game.rom_id))?;
         // By the name it has here, which is the one the player knows it by.
         match pick.seed.and_then(|id| self.library.game_of_build(id)) {
             Some(seed) => Some(&seed.title),
@@ -82,7 +93,7 @@ impl App {
     /// Ask RomM which of its games are like this one, unless it has said already: they follow from
     /// what the games are, not from what is done with them.
     pub(super) fn load_similar(&self, rom_id: i64) -> Task<Message> {
-        if self.similar.contains_key(&rom_id) {
+        if self.discovery.similar.contains_key(&rom_id) {
             return Task::none();
         }
         let Some(connection) = self.settings.connection.clone() else { return Task::none() };
@@ -99,7 +110,7 @@ impl App {
     pub(super) fn similar_loaded(&mut self, rom_id: i64, result: Result<Vec<i64>, String>) -> Task<Message> {
         // Not answered, the page goes without them, and asks again when it is next opened.
         let Ok(similar) = result else { return Task::none() };
-        self.similar.insert(rom_id, similar);
+        self.discovery.similar.insert(rom_id, similar);
         // Their covers are known now, so the page can ask for them.
         if matches!(&self.screen, Screen::Browsing(Route::Detail { rom_id: open, .. }) if *open == rom_id) {
             self.fetch_art()
@@ -110,7 +121,7 @@ impl App {
 
     /// The games like this one that are in the library, best first.
     pub(super) fn similar_games(&self, rom_id: i64) -> Vec<&Game> {
-        let ids = self.similar.get(&rom_id).map(Vec::as_slice).unwrap_or_default();
+        let ids = self.discovery.similar.get(&rom_id).map(Vec::as_slice).unwrap_or_default();
         crate::library::tiles(&self.library, ids.iter().copied()).into_iter().filter(|game| game.rom_id != rom_id).collect()
     }
 }

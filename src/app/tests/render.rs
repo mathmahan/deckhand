@@ -2,7 +2,8 @@
 //! default. `DECKHAND_SNAPSHOTS=<dir> cargo test render_ -- --ignored` writes them there.
 
 use super::*;
-use crate::sync::game_saves::{GameChannels, History, Level, SavesFocus};
+use crate::pages::saves::{Level, SavesFocus};
+use crate::sync::game_saves::{GameChannels, History};
 use crate::romm::models::{Channel, Snapshot};
 
 /// One moment of a playthrough, as RomM describes it.
@@ -114,7 +115,7 @@ fn with_saves() -> (App, Game) {
     ];
     let mut history = vec![newest];
     history.extend(snapshots[1..].iter().cloned());
-    app.game_saves.insert(
+    app.saves.set_channels(
         game.rom_id,
         Ok(Arc::new(GameChannels {
             channels,
@@ -123,7 +124,7 @@ fn with_saves() -> (App, Game) {
             ..Default::default()
         })),
     );
-    app.channel_history.insert(CHANNEL.to_string(), Ok(Arc::new(History { snapshots: history, more: false })));
+    app.saves.add_history(CHANNEL.to_string(), Ok(Arc::new(History { snapshots: history, more: false })));
     (app, game)
 }
 
@@ -157,16 +158,16 @@ fn render_saves_page() {
     app.screen = Screen::Browsing(Route::Saves { rom_id: game.rom_id, from: Box::new(detail) });
     app.follow_spotlight();
     app.backdrop = settled(std::mem::take(&mut app.backdrop));
-    app.saves_focus = SavesFocus::opening();
+    app.saves.focus = SavesFocus::opening();
     // Both levels: the game's playthroughs, then one playthrough's history.
     snapshot(&app, "saves-channels");
     // On the other playthrough, where X means move to it — it is hidden on the one this device
     // is on, which is where the cursor starts.
     let _ = app.update(Message::Nav(Direction::Down));
     snapshot(&app, "saves-channel-to-move-to");
-    app.saves_focus = SavesFocus::opening();
-    app.saves_focus.enter();
-    assert_eq!(app.saves_focus.level, Level::History);
+    app.saves.focus = SavesFocus::opening();
+    app.saves.focus.enter();
+    assert_eq!(app.saves.focus.level, Level::History);
     let _ = app.update(Message::Nav(Direction::Down));
     snapshot(&app, "saves-history");
 
@@ -237,7 +238,7 @@ fn render_mixed_grid() {
         app.covers.insert(url, covers::Cover::Ready(picture_sized(w, h, hues[i % hues.len()]), meta));
     }
     app.library = Arc::new(Library::new(app.library.systems.clone(), games));
-    app.collection_sources = Some(Ok((
+    app.collections_page.sources = Some(Ok((
         Vec::new(),
         vec![VirtualCollection { id: "f-1".into(), name: Some("Sky Duel".into()), kind: "franchise".into(), rom_ids: ids }],
     )));
@@ -310,7 +311,7 @@ fn render_home_spotlight() {
     let _ = app.update(Message::Nav(Direction::Left));
     app.fade = Default::default();
     app.backdrop = settled(std::mem::take(&mut app.backdrop));
-    app.content_height = 600.0;
+    app.window.content_height = 600.0;
     app.banner = None;
     snapshot_sized(&app, "home-compact", (1280.0, 600.0));
 }
@@ -350,7 +351,7 @@ fn render_suggestions() {
     snapshot(&app, "similar");
 
     let _ = app.update(Message::OpenSystem("snes".into()));
-    app.content_height = 600.0;
+    app.window.content_height = 600.0;
     snapshot_sized(&app, "library-short", (1280.0, 600.0));
 }
 
@@ -426,7 +427,7 @@ fn render_header_icons() {
         ("header-in-sync", SaveSync::Done(Box::default())),
         ("header-failed", SaveSync::Failed("no RetroArch".into())),
     ] {
-        app.save_sync = sync;
+        app.sync.status = sync;
         snapshot(&app, name);
     }
     let _ = app.update(Message::TabSelected(Tab::Downloads));
@@ -459,7 +460,7 @@ fn render_detail_page() {
 #[ignore = "draws pages to PNGs for a person to look at"]
 fn render_main_version() {
     let (mut app, _) = on_a_game_of_three_versions();
-    app.detail_focus.action = app.detail_actions().iter().position(|a| *a == crate::ui::detail::Action::MainVersion).unwrap();
+    app.detail.focus.action = app.detail_actions().iter().position(|a| *a == crate::ui::detail::Action::MainVersion).unwrap();
     snapshot(&app, "main-version-button");
     let _ = app.update(Message::Activate);
     snapshot(&app, "main-version-picker");
@@ -517,7 +518,7 @@ fn render_detail_rows() {
         Achievement { title: "Collector".into(), description: Some("Find every hidden item".into()), points: Some(25), num_awarded: Some(1_204), ..Default::default() },
         Achievement { title: "No damage".into(), description: Some("Beat the last boss without a hit".into()), points: Some(50), num_awarded: Some(87), ..Default::default() },
     ];
-    app.achievements.insert(game.rom_id, Ok(Arc::new(crate::library::achievements::GameAchievements::new(list, None, None))));
+    app.detail.achievements.insert(game.rom_id, Ok(Arc::new(crate::library::achievements::GameAchievements::new(list, None, None))));
     snapshot(&app, "detail-wide");
     let _ = app.update(Message::Nav(Direction::Down));
     let _ = app.update(Message::Nav(Direction::Right));
@@ -803,7 +804,7 @@ fn render_readme() {
     let mut app = paired_fixtures(1);
     // Only so asset paths resolve to the URLs the cache holds them under.
     app.settings.connection.as_mut().unwrap().host = host;
-    app.panel_density = 2.0;
+    app.window.panel_density = 2.0;
     app.banner = None;
     app.library = Arc::new(cached.library());
     app.favourites = favourites_of(&cached.collections);
@@ -876,16 +877,16 @@ fn render_handover() {
     app.covers.insert(url, covers::Cover::Ready(picture_sized(288, 400, [90, 140, 220]), covers::CoverMeta { ratio: 0.72, dominant: Color::BLACK }));
     app.library = Arc::new(Library::new(app.library.systems.clone(), games.clone()));
     let since = std::time::Instant::now() - std::time::Duration::from_millis(500);
-    app.handover = Some(Handover { rom_id: games[0].rom_id, closing: false, since });
+    app.playback.handover = Some(Handover { rom_id: games[0].rom_id, closing: false, since });
     snapshot(&app, "handover-opening");
-    app.handover = Some(Handover { rom_id: games[0].rom_id, closing: true, since });
+    app.playback.handover = Some(Handover { rom_id: games[0].rom_id, closing: true, since });
     snapshot(&app, "handover-saving");
     // A game with no cover on hand, its name long enough to wrap.
     let mut long = games[1].clone();
     long.title = "The Chronicle of Embers: Song of the Deep — Master Quest (Europe) (En,Fr,De)".into();
     games[1] = long;
     app.library = Arc::new(Library::new(app.library.systems.clone(), games.clone()));
-    app.handover = Some(Handover { rom_id: games[1].rom_id, closing: false, since });
+    app.playback.handover = Some(Handover { rom_id: games[1].rom_id, closing: false, since });
     snapshot(&app, "handover-no-cover");
 }
 
@@ -896,7 +897,7 @@ fn render_conflict() {
     use crate::sync::{Choice, Conflict};
     let mut app = paired_fixtures(12);
     let game = app.library.all_games()[0].clone();
-    app.playing = Some(game.rom_id);
+    app.playback.rom_id = Some(game.rom_id);
     let (reply, _answer) = futures::channel::oneshot::channel();
     let at = |s: u64| Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(s));
     let conflict = Conflict {
@@ -928,7 +929,7 @@ fn render_collections_favourites() {
     app.favourites.extend([ids[2], ids[7], ids[13], ids[21], ids[25], ids[28]]);
     app.rebuild_collections();
     // As a start with favourites opens it: on the first chip.
-    app.collections_focus = Default::default();
+    app.collections_page.focus = Default::default();
     let _ = app.update(Message::TabSelected(Tab::Collections));
     snapshot(&app, "collections-favourites");
     let _ = app.update(Message::Nav(Direction::Up));
@@ -975,7 +976,7 @@ fn render_pad_focus() {
         snapshot(&app, &format!("focus-{name}"));
         if tab == Tab::Browse {
             // Up to the grid's first row and on: the chips, on the one that is chosen.
-            while app.browse_focus.zone() != crate::pages::focus::BrowseZone::Chips {
+            while app.browse.focus.zone() != crate::pages::focus::BrowseZone::Chips {
                 pad(&mut app, Pad::Nav(Direction::Up));
             }
             snapshot(&app, "focus-browse-chip");
@@ -1057,8 +1058,8 @@ fn render_settings_sections() {
     let mut app = paired_fixtures(30);
     app.banner = None;
     let _ = app.update(Message::TabSelected(Tab::Settings));
-    app.save_sync = SaveSync::Done(Box::new(crate::sync::Report { in_sync: 124, pushed: vec!["a".into(); 3], pulled: vec!["b".into()], ..Default::default() }));
-    app.save_synced_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(130));
+    app.sync.status = SaveSync::Done(Box::new(crate::sync::Report { in_sync: 124, pushed: vec!["a".into(); 3], pulled: vec!["b".into()], ..Default::default() }));
+    app.sync.finished_at = Some(std::time::Instant::now() - std::time::Duration::from_secs(130));
     for (i, section) in Section::ALL.into_iter().enumerate() {
         let _ = app.update(Message::SettingsSection(section));
         snapshot(&app, &format!("settings-{i}-{section:?}").to_lowercase());
@@ -1066,7 +1067,7 @@ fn render_settings_sections() {
     let _ = app.update(Message::SettingsSection(Section::Saves));
     let _ = app.update(Message::Nav(Direction::Down));
     let _ = app.update(Message::Nav(Direction::Down));
-    app.save_sync = SaveSync::Done(Box::new(crate::sync::Report {
+    app.sync.status = SaveSync::Done(Box::new(crate::sync::Report {
         in_sync: 120,
         pushed: vec!["a".into(); 2],
         failed: vec!["An empty memory card on RomM has nothing to restore; the save on this device stays.".into()],
@@ -1074,7 +1075,7 @@ fn render_settings_sections() {
     }));
     snapshot(&app, "settings-saves-failing");
     // A sync under way: the card as the last one left it, the icon turning.
-    app.sync_before = std::mem::replace(&mut app.save_sync, SaveSync::Running);
+    app.sync.previous = std::mem::replace(&mut app.sync.status, SaveSync::Running);
     snapshot(&app, "settings-saves-syncing");
 }
 
@@ -1091,7 +1092,7 @@ fn render_save_sync() {
     let _ = app.update(Message::SyncFilter(crate::ui::save_sync::Filter::InSync));
     snapshot(&app, "save-sync-in-sync");
     let _ = app.update(Message::SyncFilter(crate::ui::save_sync::Filter::All));
-    app.sync_before = std::mem::replace(&mut app.save_sync, SaveSync::Running);
+    app.sync.previous = std::mem::replace(&mut app.sync.status, SaveSync::Running);
     crate::sync::progress::begin(40);
     for _ in 0..14 {
         crate::sync::progress::step();
@@ -1099,7 +1100,7 @@ fn render_save_sync() {
     crate::sync::progress::at(ids[1]);
     snapshot(&app, "save-sync-running");
     crate::sync::progress::end();
-    app.save_sync = SaveSync::Idle;
+    app.sync.status = SaveSync::Idle;
     snapshot(&app, "save-sync-never");
 }
 
@@ -1108,18 +1109,18 @@ fn render_save_sync() {
 fn render_app_update() {
     use crate::release::Status;
     let mut app = paired_fixtures(30);
-    app.appimage = Some("/home/deck/Applications/Deckhand.AppImage".into());
+    app.updates.appimage = Some("/home/deck/Applications/Deckhand.AppImage".into());
     let mut release = super::release("0.6.0");
     release.headline = Some("New in 0.6.0: unpacked archives, a disc picker, and a space budget".into());
-    app.release = Status::Out(Box::new(release.clone()));
+    app.updates.status = Status::Out(Box::new(release.clone()));
     let _ = app.update(Message::TabSelected(Tab::Settings));
     for _ in 0..4 {
         let _ = app.update(Message::CycleSystem(1));
     }
     let _ = app.update(Message::Nav(Direction::Down));
     snapshot_sized(&app, "settings-update-out", (1280.0, 2100.0));
-    app.release = Status::Installing(Box::new(release.clone()), 0.43);
+    app.updates.status = Status::Installing(Box::new(release.clone()), 0.43);
     snapshot_sized(&app, "settings-update-installing", (1280.0, 2100.0));
-    app.release = Status::Installed(Box::new(release));
+    app.updates.status = Status::Installed(Box::new(release));
     snapshot_sized(&app, "settings-update-installed", (1280.0, 2100.0));
 }

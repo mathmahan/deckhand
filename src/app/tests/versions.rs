@@ -45,7 +45,7 @@ fn play_asks_which_when_a_game_and_its_hack_are_here_and_starts_the_one_picked()
     let picker = &app.pick.as_ref().expect("which one").picker;
     let at = picker.rows.iter().position(|r| r.label.contains("Hack · Redux")).expect("the hack among them");
     let _ = app.update(Message::Picked(at));
-    assert_eq!(app.playing, Some(HACK));
+    assert_eq!(app.playback.rom_id, Some(HACK));
     let _ = app.view();
 
     // With the hack alone here there is nothing to ask.
@@ -53,13 +53,13 @@ fn play_asks_which_when_a_game_and_its_hack_are_here_and_starts_the_one_picked()
     assert!(app.game_state(game.rom_id).is_here(), "the one cover says the game is here");
     let _ = app.update(Message::DetailAction(Action::Download));
     assert!(app.pick.is_none());
-    assert_eq!(app.playing, Some(HACK));
+    assert_eq!(app.playback.rom_id, Some(HACK));
 }
 
 #[test]
 fn a_played_hack_puts_its_game_at_the_head_of_home() {
     let (mut app, game) = with_a_hack(&[1, HACK]);
-    app.playing = Some(HACK);
+    app.playback.rom_id = Some(HACK);
     let session = crate::launch::Session {
         exit: crate::launch::Exit { success: true, code: Some(0), last_line: None },
         played_at: Some("2999-01-01T00:00:00Z".into()),
@@ -205,7 +205,7 @@ fn a_main_version_chosen_is_the_games_tile_everywhere_with_its_builds_and_its_hi
     assert!(app.banner.as_deref().unwrap().starts_with("Japan · Rev 1 is the main version"), "{:?}", app.banner);
     let view = app.scope_view(&Scope::System(game.system_id.clone())).0;
     let at = view.position_of(9_002);
-    assert_eq!(at, Some(app.browse_focus.index()));
+    assert_eq!(at, Some(app.browse.focus.index()));
 
     // Its system is read again, whatever its count says — by this start or the next.
     assert!(!app.system_counts.contains_key(&game.system_id));
@@ -218,7 +218,7 @@ fn a_main_version_chosen_has_the_games_like_it_asked_for_again() {
     let asked = |known: bool| {
         let (mut app, game) = on_a_game_of_three_versions();
         if known {
-            app.similar.insert(9_001, Vec::new());
+            app.discovery.similar.insert(9_001, Vec::new());
         }
         let version = crate::downloads::choice::versions(&game).remove(1);
         let rom = rom_answer(9_001, "Lantern Legend", "Lantern Legend (Europe)", &[(game.rom_id, "Lantern Legend (USA)")]);
@@ -289,5 +289,5 @@ fn a_hack_of_the_build_that_was_the_main_version_stays_with_the_game() {
     assert_eq!(app.game_of(HACK).map(|g| g.rom_id), Some(9_001), "the hack is of the game under its new tile");
     assert_eq!(app.game_state(9_001), crate::downloads::SyncState::Installed);
     let _ = app.update(Message::DetailAction(Action::Download));
-    assert_eq!(app.playing, Some(HACK), "and Play starts it");
+    assert_eq!(app.playback.rom_id, Some(HACK), "and Play starts it");
 }

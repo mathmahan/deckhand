@@ -4,10 +4,10 @@
 //! loading state between, because a first library fetch on a self-hosted server is measured in
 //! seconds per platform and a blank window for a minute reads as a hang.
 //!
-//! This file holds the state, the messages, the boot and [`App::update`]; the work is split by what
-//! it is about, each an `impl App` of its own — [`dispatch`] routes every message, then [`library`]
-//! (signing in, loading), [`art`], [`navigation`], [`settings`] and [`pickers`], [`browse`],
-//! [`download`] and [`queue`], [`installs`], [`playing`], [`pairing`], [`release`], and [`view`].
+//! [`App`] owns the session and coordinates the feature modules. [`dispatch`] routes each
+//! [`Message`] to the feature that handles it. For example, [`saves`] owns the playthrough
+//! page and its cache, [`save_sync`] manages sync runs and reports, and [`watch`] checks
+//! local folders for changes between games.
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -51,6 +51,7 @@ mod folders;
 mod frames;
 mod installs;
 mod library;
+mod message;
 mod navigation;
 mod pairing;
 mod pickers;
@@ -59,9 +60,13 @@ mod queue;
 mod release;
 mod retrodeck;
 mod save_sync;
+mod saves;
 mod settings;
+mod shortcuts;
 mod version;
 mod view;
+mod watch;
+mod window;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -88,283 +93,7 @@ type ArtResult = (u64, String, Option<Arc<(iced::widget::image::Handle, CoverMet
 /// two cannot disagree about how far Right goes.
 const CHIP_COUNT: usize = crate::pages::view_model::Filter::ALL.len() + crate::pages::view_model::Sort::ALL.len();
 
-#[derive(Debug, Clone)]
-pub enum Message {
-    // Login
-    UrlChanged(String),
-    CodeChanged(String),
-    InsecureToggled(bool),
-    Connect,
-    Paired(Result<Box<Connection>, String>),
-    /// Pair by QR code instead of a typed code — see [`crate::qr_pairing`].
-    StartQr,
-    /// RomM's answer to a request to pair by QR code, for the request with this generation.
-    QrStarted(u64, Result<crate::qr_pairing::QrPairing, String>),
-    /// Where a waiting QR request stands, after one more ask.
-    QrPolled(u64, crate::qr_pairing::Poll),
-    /// Give up on the QR code, back to the fields.
-    CancelQr,
-
-    // Library
-    /// Read the whole server, platform by platform. The first pairing, and what Refresh does.
-    LoadLibrary,
-    /// Reconcile the cached library with the server, re-reading only the systems whose rom count
-    /// moved. What a start with a usable cache does, behind an already-drawn Home.
-    SyncLibrary,
-    LibraryProgress(Progress),
-    /// Decoded art on its way back, tagged with the art generation it was prepared for — see
-    /// [`App::art_generation`].
-    CoverLoaded(u64, String, Option<Arc<(iced::widget::image::Handle, CoverMeta)>>),
-
-    /// RomM's smart and generated collections arrived, or could not — see [`crate::pages::collections`].
-    CollectionsLoaded(Result<crate::pages::collections::Sources, String>),
-    /// The player's own collections and smart ones, asked for again as the Collections page opened —
-    /// see [`crate::pages::collections::load_own`]. `edits` is [`App::favourite_edits`] when it was asked.
-    OwnCollectionsLoaded { edits: u64, result: Result<(Vec<Collection>, Option<Vec<Collection>>), String> },
-    /// A kind chip on the Collections page was clicked.
-    CollectionKindPicked(usize),
-    /// The Collections page was scrolled, carrying its absolute offset — what decides which cards'
-    /// covers are worth fetching.
-    CollectionsScrolled(f32),
-
-    // Navigation
-    TabSelected(Tab),
-    /// Open a system's grid, by slug. From the Browse system list.
-    OpenSystem(String),
-    /// Open a collection's grid, by key. From a card on the Collections page or the Browse list.
-    OpenCollection(String),
-    OpenDetail(i64),
-    /// Open a game picked at random from what the page shows — see [`App::random_game`].
-    RandomGame,
-    /// RomM's picks for this user arrived, or could not.
-    ForYouLoaded(Result<Vec<Suggestion>, String>),
-    /// The games like the one of this id, by theirs, best first, or why RomM could not say.
-    SimilarLoaded(i64, Result<Vec<i64>, String>),
-    /// Leave the current page for the one that opened it.
-    Back,
-    FilterSelected(crate::pages::view_model::Filter),
-    SortSelected(crate::pages::view_model::Sort),
-    /// Scroll the grid to a letter's first game, and put the cursor on it.
-    JumpToLetter(usize),
-    DetailAction(crate::ui::detail::Action),
-    /// Open the page's screenshot at this place in its row over the whole window, or step the one
-    /// open to it.
-    ViewShot(usize),
-    CloseShot,
-    /// Open the achievements' list under its heading, or fold it away.
-    ToggleAchievements,
-    /// A step up the detail page toward the top of the row the cursor is on: where it scrolled to,
-    /// or None once that top was in view, and the cursor goes on up to the row above.
-    DetailClimbed(Option<f32>),
-    Nav(Direction),
-    /// The window's size, as iced reports it — divided by the system's scale *and* by the scale this
-    /// app gave it. From a resize, or from asking. The grid geometry follows its width, and the row
-    /// window its height.
-    Resized(f32, f32),
-    /// The system's scale for the window changed — a move to another screen — so its size in the
-    /// system's pixels did too.
-    Rescaled,
-    /// The panel's device-pixel ratio, as the windowing system reports it.
-    PanelDensity(f32),
-    /// The Browse grid was scrolled, carrying its absolute vertical offset.
-    ///
-    /// This is what makes the grid lazy: it is the only thing that tells the app which rows the
-    /// user is actually looking at, and both the art fetch and the row build are windowed on it.
-    GridScrolled(f32),
-    /// Some other page or strip was scrolled. The app does not need to know where to — only that
-    /// the next frame is a scroll; see [`App::style`].
-    Scrolled,
-    /// A frame went by while the focus cross-fade is running. Carries nothing and changes nothing:
-    /// the view reads the fade's position from the clock, so all this has to do is get the view
-    /// rebuilt. Only subscribed to while something is actually animating.
-    Redraw,
-    /// Walk every tab, wrapping. The gamepad binds this to the shoulder buttons, the keyboard to Tab.
-    CycleTab(isize),
-    /// Previous / next system, without leaving the page you are on.
-    CycleSystem(isize),
-    /// The mouse pointer came onto a game card, or left one.
-    Hovered(Cursor),
-    /// A card on Home was clicked: put the spotlight on it — or press it, if it was there already.
-    HomeCardClicked(usize, usize),
-    /// The wheel turned over Home's shelves, which walks them as Up and Down do.
-    HomeWheel(iced::mouse::ScrollDelta),
-    /// What this user has earned of their games' achievements, by RetroAchievements id — or why
-    /// RomM could not say.
-    AwardedLoaded(Result<Option<HashMap<i64, usize>>, String>),
-    /// The mouse moved, clicked or scrolled — heard only while the cursor is up in the chrome.
-    PointerUsed,
-    Unhovered(Cursor),
-    /// Confirm on whatever the cursor is on — a card, a button, a row.
-    Activate,
-    /// RomM's answer to a favourite being set or cleared: the favourites collection as it now is —
-    /// or why not, in which case `ids` go back the way they were.
-    FavouriteChanged { tile: i64, adding: bool, ids: Vec<i64>, result: Result<Collection, String> },
-    /// RomM's answer to a game's main version being chosen: the rom that now stands for it, None when
-    /// RomM took the choice but could not be asked for the rom after it — or why it did not.
-    MainVersionSet { version: downloads::choice::Version, result: Result<Option<Box<crate::romm::models::Rom>>, String> },
-    Dismiss,
-    SignOut,
-
-    // Settings
-    /// A settings row was clicked: put the cursor on it and press it.
-    SettingsClicked(usize),
-    /// A section on the strip was clicked: show it, the cursor on its first row.
-    SettingsSection(crate::ui::settings::Section),
-    /// Sync every save now: the sync card's button, and X on the Saves section and the save sync
-    /// page.
-    SyncNow,
-    /// Show what the last sync did of one kind — see [`crate::ui::save_sync::Filter`].
-    SyncFilter(crate::ui::save_sync::Filter),
-    /// Set a stepped setting — UI scale, grid density — to one of its options, by index.
-    SettingsPick(SettingRow, usize),
-    /// The connection test's answer: the account the token reads as, or why it could not.
-    ConnectionTested(Result<String, String>),
-    /// The art caches' size on disk, measured off the UI thread.
-    ImageCacheMeasured(u64),
-    /// The config save sync reads (None when there is none to read), where it says RetroArch keeps
-    /// saves, and whether it keeps a picture with each state — or why that could not be found.
-    SaveFolderFound(Option<std::path::PathBuf>, Result<std::path::PathBuf, String>, Result<StatePictures, String>),
-    /// Whether RetroArch keeps a picture with each state, read because a sync sent one up without:
-    /// what turning them on is offered on.
-    StatePicturesFound(Result<StatePictures, String>),
-    /// Turning RetroArch's state pictures on: whether it went, and where they stand now.
-    StatePicturesChanged(Result<(), String>, Result<StatePictures, String>),
-    /// How much of what this device sent before playthroughs RomM still holds, counted for the
-    /// note that explains it — see [`crate::sync::leftovers`].
-    OldRecordsCounted(Result<crate::sync::leftovers::Leftovers, String>),
-    /// Where ES-DE's hooks stand, read off the UI thread.
-    HooksRead(crate::launch::hooks::Status),
-    /// A side of the waiting conflict was clicked.
-    ConflictChosen(crate::sync::Choice),
-    /// RomM registered this install as a device, or registered it again — see [`crate::sync::device`].
-    DeviceReady(String),
-    /// What installing or removing the hooks did, and where they stand after.
-    HooksChanged(Result<Vec<String>, String>, crate::launch::hooks::Status),
-    /// A save sync finished: what it did, or why it could not start.
-    SavesSynced(Result<crate::sync::Report, String>),
-    /// Time to ask the repository again whether there is a newer Deckhand — see [`crate::release`].
-    CheckRelease,
-    /// Games found already in the downloads folder, to record — see [`downloads::detect`].
-    GamesFound(Vec<downloads::Installed>),
-    /// The banner's own Dismiss: hides the banner, and nothing else.
-    DismissBanner,
-    /// Time to see whether the banner has been up for [`BANNER_LASTS`]. Only while there is one.
-    BannerTick,
-    /// The detail page scrolled to this offset — which tells Up whether the page is at its top.
-    DetailScrolled(f32),
-    /// Time to look over the save folders for changes — see [`crate::sync::watch`].
-    WatchTick,
-    /// What the save folders hold now, looked over off the UI thread.
-    WatchScanned(Option<(Vec<std::path::PathBuf>, WatchFingerprint)>, crate::sync::watch::Snapshot),
-    /// The repository's newest release, or why it could not be read.
-    ReleaseChecked(Result<crate::release::Release, String>),
-    /// A new version being installed said something: how far it has got, or that it is done.
-    ReleaseEvent(crate::release::Event),
-
-    // Downloads
-    /// Fetch this game onto the device — the spotlight's button, the detail page's, and a retry.
-    Download(i64),
-    /// A running download said something: how far it has got, or that it is done. One stream per
-    /// worker, so an event can only be about the game that worker has.
-    DownloadEvent(downloads::Event),
-    /// Take a game off the device, dismiss a failure, or drop something from the queue.
-    RemoveDownload(i64),
-    /// Forget a failed download of a rom, leaving whatever of it is here — see [`Downloads::dismiss`].
-    DismissDownload(i64),
-    /// What removing a game's files actually did, off the UI thread.
-    DownloadRemoved(String, Result<usize, String>),
-    /// A Downloads row was clicked: put the cursor on it and press it.
-    DownloadsClicked(usize),
-    /// Remove whatever the Downloads cursor is on. Delete, the one key in this app that takes
-    /// something away — which is why the page spells it out rather than leaving it to be found.
-    RemoveFocusedDownload,
-    /// RomM's detail of each build of a game it would describe, for what Download offers — keyed by
-    /// the tile's rom id.
-    DownloadChoices(i64, Vec<crate::romm::models::RomDetail>),
-    /// RomM's detail of a downloaded build, for the extras its game's page offers — see
-    /// [`App::load_files`].
-    FilesLoaded(i64, Result<Box<crate::romm::models::RomDetail>, String>),
-    /// An extra of a build taken off this device: the build, what the extra was, and the build's
-    /// record without it.
-    ExtraRemoved(i64, String, Result<Box<downloads::Installed>, String>),
-    /// Time to ask RomM for the installs its web app queued for this device — see [`installs`].
-    ClaimInstalls,
-    /// The installs RomM holds taken by this device, or why it would not say.
-    InstallsClaimed(Result<Vec<crate::romm::models::InstallRequest>, ApiError>),
-    /// RomM's detail of a rom it asked this device to install that the library does not have yet.
-    InstallDetail(crate::romm::models::InstallRequest, Result<Box<crate::romm::models::RomDetail>, String>),
-    /// A row of the waiting picker was clicked.
-    Picked(usize),
-    /// Going back to a moment of a channel's history went — see [`crate::sync::restore_snapshot`].
-    /// Keyed by the game's tile, whose Saves page reads it again.
-    SaveRestored(i64, Result<crate::sync::Report, String>),
-    /// A playthrough was started — from the save on this device or with nothing — or could not be.
-    PlaythroughStarted(i64, crate::sync::channels::Start, Result<crate::sync::Report, String>),
-    /// Games went into Steam's library (`add`) or came out, each with its shortcut's app id, and
-    /// what art any went in without — or why not. See [`crate::steam`].
-    SteamChanged { add: bool, games: Vec<(i64, u32)>, restarted: bool, result: Result<crate::steam::Gaps, String> },
-    /// A key of the waiting text entry's keyboard was clicked.
-    EntryKey(crate::ui::entry::Key),
-    /// What the clipboard held, for the waiting text entry.
-    Pasted(Option<String>),
-    /// A game removed to make room: what deleting its files did.
-    Evicted(String, Result<usize, String>),
-    /// Where downloads go now, or why that folder could not be used.
-    LocationSet(Result<std::path::PathBuf, String>),
-
-    /// A gamepad asked for something — see [`crate::input::gamepad`].
-    Pad(crate::input::gamepad::Pad),
-
-    // Saves
-    /// Open a game's Saves page, from its detail page.
-    OpenSaves(i64),
-    /// A game's save channels, as RomM holds them — keyed by the tile's rom id.
-    SavesLoaded(i64, Result<Arc<crate::sync::game_saves::GameChannels>, String>),
-    /// One channel's history, newest first — keyed by the channel's id, since a game's channels are
-    /// read one at a time and each is asked for on its own.
-    HistoryLoaded(String, Result<Arc<crate::sync::game_saves::History>, String>),
-    /// RetroAchievements' list for a game, from RomM's detail of it, for the detail page.
-    AchievementsLoaded(i64, Result<Arc<crate::library::achievements::GameAchievements>, String>),
-    /// A channel row of the Saves page was clicked: open that channel.
-    SavesChannel(usize),
-    /// Pin the moment under the Saves page's cursor, or unpin one already pinned: X on the page.
-    /// Keyed by the game's tile.
-    PinSnapshot(i64),
-    /// A snapshot was pinned or unpinned, which keeps it past its channel's retention — the
-    /// snapshot as RomM now has it, or why not.
-    SnapshotPinned(i64, Result<Box<crate::romm::models::Snapshot>, String>),
-    /// A Saves page row was clicked: put the cursor on it.
-    SavesRowClicked(usize),
-
-    // Search
-    /// Open the Search page over the current one: `/`, Ctrl+F, or the header's button.
-    OpenSearch,
-    /// A printable key, as typed: the query on the Search page, a shortcut everywhere else.
-    /// Backspace arrives as [`crate::pages::search::BACKSPACE`].
-    KeyChar(String, bool),
-    /// A key of the on-screen keyboard was pressed.
-    SearchKey(char),
-    /// A search result was clicked: put the cursor on it and open it.
-    SearchResultClicked(usize),
-
-    // Playing
-    /// News from a running launch: the game has started, or it is over — see [`crate::launch`].
-    LaunchEvent(crate::launch::Event),
-    /// Where RetroDECK stands on this device, read for an offer to install it — see [`crate::emulators::retrodeck`].
-    RetroDeckLooked(Offering, crate::emulators::retrodeck::Look),
-    /// News from RetroDECK's install, or its first-run setup.
-    RetroDeckEvent(crate::emulators::retrodeck::Event),
-    /// Where Eden would be installed, read for an offer of it: the game to start once it is in, and
-    /// the installation, or None with no Flatpak to put it in — see [`App::look_for_eden`].
-    EdenLooked(Option<i64>, Option<crate::emulators::retrodeck::Scope>),
-    /// News from Eden's install.
-    EdenEvent(EdenEvent),
-    /// The window is asked to close by a signal: Steam's *Exit game* on Deckhand's own shortcut, or
-    /// the session ending — see [`App::stop_asked`].
-    StopAsked,
-    /// A finished download's BIOS and save pull came back, with whatever is worth saying about it.
-    Readied(i64, Vec<String>),
-}
+pub use message::Message;
 
 /// `rom_count` per system slug, off the platform list — the stamp a cached library is
 /// diffed against. Keyed by slug rather than by RomM's platform id because the slug is what a
@@ -489,31 +218,11 @@ pub struct App {
     /// last said — for the spotlight. None until it has been asked, and for a user with no
     /// RetroAchievements account linked; a game missing from it has none earned.
     awarded: Option<HashMap<i64, usize>>,
-    /// What RomM would have this user play next, best first, as it last said: Home's *For you*. Empty
-    /// until it has, and with a RomM from before it made picks.
-    for_you: Vec<crate::library::Pick>,
-    /// The games RomM finds most like each game whose page has been opened, best first, by rom id.
-    similar: HashMap<i64, Vec<i64>>,
-    /// The game last picked at random, which the next pick is not.
-    last_random: Option<i64>,
-    collections_focus: crate::pages::collections::CollectionsFocus,
-    /// The smart and generated collections as RomM last answered — None until the Collections tab
-    /// first asks. The player's own arrive with the library, in [`App::collections`].
-    collection_sources: Option<Result<crate::pages::collections::Sources, String>>,
-    /// All three, resolved against the library — rebuilt whenever either side changes.
-    all_collections: crate::pages::collections::Collections,
-    /// Where the Collections page is scrolled to, mirrored the way [`App::grid_scroll`] is.
-    collections_scroll: f32,
-    browse_focus: crate::pages::focus::BrowseFocus,
-    detail_focus: crate::ui::detail::DetailFocus,
-    sync_focus: crate::ui::save_sync::SyncFocus,
-    /// The achievements' list is open on game pages. For the session, across games: someone who
-    /// opens it on one is reading them, and finds it open on the next.
-    achievements_open: bool,
-    /// The Browse page's filter and sort, kept across systems: they are a way of *reading* a
-    /// library, not a property of one system, so walking to the next system keeps your view.
-    filter: crate::pages::view_model::Filter,
-    sort: crate::pages::view_model::Sort,
+    discovery: discover::Discovery,
+    collections_page: browse::CollectionsPage,
+    browse: browse::BrowseState,
+    detail: detail::DetailState,
+    sync: save_sync::SyncState,
     /// Rom ids in RomM's favourites collection.
     favourites: std::collections::HashSet<i64>,
     /// Games whose favourite is on its way to RomM, by tile — a second press waits for the first.
@@ -524,47 +233,12 @@ pub struct App {
     /// Main versions chosen this session, so a library asked for before the latest can tell it is
     /// behind it.
     version_edits: u64,
-    /// The window's current logical width, which the grid geometry divides up.
-    ///
-    /// Tracked rather than assumed because the whole point of the derivation is that a wider
-    /// surface makes each poster bigger: pinned to the reference width, a maximised window would
-    /// have shown reference-sized covers with the slack going to the right margin.
-    content_width: f32,
-    /// The window's current logical height. Used as a deliberate *over*-estimate of the Browse
-    /// grid's viewport — the grid sits below the tab bar, the header and two bands of chrome, so
-    /// the window is always taller. Erring high only builds a few more rows than are strictly
-    /// visible, where erring low would leave a band of the page empty.
-    content_height: f32,
-    /// The window fills the screen — Game Mode, or `DECKHAND_FULLSCREEN` — so the layout is scaled
-    /// to fit it rather than the window sized to fit the layout. See [`App::layout_scale`].
-    fullscreen: bool,
-    /// The window's size in the system's own logical pixels — the physical size over the system's
-    /// scale, and *not* over this app's. What the screen is fitted against; see
-    /// [`App::layout_scale`].
-    window: (f32, f32),
-    /// The scale factor iced is applying: what [`App::scale_factor`] last told it, which iced asks
-    /// for at the end of every update. Every size iced reports is divided by it as well as by the
-    /// system's scale, so it is what turns a report back into the system's pixels.
-    applied_scale: std::cell::Cell<f32>,
-    /// The panel's device-pixel ratio — 1 on an ordinary screen, 2 on a HiDPI one.
-    ///
-    /// Kept because it decides how much art is worth decoding: a cover drawn 250 units tall needs
-    /// 250 rows on a 1x screen and 500 on a 2x one, and decoded art is essentially all of this
-    /// app's memory. Starts at 1 and is corrected by [`Message::PanelDensity`] once the window can
-    /// be asked — the safe direction to be wrong in briefly, since too *few* pixels only means one
-    /// early cover is soft until it is drawn again.
-    panel_density: f32,
+    window: window::WindowState,
     /// Bumped whenever art already held stops being valid — which today means one thing, a move to
     /// a denser panel. Work in flight carries the generation it was started under, so a decode that
     /// was already running at the old density is dropped on arrival instead of racing the
     /// replacement and sometimes winning.
     art_generation: u64,
-    /// How far the Browse grid is scrolled, in layout units.
-    ///
-    /// Mirrored here rather than read back from the widget because the view has to know it *while*
-    /// it is being built, and because half the scrolls are ours: `scroll_to` moves the grid without
-    /// ever firing `on_scroll`, so every place that issues one records the offset it asked for.
-    grid_scroll: f32,
     /// Counts scrolls, anywhere in the app. Only [`App::style`] reads it.
     scrolls: u32,
     covers: Covers,
@@ -598,21 +272,7 @@ pub struct App {
     /// The search index and the last query's results — worked out when the library or the query
     /// changes, not on every frame. Behind a `RefCell` because the view is what first asks.
     search_cache: std::cell::RefCell<SearchCache>,
-    /// Browse's view of the scope last shown — see [`App::browse_entry`].
-    browse_cache: std::cell::RefCell<Option<BrowseEntry>>,
-    /// Each game's save channels as RomM last answered, by tile rom id: asked for when its detail
-    /// page opens, so the counts there and its Saves page are ready by the time they are looked at.
-    game_saves: HashMap<i64, Result<Arc<crate::sync::game_saves::GameChannels>, String>>,
-    /// Each channel's history as RomM last answered, by channel id. Kept across pages so walking
-    /// back into a channel does not ask again, and dropped with the game's channels.
-    channel_history: HashMap<String, Result<Arc<crate::sync::game_saves::History>, String>>,
-    /// Each game's RetroAchievements list as RomM last answered, by rom id: asked for when its
-    /// detail page opens, for a game that has any.
-    achievements: HashMap<i64, Result<Arc<crate::library::achievements::GameAchievements>, String>>,
-    /// What RomM holds of each downloaded build in a folder of its own — its files, and what each is
-    /// to the game — by rom id: asked for when its game's page opens, for the extras it offers.
-    rom_files: HashMap<i64, Arc<crate::romm::models::RomDetail>>,
-    saves_focus: crate::sync::game_saves::SavesFocus,
+    saves: saves::SavesPage,
     /// A save that changed on both sides, waiting for the player to say which to keep. While there
     /// is one, the cursor keys and the pad answer it and nothing else.
     conflict: Option<PendingConflict>,
@@ -628,85 +288,22 @@ pub struct App {
     retrodeck_cancel: Option<crate::emulators::retrodeck::Cancel>,
     /// Eden's install, while one runs — see [`App::install_eden`].
     eden_install: Option<EdenInstall>,
-    /// Every save has been synced once since the window opened — see [`App::sweep_once`].
-    swept: bool,
     /// Paired just now: once the library is in, RetroDECK is offered if it is not here.
     offer_retrodeck: bool,
     /// Which of this device's games are in Steam's library — see [`crate::steam`].
     steam_bindings: crate::steam::Bindings,
-    /// Whether Steam is installed, as Settings last looked.
-    steam_found: bool,
-    /// What the save folders held when last looked over, and what is waiting to settle — see
-    /// [`crate::sync::watch`].
-    watcher: crate::sync::watch::Watcher,
-    /// The folders the watcher looks over, when they were worked out, and from what — see
-    /// `WatchTick`.
-    watch_folders: Option<(Vec<std::path::PathBuf>, std::time::Instant, WatchFingerprint)>,
-    /// `watch.lock`, held while this is the Deckhand on the device that watches. None when another
-    /// one does, or in fixture mode.
-    watch_lock: Option<crate::locked::Locked>,
+    watch: watch::SaveWatch,
     /// Each running download's worker, so *Cancel* can stop it.
     download_workers: HashMap<i64, iced::task::Handle>,
-    /// Whether this device takes installs from RomM's web app — see [`installs`].
-    installs: Installs,
-    /// The installs RomM asked of this device that it has taken and not yet answered, by request id.
-    install_requests: HashMap<String, installs::Taken>,
-    /// A claim is on its way to RomM.
-    claiming: bool,
-    /// A look over the save folders is under way.
-    looking: bool,
+    remote_installs: installs::RemoteInstalls,
     /// The pad's cursor is up in the chrome — the tab bar, or the banner's Dismiss — rather than on
     /// the page. Up from a page's top row puts it there, Down or Back takes it back.
     chrome: Option<Chrome>,
-    /// How far the detail page is scrolled, so Up at its top can go on to the tab bar.
-    detail_offset: f32,
     /// The last Up on a page had nowhere to go — see [`App::navigate`].
     up_stopped: bool,
-    /// Where ES-DE's hooks stand, as Settings last read it. None while it is being read.
-    hooks: Option<crate::launch::hooks::Status>,
-    /// The game being played, from the press until its save has gone back up. One at a time: two
-    /// emulators would fight over the screen and the pad, and two syncs over one save.
-    playing: Option<i64>,
-    /// How to ask the game being played to close, while there is one.
-    stop: Option<crate::launch::Stop>,
-    /// Asked to close while a game ran: the window goes once the game's closing is seen to.
-    closing: bool,
-    /// The game being handed to its emulator, or back, while its saves move — see [`Handover`].
-    handover: Option<Handover>,
-    settings_focus: crate::ui::settings::SettingsFocus,
-    /// What the Settings page's connection test last found. Reset each time the page opens: the row
-    /// carries no time, so a result from before a sign-out, or from an hour ago, would read as now.
-    connection_check: Check,
-    /// The art caches' size on disk, for the Settings page. None while it is being measured.
-    image_cache_bytes: Option<u64>,
-    /// Where RetroArch keeps saves, for the Settings page. None while it is being looked for.
-    save_folder: Option<Result<std::path::PathBuf, String>>,
-    /// The RetroArch config save sync reads, for the Settings page: Some(None) when there is none on
-    /// this device. None while it is being looked for.
-    retroarch_found: Option<Option<std::path::PathBuf>>,
-    /// Whether RetroArch keeps a picture with each state, for the Settings page. None while it is
-    /// being looked for.
-    state_pictures: Option<Result<StatePictures, String>>,
-    /// Turning state pictures on has been offered this session: once is enough.
-    state_pictures_offered: bool,
-    /// The old records have been counted this session: once is enough, even if the note did not go
-    /// up because another choice was already there.
-    old_records_counted: bool,
-    save_sync: SaveSync,
-    /// When the last sync of every save finished, or the one after a game did — what the sync
-    /// card's "2 min ago" is counted from.
-    save_synced_at: Option<std::time::Instant>,
-    /// How the sync before the one running ended, so the sync card goes on saying it meanwhile.
-    sync_before: SaveSync,
-    /// Where Deckhand's own update stands — see [`crate::release`].
-    release: crate::release::Status,
-    /// The repository Deckhand's own releases are read from: [`crate::release::REPOSITORY`], or a
-    /// test's.
-    release_repository: &'static str,
-    /// The version the banner last announced, so asking again every six hours does not say it again.
-    release_announced: Option<String>,
-    /// The AppImage this runs from, which an update replaces. None for any other build.
-    appimage: Option<std::path::PathBuf>,
+    playback: playing::Playback,
+    settings_page: settings::SettingsPage,
+    updates: release::Updates,
     /// Whether a settings change is written to disk. False in fixture mode: a synthetic session has
     /// no business rewriting the real settings file, and fixture mode is what the tests run in.
     writes_settings: bool,
@@ -727,6 +324,7 @@ impl App {
         let paired = fixtures.is_none() && settings.connection.is_some();
 
         let host = settings_host(&settings);
+        let real = fixtures.is_none();
         let mut app = Self {
             screen: if paired {
                 Screen::Loading { status: "Connecting to RomM…".into() }
@@ -745,31 +343,17 @@ impl App {
             spotlight_text: Default::default(),
             hero_titles: Default::default(),
             awarded: None,
-            for_you: Vec::new(),
-            similar: HashMap::new(),
-            last_random: None,
-            collections_focus: Default::default(),
-            collection_sources: None,
-            all_collections: Default::default(),
-            collections_scroll: 0.0,
-            browse_focus: Default::default(),
-            detail_focus: Default::default(),
-            sync_focus: Default::default(),
-            achievements_open: false,
-            filter: Default::default(),
-            sort: Default::default(),
+            discovery: Default::default(),
+            collections_page: Default::default(),
+            browse: Default::default(),
+            detail: Default::default(),
+            sync: Default::default(),
             favourites: Default::default(),
             favouriting: Default::default(),
             favourite_edits: 0,
             version_edits: 0,
-            content_width: crate::pages::grid::REFERENCE_CONTENT_W,
-            content_height: crate::pages::grid::REFERENCE_CONTENT_H,
-            fullscreen: false,
-            window: (0.0, 0.0),
-            applied_scale: std::cell::Cell::new(1.0),
-            panel_density: 1.0,
+            window: Default::default(),
             art_generation: 0,
-            grid_scroll: 0.0,
             scrolls: 0,
             covers: Covers::default(),
             system_counts: HashMap::new(),
@@ -784,15 +368,8 @@ impl App {
                 None => Downloads::load(Settings::config_dir(), &host),
             },
             downloads_focus: Default::default(),
-            playing: None,
-            stop: None,
-            closing: false,
-            handover: None,
-            game_saves: HashMap::new(),
-            channel_history: HashMap::new(),
-            achievements: HashMap::new(),
-            rom_files: HashMap::new(),
-            saves_focus: Default::default(),
+            playback: Default::default(),
+            saves: Default::default(),
             conflict: None,
             pick: None,
             entry: None,
@@ -801,45 +378,21 @@ impl App {
             retrodeck_cancel: None,
             eden_install: None,
             offer_retrodeck: false,
-            swept: false,
             steam_bindings: crate::steam::Bindings::load(),
-            steam_found: false,
-            watcher: crate::sync::watch::Watcher::default(),
-            watch_folders: None,
-            watch_lock: fixtures.is_none().then(|| crate::sync::watch::claim(&Settings::config_dir())).flatten(),
+            watch: watch::SaveWatch::new(real),
             download_workers: HashMap::new(),
-            installs: Installs::default(),
-            install_requests: HashMap::new(),
-            claiming: false,
-            looking: false,
+            remote_installs: Default::default(),
             chrome: None,
-            detail_offset: 0.0,
             up_stopped: false,
-            hooks: None,
             search_focus: Default::default(),
             search_cache: Default::default(),
-            browse_cache: Default::default(),
-            settings_focus: Default::default(),
-            connection_check: Check::default(),
-            image_cache_bytes: None,
-            save_folder: None,
-            retroarch_found: None,
-            state_pictures: None,
-            state_pictures_offered: false,
-            old_records_counted: false,
-            save_sync: SaveSync::Idle,
-            save_synced_at: None,
-            sync_before: SaveSync::Idle,
-            release: crate::release::Status::Unasked,
-            release_repository: crate::release::REPOSITORY,
-            release_announced: None,
-            appimage: fixtures.is_none().then(crate::release::running_appimage).flatten(),
-            writes_settings: fixtures.is_none(),
+            settings_page: Default::default(),
+            updates: release::Updates::new(real),
+            writes_settings: real,
         };
 
         // Trimming the prepared-art cache is disk work with no deadline, so it goes to a blocking
         // thread and its result is thrown away — nothing on screen waits for it.
-        let real = fixtures.is_none();
         let launch = app.launch_context();
         let prune = Task::future(async move {
             let _ = off_thread(covers::prune_caches).await;
@@ -913,7 +466,7 @@ impl App {
             // RomM's smart and generated collections as it last gave them: the Collections page opens
             // on these, and the sync behind Home asks for them again.
             if let Some(sources) = app.settings.connection.as_ref().and_then(|c| cache::load_sources(&c.host)) {
-                app.collection_sources = Some(Ok(sources));
+                app.collections_page.sources = Some(Ok(sources));
             }
             app.rebuild_collections();
             app.system_counts = cached.counts;
@@ -979,50 +532,6 @@ impl App {
         let mut style = theme.base();
         style.background_color.r += (self.scrolls % 64) as f32 * 1e-5;
         style
-    }
-
-    /// The UI-scale ladder is applied here rather than per-widget, so every size in `theme` stays
-    /// the literal spec number and one setting moves all of them together.
-    /// iced's hook: the scale to lay the page out at. Remembered as it is handed over, because
-    /// iced applies it then — see [`App::applied_scale`].
-    pub fn scale_factor(&self) -> f32 {
-        let scale = self.layout_scale();
-        self.applied_scale.set(scale);
-        scale
-    }
-
-    /// Open as the whole screen — see [`App::layout_scale`].
-    pub fn set_fullscreen(&mut self, fullscreen: bool) {
-        self.fullscreen = fullscreen;
-    }
-
-    /// How many of the window's logical pixels a layout unit takes: the UI scale — or, filling the
-    /// screen, whatever fits the 1280x800 the layout is designed against into it.
-    ///
-    /// A window of its own is sized to the design, 1280x800 times the UI scale, and a resize
-    /// reflows the page. The screen is whatever size it is, in whatever units the system says:
-    /// Game Mode reports a Deck's panel at a scale of about 2, from its density, which left half
-    /// the design's width to lay out in and drew the page twice as big. Fitted, the Deck gets the
-    /// page it was designed for, a 16:9 TV the same 800 units of height a little wider, and a 4K
-    /// one the same at its size.
-    ///
-    /// At the default step the screen holds the design exactly — what Game Mode showed before the
-    /// window filled the screen, when gamescope shrank a window of 1280x800 times the UI scale to
-    /// fit — and the other steps draw larger or smaller from there.
-    ///
-    /// The fit is taken against the window in the *system's* pixels, which iced never reports: it
-    /// divides every size by the scale it has applied, this app's included — see
-    /// [`Message::Resized`]. Fitted against iced's sizes directly, the page fed back into itself: a
-    /// Deck settled at 87% whatever the step, and a screen that sent one more resize swung to twice
-    /// the size.
-    pub(super) fn layout_scale(&self) -> f32 {
-        let ui = self.settings.ui_scale.max(0.1);
-        let (width, height) = self.window;
-        if !self.fullscreen || width <= 0.0 || height <= 0.0 {
-            return ui;
-        }
-        let fit = (width / crate::PANEL.0).min(height / crate::PANEL.1);
-        fit * ui / crate::theme::ui_scale::DEFAULT
     }
 
     pub fn subscription(&self) -> Subscription<Message> {
@@ -1096,7 +605,7 @@ impl App {
         // for the few seconds it is up, which is what says the window has not hung.
         let now = std::time::Instant::now();
         if self.frame_log.is_some()
-            || self.handover.is_some()
+            || self.playback.handover.is_some()
             || self.fade.is_animating(now)
             || self.backdrop.is_animating(now)
             || self.glide.is_animating(now)
@@ -1105,19 +614,19 @@ impl App {
         }
         // How far a running sync has got, said on the save sync page as it goes — only while one runs
         // and the page is open; the sync itself says nothing until it is over.
-        if matches!(self.save_sync, SaveSync::Running) && matches!(self.screen, Screen::Browsing(Route::Sync { .. })) {
+        if self.sync.running() && matches!(self.screen, Screen::Browsing(Route::Sync { .. })) {
             subscriptions.push(iced::time::every(std::time::Duration::from_millis(400)).map(|_| Message::Redraw));
         }
 
         // Saves synced as they change — see `watch`. Only for the Deckhand on the device that holds
         // the watch, and not while a game started here runs: its launch syncs when it ends.
-        if self.watch_lock.is_some() && self.settings.watch_saves && self.settings.connection.is_some() && self.playing.is_none() {
+        if self.watch.holds_lock() && self.settings.watch_saves && self.settings.connection.is_some() && self.playback.rom_id.is_none() {
             subscriptions.push(iced::time::every(crate::sync::watch::EVERY).map(|_| Message::WatchTick));
         }
 
         // Installs queued for this device in RomM's web app — by the Deckhand that watches saves, so
         // two on one device never take the same one, and not while a game started here runs.
-        if self.watch_lock.is_some() && self.playing.is_none() && self.installs.taking() {
+        if self.watch.holds_lock() && self.playback.rom_id.is_none() && self.remote_installs.status.taking() {
             subscriptions.push(iced::time::every(installs::EVERY).map(|_| Message::ClaimInstalls));
         }
 
@@ -1129,7 +638,7 @@ impl App {
         // Asking again while the window stays open: a Deck can sit in Game Mode for days.
         {
             use crate::release::Status;
-            if matches!(self.release, Status::Current | Status::Out(_) | Status::Failed(..)) {
+            if matches!(self.updates.status, Status::Current | Status::Out(_) | Status::Failed(..)) {
                 subscriptions.push(iced::time::every(crate::release::EVERY).map(|_| Message::CheckRelease));
             }
         }
@@ -1222,9 +731,9 @@ impl App {
                 }
             }
             Screen::Browsing(Route::Browse { .. })
-                if self.browse_focus.zone() == crate::pages::focus::BrowseZone::Grid =>
+                if self.browse.focus.zone() == crate::pages::focus::BrowseZone::Grid =>
             {
-                Cursor::BrowseTile(self.browse_focus.index())
+                Cursor::BrowseTile(self.browse.focus.index())
             }
             _ => Cursor::Elsewhere,
         }
@@ -1246,7 +755,7 @@ impl App {
         }
         // A game being handed over has the window: a key pressed then is for no page under it — the
         // pad's are already the game's while it is being played.
-        if self.handover.is_some()
+        if self.playback.handover.is_some()
             && matches!(
                 message,
                 Message::Nav(_)
@@ -1574,12 +1083,6 @@ struct Extra {
     bytes: u64,
     here: bool,
 }
-
-/// What the watched folders were worked out from: the RetroArch config chosen, and the games here.
-type WatchFingerprint = (Option<std::path::PathBuf>, u64);
-
-/// How long the watched folders are kept before they are worked out again.
-const WATCH_FOLDERS_FOR: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// What Browse's view of a scope was worked out from — see [`App::browse_entry`].
 #[derive(Debug, Clone, PartialEq)]

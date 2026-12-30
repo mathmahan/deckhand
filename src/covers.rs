@@ -609,7 +609,7 @@ pub fn prepare(bytes: &[u8], target: Target, kind: Kind) -> Option<(Handle, Cove
 /// An image's width/height, or `None` for one with no area to have a shape.
 fn aspect_of(image: &image::DynamicImage) -> Option<f32> {
     let (w, h) = (image.width(), image.height());
-    (w > 0 && h > 0).then(|| w as f32 / h as f32)
+    if w > 0 && h > 0 { Some(w as f32 / h as f32) } else { None }
 }
 
 /// The ambient light's size: the panel's own 16:10, at a size where a blur costs nothing.

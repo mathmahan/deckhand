@@ -3,12 +3,35 @@
 use super::*;
 
 impl App {
+    /// The Downloads page's rows, which both the view and the cursor are measured against.
+    pub(super) fn download_rows(&self) -> Vec<crate::ui::downloads::Entry<'_>> {
+        crate::ui::downloads::entries(&self.library, &self.downloads)
+    }
+
+    /// A game's title, for a banner. Falls back to the queue's copy, then to the id: a download can
+    /// finish for a game the library no longer holds, and a resumed queue can name one it has never
+    /// held.
+    pub(super) fn title_of(&self, rom_id: i64) -> String {
+        self.library
+            .game(rom_id)
+            .map(|g| g.title.clone())
+            .or_else(|| {
+                self.downloads.installed(rom_id).map(|i| i.title.clone()).or_else(|| {
+                    self.downloads
+                        .in_progress()
+                        .find(|(i, _)| i.rom_id == rom_id)
+                        .map(|(i, _)| i.title.clone())
+                })
+            })
+            .unwrap_or_else(|| format!("#{rom_id}"))
+    }
+
     /// Make room under the space budget for `item`, which has just started: the least recently used
     /// games go first — never a pinned one, never the game being played, never a build of the game
     /// being fetched. Says what went, since the player did not ask for it in so many words.
     pub(super) fn make_room(&mut self, item: &QueueItem) -> Task<Message> {
         let Some(budget) = downloads::storage::budget_bytes(self.settings.storage_budget_gb) else { return Task::none() };
-        let mut kept: std::collections::HashSet<i64> = self.playing.iter().flat_map(|id| self.builds_of(*id)).collect();
+        let mut kept: std::collections::HashSet<i64> = self.playback.rom_id.iter().flat_map(|id| self.builds_of(*id)).collect();
         kept.extend(self.builds_of(item.rom_id));
         let played = |id: i64| self.game_of(id).and_then(|g| g.last_played.clone());
         let candidates = self.downloads.candidates(&played, &kept);

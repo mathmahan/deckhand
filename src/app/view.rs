@@ -67,7 +67,7 @@ impl App {
         // brought Settings back at its top. Opaque, so the pointer reaches nothing under it.
         let over: Element<Message> = if let Some(pending) = &self.conflict {
             opaque(conflict_view(pending, &self.title_of(pending.rom_id)))
-        } else if let Some(handover) = &self.handover {
+        } else if let Some(handover) = &self.playback.handover {
             opaque(self.handover_view(handover))
         } else if let Some(pending) = &self.entry {
             opaque(crate::ui::entry::view(&pending.entry))
@@ -146,7 +146,7 @@ impl App {
     pub(super) fn focused_rom_id(&self) -> Option<i64> {
         let Screen::Browsing(Route::Browse { scope }) = &self.screen else { return None };
         let (view, _) = self.scope_view(scope);
-        view.games.get(self.browse_focus.index()).map(|g| g.rom_id)
+        view.games.get(self.browse.focus.index()).map(|g| g.rom_id)
     }
 
     /// Re-seat the Browse cursor after the view was rebuilt, keeping `anchor` under it when the new
@@ -158,8 +158,8 @@ impl App {
         let (len, letters) = (view.len(), view.letters.len());
         let packing = self.packing(&view, &spec);
         match anchor.and_then(|id| view.position_of(id)) {
-            Some(index) => self.browse_focus.focus_index(index, &packing),
-            None => self.browse_focus.reconcile(len, CHIP_COUNT, letters),
+            Some(index) => self.browse.focus.focus_index(index, &packing),
+            None => self.browse.focus.reconcile(len, CHIP_COUNT, letters),
         }
         self.scroll_cursor_into_view()
     }
@@ -172,8 +172,8 @@ impl App {
         let zero = AbsoluteOffset { x: 0.0, y: 0.0 };
         // `scroll_to` never fires `on_scroll`, so the mirror has to be moved by hand or the row
         // window would still be describing the page we just left.
-        self.grid_scroll = 0.0;
-        self.collections_scroll = 0.0;
+        self.browse.grid_scroll = 0.0;
+        self.collections_page.scroll = 0.0;
         Task::batch([
             scroll_to(crate::ui::browse::grid_id(), zero),
             scroll_to(crate::ui::detail::detail_id(), zero),
@@ -208,7 +208,7 @@ impl App {
             title,
             summary,
             this_year: crate::library::this_year(),
-            compact: self.content_height - crate::ui::tab_bar::TAB_BAR_HEIGHT < crate::ui::home::COMPACT_BELOW,
+            compact: self.window.content_height - crate::ui::tab_bar::TAB_BAR_HEIGHT < crate::ui::home::COMPACT_BELOW,
         }
     }
 
@@ -216,7 +216,7 @@ impl App {
     /// has the freshest count, once it has been opened; otherwise what the user's record said at
     /// launch.
     fn earned(&self, game: &Game) -> Option<usize> {
-        match self.achievements.get(&game.rom_id) {
+        match self.detail.achievements.get(&game.rom_id) {
             Some(Ok(list)) if list.linked == Some(true) => Some(list.earned_count()),
             _ => self.awarded.as_ref().map(|awarded| game.ra_id.and_then(|id| awarded.get(&id).copied()).unwrap_or(0)),
         }
@@ -309,14 +309,15 @@ impl App {
     pub(super) fn header_status(&self) -> crate::ui::tab_bar::Status {
         use crate::ui::tab_bar::{Saves, Status};
         let (count, done) = self.downloads.in_progress().fold((0usize, 0.0f32), |(count, done), (_, progress)| (count + 1, done + progress));
-        let saves = match &self.save_sync {
+        let saves = match &self.sync.status {
             SaveSync::Idle => Saves::Quiet,
             SaveSync::Running => Saves::Syncing,
             SaveSync::Done(report) if !report.failed.is_empty() => Saves::Attention,
             SaveSync::Done(_) => Saves::InSync,
             SaveSync::Failed(_) => Saves::Failed,
         };
-        Status { downloads: (count > 0).then(|| (count, done / count as f32)), saves }
+        let downloads = if count > 0 { Some((count, done / count as f32)) } else { None };
+        Status { downloads, saves }
     }
 
     pub(super) fn host(&self) -> &str {
@@ -336,7 +337,7 @@ impl App {
     pub(super) fn scope_games(&self, scope: &Scope) -> Vec<&Game> {
         match scope {
             Scope::System(id) => self.library.games_for(id).iter().collect(),
-            Scope::Collection(key) => self.all_collections.games(key, &self.library),
+            Scope::Collection(key) => self.collections_page.resolved.games(key, &self.library),
         }
     }
 
@@ -357,13 +358,13 @@ impl App {
     pub(super) fn browse_entry(&self, scope: &Scope) -> std::cell::Ref<'_, BrowseEntry> {
         let key = BrowseKey {
             scope: scope.clone(),
-            filter: self.filter,
-            sort: self.sort,
+            filter: self.browse.filter,
+            sort: self.browse.sort,
             library: self.library.generation(),
             installed: self.downloads.installed_fingerprint(),
             favourites: self.favourites.iter().fold(self.favourites.len() as u64, |h, id| h ^ (*id as u64).wrapping_mul(0x9e37_79b9_7f4a_7c15)),
         };
-        if self.browse_cache.borrow().as_ref().is_none_or(|entry| entry.key != key) {
+        if self.browse.cache.borrow().as_ref().is_none_or(|entry| entry.key != key) {
             let games = self.scope_games(scope);
             let installed = self.downloads.installed_ids();
             let counts = crate::ui::browse::ChipCounts {
@@ -387,7 +388,7 @@ impl App {
                         .map_or(crate::library::systems::SystemConfig::DEFAULT_RATIO, |(id, _)| self.library.cover_ratio(id))
                 }
             };
-            let view = crate::pages::view_model::SystemView::of_games(games, self.filter, self.sort, &self.favourites, &installed);
+            let view = crate::pages::view_model::SystemView::of_games(games, self.browse.filter, self.browse.sort, &self.favourites, &installed);
             let entry = BrowseEntry {
                 games: view.games.iter().filter_map(|g| self.library.index_of(g.rom_id)).collect(),
                 letters: view.letters,
@@ -395,9 +396,9 @@ impl App {
                 ratio,
                 key,
             };
-            *self.browse_cache.borrow_mut() = Some(entry);
+            *self.browse.cache.borrow_mut() = Some(entry);
         }
-        std::cell::Ref::map(self.browse_cache.borrow(), |entry| entry.as_ref().expect("just filled"))
+        std::cell::Ref::map(self.browse.cache.borrow(), |entry| entry.as_ref().expect("just filled"))
     }
 
     /// The box-art ratio a scope's grid is laid out in: its system's, or for a collection the one
@@ -414,7 +415,7 @@ impl App {
     pub(super) fn grid_spec_for(&self, ratio: f32) -> crate::pages::grid::GridSpec {
         crate::pages::grid::grid_for(
             ratio,
-            crate::pages::grid::usable_width_for(self.content_width),
+            crate::pages::grid::usable_width_for(self.window.content_width),
             self.settings.ui_scale,
             self.settings.grid_density,
         )
@@ -440,8 +441,8 @@ impl App {
         crate::pages::grid::rows_in_view(
             spec,
             row_count,
-            self.grid_scroll,
-            self.content_height,
+            self.browse.grid_scroll,
+            self.window.content_height,
             GRID_MARGIN_ROWS,
         )
     }
@@ -461,7 +462,7 @@ impl App {
     /// arrives: sized by the art, rows would re-pack under the cursor as the covers loaded.
     pub(super) fn packing(&self, view: &crate::pages::view_model::SystemView<'_>, spec: &crate::pages::grid::GridSpec) -> crate::pages::grid::Packing {
         let widths = view.games.iter().map(|g| spec.tile_h * self.library.cover_ratio(&g.system_id)).collect();
-        crate::pages::grid::Packing::pack(widths, crate::pages::grid::usable_width_for(self.content_width))
+        crate::pages::grid::Packing::pack(widths, crate::pages::grid::usable_width_for(self.window.content_width))
     }
 
     /// A scope's grid geometry and packing, for a caller that needs no more of the view.
@@ -485,9 +486,9 @@ impl App {
             Route::Home => home_view(&self.home_context()),
             Route::Sync { .. } => crate::ui::save_sync::save_sync_view(&self.save_sync_context()),
             Route::Collections => crate::ui::collections::collections_view(&crate::ui::collections::CollectionsContext {
-                kinds: self.all_collections.kinds(),
+                kinds: self.collections_page.resolved.kinds(),
                 cards: self.collection_cards(),
-                focus: &self.collections_focus,
+                focus: &self.collections_page.focus,
                 covers: &self.covers,
                 note: self.collections_note(),
             }),
@@ -497,7 +498,7 @@ impl App {
                 let rows = self.grid_rows(&spec, packing.rows().len());
                 let heading = match scope {
                     Scope::System(_) => "SYSTEMS".to_string(),
-                    Scope::Collection(key) => self.all_collections.get(key).map_or_else(|| "COLLECTIONS".to_string(), |c| c.kind.label().to_uppercase()),
+                    Scope::Collection(key) => self.collections_page.resolved.get(key).map_or_else(|| "COLLECTIONS".to_string(), |c| c.kind.label().to_uppercase()),
                 };
                 let ctx = crate::ui::browse::BrowseContext {
                     packing,
@@ -507,12 +508,12 @@ impl App {
                     view,
                     hero: self.library_hero(scope),
                     rows,
-                    focus: &self.browse_focus,
+                    focus: &self.browse.focus,
                     covers: &self.covers,
                     downloads: &self.downloads,
                     spec,
-                    filter: self.filter,
-                    sort: self.sort,
+                    filter: self.browse.filter,
+                    sort: self.browse.sort,
                     counts: self.chip_counts(scope),
                     fade: &self.fade,
                     now: std::time::Instant::now(),
@@ -537,7 +538,7 @@ impl App {
                 // Opened from a collection's grid, the page says where it is in that collection; from
                 // a system's, where it is in the system.
                 let (system_name, system_total, position) = match from.as_ref() {
-                    Route::Browse { scope: scope @ Scope::Collection(key) } => match self.all_collections.get(key) {
+                    Route::Browse { scope: scope @ Scope::Collection(key) } => match self.collections_page.resolved.get(key) {
                         Some(c) => (c.name.as_str(), c.members.len(), self.scope_view(scope).0.position_of(*rom_id)),
                         None => (system_name, self.library.games_for(system_id).len(), None),
                     },
@@ -552,11 +553,11 @@ impl App {
                     system_total,
                     covers: &self.covers,
                     downloads: &self.downloads,
-                    focus: &self.detail_focus,
+                    focus: &self.detail.focus,
                     host: self.host(),
                     position,
-                    saves: self.game_saves.get(rom_id).and_then(|r| r.as_ref().ok()).map(Arc::as_ref),
-                    achievements: self.achievements.get(rom_id),
+                    saves: self.saves.channels(*rom_id).and_then(|r| r.as_ref().ok()).map(Arc::as_ref),
+                    achievements: self.detail.achievements.get(rom_id),
                     in_steam: self.downloads.with_versions(game.builds()).into_iter().any(|id| self.steam_bindings.get(self.host(), id).is_some()),
                     favourite: game.builds().any(|id| self.favourites.contains(&id)),
                     extras: self.has_extras(*rom_id),
@@ -564,7 +565,7 @@ impl App {
                     main_version: self.has_main_version(*rom_id),
                     similar: self.similar_games(*rom_id),
                     library: &self.library,
-                    achievements_open: self.achievements_open,
+                    achievements_open: self.detail.achievements_open,
                     this_year: crate::library::this_year(),
                 };
                 crate::ui::detail::detail_view(&ctx)
@@ -575,9 +576,9 @@ impl App {
                 };
                 crate::ui::saves::saves_view(&crate::ui::saves::SavesContext {
                     game,
-                    channels: self.game_saves.get(rom_id),
-                    history: self.open_channel(*rom_id).and_then(|id| self.channel_history.get(id)),
-                    focus: &self.saves_focus,
+                    channels: self.saves.channels(*rom_id),
+                    history: self.saves.open_channel(*rom_id).and_then(|id| self.saves.history(id)),
+                    focus: &self.saves.focus,
                     covers: &self.covers,
                     host: self.host(),
                 })
@@ -598,64 +599,34 @@ impl App {
             ),
             Route::Settings => {
                 crate::ui::settings::settings_view(&crate::ui::settings::SettingsContext {
-                    focus: &self.settings_focus,
+                    focus: &self.settings_page.focus,
                     settings: &self.settings,
-                    check: &self.connection_check,
-                    save_folder: self.save_folder.as_ref(),
-                    retroarch_found: self.retroarch_found.as_ref(),
-                    save_sync: &self.save_sync,
-                    sync_before: &self.sync_before,
-                    synced_ago: self.save_synced_at.map(|at| at.elapsed()),
-                    release: &self.release,
-                    appimage: self.appimage.is_some(),
+                    check: &self.settings_page.connection_check,
+                    save_folder: self.settings_page.save_folder.as_ref(),
+                    retroarch_found: self.settings_page.retroarch_found.as_ref(),
+                    save_sync: &self.sync.status,
+                    sync_before: &self.sync.previous,
+                    synced_ago: self.sync.finished_at.map(|at| at.elapsed()),
+                    release: &self.updates.status,
+                    appimage: self.updates.appimage.is_some(),
                     retrodeck: self.retrodeck,
                     retrodeck_setup: self.retrodeck_progress().map(|words| (words, matches!(self.retrodeck_setup, RetroDeckSetup::Installing(_)))),
-                    steam: self.steam_found.then(|| {
+                    steam: self.settings_page.steam_found.then(|| {
                         let here = self.downloads.record_ids();
                         let host = self.host();
                         (here.iter().filter(|id| self.steam_bindings.get(host, **id).is_some()).count(), here.len())
                     }),
-                    hooks: self.hooks.as_ref(),
-                    state_pictures: self.state_pictures.as_ref(),
-                    image_cache: self.image_cache_bytes,
+                    hooks: self.settings_page.hooks.as_ref(),
+                    state_pictures: self.settings_page.state_pictures.as_ref(),
+                    image_cache: self.settings_page.image_cache_bytes,
                     downloads: &self.downloads,
                     games: self.library.total_games,
                     systems: self.library.systems.len(),
                     system_emulators: self.settings.system_commands.keys().map(|system| self.system_label(system)).collect(),
-                    installs: self.installs,
+                    installs: self.remote_installs.status,
                 })
             }
         }
-    }
-
-    /// The window took a new size, in the units iced lays the page out in.
-    pub(super) fn resized(&mut self, width: f32, height: f32) -> Task<Message> {
-        // iced divides a window's size by every scale it applies — the system's and this
-        // app's — so the size is in layout units already: what the page has to lay out in.
-        // Multiplied back by the scale iced applied, it is the window in the system's own
-        // pixels, which the screen is fitted against.
-        let applied = self.applied_scale.get();
-        let before = self.layout_scale();
-        self.window = (width * applied, height * applied);
-        let scale = self.layout_scale();
-        self.content_width = self.window.0 / scale;
-        self.content_height = self.window.1 / scale;
-        // A size reported under one scale and read under another is the one way that can
-        // be wrong: the screen's own resize and the size asked for at launch can cross. So
-        // when the scale moves, the size is asked again — iced applies the new scale before
-        // it answers — and that answer settles it.
-        let confirm = if (scale - before).abs() > before * 1e-3 { self.ask_window_size() } else { Task::none() };
-        // A resize changes the column count, which moves every row: the art window has to
-        // be recomputed against the new geometry rather than kept from the old one. The
-        // density is re-read with it because a window dragged to another monitor reports
-        // the move as a resize and nothing else.
-        Task::batch([
-            iced::window::latest()
-                .and_then(iced::window::scale_factor)
-                .map(Message::PanelDensity),
-            self.fetch_art(),
-            confirm,
-        ])
     }
 }
 

@@ -2,7 +2,43 @@
 
 use super::*;
 
+#[derive(Default)]
+pub(super) struct SettingsPage {
+    pub(super) focus: crate::ui::settings::SettingsFocus,
+    /// What the Settings page's connection test last found. Reset each time the page opens: the row
+    /// carries no time, so a result from before a sign-out, or from an hour ago, would read as now.
+    pub(super) connection_check: Check,
+    /// The art caches' size on disk, for the Settings page. None while it is being measured.
+    pub(super) image_cache_bytes: Option<u64>,
+    /// Where RetroArch keeps saves, for the Settings page. None while it is being looked for.
+    pub(super) save_folder: Option<Result<std::path::PathBuf, String>>,
+    /// The RetroArch config save sync reads, for the Settings page: Some(None) when there is none on
+    /// this device. None while it is being looked for.
+    pub(super) retroarch_found: Option<Option<std::path::PathBuf>>,
+    /// Whether RetroArch keeps a picture with each state, for the Settings page. None while it is
+    /// being looked for.
+    pub(super) state_pictures: Option<Result<StatePictures, String>>,
+    /// Turning state pictures on has been offered this session: once is enough.
+    pub(super) state_pictures_offered: bool,
+    /// The old records have been counted this session: once is enough, even if the note did not go
+    /// up because another choice was already there.
+    pub(super) old_records_counted: bool,
+    /// Where ES-DE's hooks stand, as Settings last read it. None while it is being read.
+    pub(super) hooks: Option<crate::launch::hooks::Status>,
+    /// Whether Steam is installed, as Settings last looked.
+    pub(super) steam_found: bool,
+}
+
 impl App {
+    /// Where ES-DE's hooks stand — it compares this binary with the hooks' copy, so off the UI thread.
+    pub(super) fn read_hooks(&mut self) -> Task<Message> {
+        self.settings_page.hooks = None;
+        Task::perform(
+            async { off_thread(crate::launch::hooks::status).await.unwrap_or_default() },
+            Message::HooksRead,
+        )
+    }
+
     /// Confirm on a settings row.
     pub(super) fn activate_setting(&mut self, setting: SettingRow) -> Task<Message> {
         match setting {
@@ -15,7 +51,7 @@ impl App {
             SettingRow::ImageCache => self.clear_image_cache(),
             // Installed hooks come off; anything else installs, or reinstalls what is stale.
             SettingRow::EsDeHooks => {
-                let remove = self.hooks.as_ref().is_some_and(|s| s.describe().0);
+                let remove = self.settings_page.hooks.as_ref().is_some_and(|s| s.describe().0);
                 Task::perform(
                     async move {
                         match off_thread(move || {
@@ -88,7 +124,7 @@ impl App {
             SettingRow::WatchSaves => {
                 self.settings.watch_saves = option == 1;
                 // Started again from a fresh look, so nothing changed while it was off counts twice.
-                self.watcher = crate::sync::watch::Watcher::default();
+                self.watch.reset();
                 Task::none()
             }
             SettingRow::Budget => {
@@ -100,55 +136,6 @@ impl App {
         };
         self.write_settings();
         task
-    }
-
-    /// Change the UI scale in place, keeping the layout the size it was.
-    ///
-    /// iced's scale factor multiplies the whole layout, so a larger scale on an unchanged window
-    /// leaves fewer layout units to fill — at Huge the 420-unit hero would take two thirds of the
-    /// height. `main` avoids that at launch by opening the window at the panel size times the
-    /// scale; this does the same to the window already open, by the ratio of the two scales, so a
-    /// window the user has sized keeps its proportions rather than snapping back to the default.
-    ///
-    /// Where the window cannot grow — maximised, or a fullscreen Deck — no resize event comes back,
-    /// so the layout size is set here to what that window holds at the new scale. When the resize
-    /// does land, its event puts it back.
-    pub(super) fn set_ui_scale(&mut self, scale: f32) -> Task<Message> {
-        let old = self.settings.ui_scale.max(0.1);
-        if (scale - old).abs() < 0.001 {
-            return Task::none();
-        }
-        let before = self.layout_scale();
-        // The room the page has now, which the window keeps for it at the new scale.
-        let layout = iced::Size::new(self.content_width, self.content_height);
-        self.settings.ui_scale = scale;
-        // Until the window follows, the layout is what the window holds at the new scale.
-        self.content_width *= before / self.layout_scale();
-        self.content_height *= before / self.layout_scale();
-
-        // Art was decoded for the pixels the old scale drew. A larger scale draws it bigger, and it
-        // would stay soft for as long as it was held — the same trade as a move to a denser panel.
-        if scale > old {
-            self.covers.drop_art();
-            self.art_generation += 1;
-        }
-        // Filling the screen, the window stays as it is and the layout scales inside it.
-        if self.fullscreen {
-            return self.fetch_art();
-        }
-        // In layout units, as iced takes a size it is asked to make a window: it applies the new
-        // scale itself, so the layout keeps the room it had — and the window grows with the type.
-        let min_size = iced::Size::new(crate::PANEL.0, crate::PANEL.1) * 0.7;
-        Task::batch([
-            iced::window::latest().and_then(move |id| iced::window::resize(id, layout)),
-            iced::window::latest().and_then(move |id| iced::window::set_min_size(id, Some(min_size))),
-            self.fetch_art(),
-        ])
-    }
-
-    /// Ask iced for the window's size — answered as a [`Message::Resized`].
-    pub(super) fn ask_window_size(&self) -> Task<Message> {
-        iced::window::latest().and_then(iced::window::size).map(|size| Message::Resized(size.width, size.height))
     }
 
     /// Write the settings through, as every change on the Settings page does.
@@ -181,14 +168,14 @@ impl App {
 
     /// Prove the stored token still reads, the same way pairing proved it before storing it.
     pub(super) fn test_connection(&mut self) -> Task<Message> {
-        if matches!(self.connection_check, Check::Testing) {
+        if matches!(self.settings_page.connection_check, Check::Testing) {
             return Task::none();
         }
         let Some(connection) = self.settings.connection.clone() else {
-            self.connection_check = Check::Failed("not paired with a RomM server".into());
+            self.settings_page.connection_check = Check::Failed("not paired with a RomM server".into());
             return Task::none();
         };
-        self.connection_check = Check::Testing;
+        self.settings_page.connection_check = Check::Testing;
         let client = self.client.clone();
         Task::perform(
             async move {
@@ -204,7 +191,7 @@ impl App {
 
     /// Measure the art caches, off the UI thread: it is a walk over every file in them.
     pub(super) fn measure_image_cache(&mut self) -> Task<Message> {
-        self.image_cache_bytes = None;
+        self.settings_page.image_cache_bytes = None;
         Task::perform(
             async { off_thread(covers::disk_usage).await.unwrap_or(0) },
             Message::ImageCacheMeasured,
@@ -214,9 +201,9 @@ impl App {
     /// Find where RetroArch keeps saves, off the UI thread: it reads RetroArch's config and the
     /// cores' info files.
     pub(super) fn locate_saves(&mut self) -> Task<Message> {
-        self.save_folder = None;
-        self.retroarch_found = None;
-        self.state_pictures = None;
+        self.settings_page.save_folder = None;
+        self.settings_page.retroarch_found = None;
+        self.settings_page.state_pictures = None;
         let chosen = self.settings.retroarch_config.clone();
         Task::perform(
             async move {
@@ -249,7 +236,7 @@ impl App {
     /// Settings ▸ Saves ▸ State pictures: turned on when they are off. When an override of
     /// RetroArch's is what turns them off, that file is named rather than edited.
     pub(super) fn press_state_pictures(&mut self) -> Task<Message> {
-        match &self.state_pictures {
+        match &self.settings_page.state_pictures {
             Some(Ok(pictures)) if !pictures.on => self.turn_on_state_pictures(),
             Some(Ok(pictures)) if !pictures.off_in.is_empty() => {
                 self.say(overridden(&pictures.off_in));
@@ -295,17 +282,17 @@ impl App {
             Ok(()) => format!("State pictures are on. {}", overridden(&off_in)),
             Err(why) => format!("State pictures were left off: {why}."),
         });
-        self.state_pictures = Some(now);
+        self.settings_page.state_pictures = Some(now);
         Task::none()
     }
 
     /// A sync sent a RetroArch state up with no picture: turning state pictures on is offered, once a
     /// session, and never again once declined.
     pub(super) fn offer_state_pictures(&mut self) -> Task<Message> {
-        if self.settings.state_pictures_declined || self.state_pictures_offered {
+        if self.settings.state_pictures_declined || self.settings_page.state_pictures_offered {
             return Task::none();
         }
-        self.state_pictures_offered = true;
+        self.settings_page.state_pictures_offered = true;
         self.read_state_pictures()
     }
 
@@ -313,13 +300,13 @@ impl App {
     pub(super) fn state_pictures_found(&mut self, pictures: Result<StatePictures, String>) -> Task<Message> {
         use crate::ui::picker::Row;
         let off = matches!(&pictures, Ok(p) if !p.on);
-        self.state_pictures = Some(pictures);
+        self.settings_page.state_pictures = Some(pictures);
         if !off {
             return Task::none();
         }
         // Another choice is already up: this one waits for the next sync's.
         if self.pick.is_some() {
-            self.state_pictures_offered = false;
+            self.settings_page.state_pictures_offered = false;
             return Task::none();
         }
         self.pick = Some(PendingPick {
@@ -347,10 +334,10 @@ impl App {
     /// count is two listings, so it is only made when there is a note to show: once per device,
     /// never again after it is read.
     pub(super) fn explain_old_records(&mut self) -> Task<Message> {
-        if self.settings.old_records_explained || self.old_records_counted || self.settings.connection.is_none() {
+        if self.settings.old_records_explained || self.settings_page.old_records_counted || self.settings.connection.is_none() {
             return Task::none();
         }
-        self.old_records_counted = true;
+        self.settings_page.old_records_counted = true;
         let (client, conn) = (self.client.clone(), self.settings.connection.clone());
         Task::perform(
             async move {
@@ -371,7 +358,7 @@ impl App {
         let found = match found {
             Ok(found) => found,
             Err(_) => {
-                self.old_records_counted = false;
+                self.settings_page.old_records_counted = false;
                 return Task::none();
             }
         };
@@ -382,7 +369,7 @@ impl App {
         }
         // Another choice is already up: this one waits for the next sync's.
         if self.pick.is_some() {
-            self.old_records_counted = false;
+            self.settings_page.old_records_counted = false;
             return Task::none();
         }
         self.pick = Some(PendingPick {

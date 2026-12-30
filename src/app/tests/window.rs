@@ -14,7 +14,7 @@ fn filling_the_screen_fits_the_design_whatever_scale_the_system_reports() {
     let (mut app, _) = App::new(Some(12));
     let _ = app.set_ui_scale(crate::theme::ui_scale::DEFAULT);
     app.set_fullscreen(true);
-    let units = |app: &App| (app.content_width.round(), app.content_height.round());
+    let units = |app: &App| (app.window.content_width.round(), app.window.content_height.round());
     // How big the page is drawn: the system's scale times this app's.
     let drawn = |app: &App, system: f32| system * app.scale_factor();
 
@@ -41,7 +41,7 @@ fn filling_the_screen_fits_the_design_whatever_scale_the_system_reports() {
     // A larger step is larger type on the same screen, not a window resized under the screen.
     let _ = app.set_ui_scale(1.5);
     let _ = app.update(reported(&app, (3840.0, 2160.0), 1.0));
-    assert_eq!(app.content_height.round(), (800.0 * crate::theme::ui_scale::DEFAULT / 1.5_f32).round());
+    assert_eq!(app.window.content_height.round(), (800.0 * crate::theme::ui_scale::DEFAULT / 1.5_f32).round());
     // A window of its own is sized to the design, and the UI scale alone scales it.
     app.set_fullscreen(false);
     assert!((app.scale_factor() - 1.5).abs() < 1e-4);
@@ -62,7 +62,7 @@ fn a_size_reported_under_an_old_scale_is_asked_again_rather_than_kept() {
     for _ in 0..3 {
         let _ = app.update(reported(&app, (1280.0, 800.0), 2.0));
     }
-    assert_eq!((app.content_width.round(), app.content_height.round()), (1280.0, 800.0));
+    assert_eq!((app.window.content_width.round(), app.window.content_height.round()), (1280.0, 800.0));
     assert!((2.0 * app.scale_factor() - 1.0).abs() < 1e-3);
 }
 
@@ -126,17 +126,17 @@ fn a_ui_scale_change_keeps_the_layout_the_size_it_was_once_the_window_follows() 
     app.settings.ui_scale = 1.15;
     // A window of its own at the design: 1280x800 layout units at 1.15, on a system scale of 1.
     let _ = app.update(reported(&app, (1280.0 * 1.15, 800.0 * 1.15), 1.0));
-    assert!((app.content_width - 1280.0).abs() < 0.01, "{}", app.content_width);
+    assert!((app.window.content_width - 1280.0).abs() < 0.01, "{}", app.window.content_width);
     let _ = app.update(Message::TabSelected(Tab::Settings));
 
     let _ = app.update(Message::SettingsPick(SettingRow::UiScale, 3));
     assert_eq!(app.settings.ui_scale, 1.5);
     // Until the window grows, the layout is what the old window holds at the new scale — and
     // on a window that cannot grow, that is all it will ever hold.
-    assert!((app.content_width - 1280.0 * 1.15 / 1.5).abs() < 0.01);
+    assert!((app.window.content_width - 1280.0 * 1.15 / 1.5).abs() < 0.01);
 
     // The resize lands: iced made the window 1280x800 layout units at the new scale.
     let _ = app.update(reported(&app, (1280.0 * 1.5, 800.0 * 1.5), 1.0));
-    assert!((app.content_width - 1280.0).abs() < 0.01);
-    assert!((app.content_height - 800.0).abs() < 0.01);
+    assert!((app.window.content_width - 1280.0).abs() < 0.01);
+    assert!((app.window.content_height - 800.0).abs() < 0.01);
 }

@@ -100,7 +100,7 @@ impl App {
                     let _ = self.save_settings();
                 }
                 // A device RomM did not know until now: whatever was asked of it is waiting.
-                self.installs = Installs::Unknown;
+                self.remote_installs.status = Installs::Unknown;
                 self.claim_installs()
             }
             Message::Paired(Err(error)) => {
@@ -139,11 +139,11 @@ impl App {
             Message::OpenCollection(key) => self.open_scope(Scope::Collection(key)),
             Message::CollectionsLoaded(result) => {
                 match result {
-                    Ok(sources) => self.collection_sources = Some(Ok(sources)),
+                    Ok(sources) => self.collections_page.sources = Some(Ok(sources)),
                     // A refresh that fails leaves what is on screen, which was right until a moment
                     // ago — the copy kept from the last launch, or the last answer. With nothing to
                     // show, the page says why.
-                    Err(why) if !matches!(self.collection_sources, Some(Ok(_))) => self.collection_sources = Some(Err(why)),
+                    Err(why) if !matches!(self.collections_page.sources, Some(Ok(_))) => self.collections_page.sources = Some(Err(why)),
                     Err(_) => {}
                 }
                 self.rebuild_collections();
@@ -156,13 +156,13 @@ impl App {
                 let offset = offset.max(0.0);
                 // Only a new row of cards is news for the art, as on the game grid.
                 let row = |y: f32| crate::ui::collections::row_at(y);
-                let same_row = row(self.collections_scroll) == row(offset);
-                self.collections_scroll = offset;
+                let same_row = row(self.collections_page.scroll) == row(offset);
+                self.collections_page.scroll = offset;
                 if same_row { Task::none() } else { self.fetch_art() }
             }
             Message::CollectionKindPicked(index) => {
-                self.collections_focus.show(index);
-                self.collections_focus.zone = crate::pages::collections::Zone::Cards;
+                self.collections_page.focus.show(index);
+                self.collections_page.focus.zone = crate::pages::collections::Zone::Cards;
                 Task::batch([self.scroll_page_to_top(), self.fetch_art()])
             }
             Message::OpenDetail(rom_id) => {
@@ -171,8 +171,8 @@ impl App {
                     _ => Route::Home,
                 };
                 // Detail opens on its primary action, which is the one you came here to press.
-                self.detail_focus = Default::default();
-                self.detail_offset = 0.0;
+                self.detail.focus = Default::default();
+                self.detail.offset = 0.0;
                 self.screen = Screen::Browsing(Route::Detail { rom_id, from: Box::new(from) });
                 Task::batch([
                     self.scroll_page_to_top(),
@@ -207,13 +207,13 @@ impl App {
                     Screen::Browsing(route) => route.clone(),
                     _ => return Task::none(),
                 };
-                self.saves_focus = crate::sync::game_saves::SavesFocus::opening();
+                self.saves.focus = crate::pages::saves::SavesFocus::opening();
                 self.screen = Screen::Browsing(Route::Saves { rom_id, from: Box::new(from) });
                 // Asked again on the way in: a launch since the detail page opened may have moved it.
                 self.load_saves(rom_id)
             }
             Message::AchievementsLoaded(rom_id, result) => {
-                self.achievements.insert(rom_id, result);
+                self.detail.achievements.insert(rom_id, result);
                 // The badges are known now, so the page can ask for them.
                 if matches!(&self.screen, Screen::Browsing(Route::Detail { rom_id: open, .. }) if *open == rom_id) {
                     self.fetch_art()
@@ -223,53 +223,34 @@ impl App {
             }
             Message::SavesLoaded(rom_id, result) => {
                 let on_page = matches!(&self.screen, Screen::Browsing(Route::Saves { rom_id: open, .. }) if *open == rom_id);
-                // A game's channels changing makes its histories stale: a snapshot pushed since
-                // would be missing from the page, and one pruned would still be on it.
-                if let Some(Ok(before)) = self.game_saves.get(&rom_id) {
-                    for channel in &before.channels {
-                        self.channel_history.remove(&channel.id);
-                    }
-                }
-                self.game_saves.insert(rom_id, result);
+                self.saves.set_channels(rom_id, result);
                 // The screenshots are known now, so the page can ask for them. On the page, the
                 // open channel's history is read too, since nothing else will ask for it.
                 if !on_page {
                     return Task::none();
                 }
-                let fetch = match self.open_channel(rom_id) {
-                    Some(id) if self.saves_focus.level == crate::sync::game_saves::Level::History => self.load_history(id.to_string(), None),
+                let fetch = match self.saves.open_channel(rom_id) {
+                    Some(id) if self.saves.focus.level == crate::pages::saves::Level::History => self.load_history(id.to_string(), None),
                     _ => Task::none(),
                 };
                 Task::batch([fetch, self.fetch_art()])
             }
             Message::SavesChannel(row) => {
-                self.saves_focus.show(row);
-                self.saves_focus.enter();
+                self.saves.focus.show(row);
+                self.saves.focus.enter();
                 // Asked for only once: walking back into a channel reads the history already held.
-                let fetch = match self.open_channel(self.saves_tile()) {
-                    Some(id) if !self.channel_history.contains_key(id) => self.load_history(id.to_string(), None),
+                let fetch = match self.saves.open_channel(self.saves_tile()) {
+                    Some(id) if self.saves.history(id).is_none() => self.load_history(id.to_string(), None),
                     _ => Task::none(),
                 };
                 Task::batch([fetch, self.scroll_cursor_into_view(), self.fetch_art()])
             }
             Message::SavesRowClicked(row) => {
-                self.saves_focus.focus(row);
+                self.saves.focus.focus(row);
                 Task::none()
             }
             Message::HistoryLoaded(channel_id, result) => {
-                // A page behind the first is added to what is held, not put in its place.
-                match (self.channel_history.get(&channel_id), result) {
-                    (Some(Ok(held)), Ok(page)) if !held.snapshots.is_empty() => {
-                        let mut all = (**held).clone();
-                        let known: std::collections::HashSet<i64> = all.snapshots.iter().map(|s| s.id).collect();
-                        all.snapshots.extend(page.snapshots.iter().filter(|s| !known.contains(&s.id)).cloned());
-                        all.more = page.more;
-                        self.channel_history.insert(channel_id, Ok(Arc::new(all)));
-                    }
-                    (_, result) => {
-                        self.channel_history.insert(channel_id, result);
-                    }
-                }
+                self.saves.add_history(channel_id, result);
                 self.fetch_art()
             }
             Message::PinSnapshot(rom_id) => self.pin_snapshot(rom_id),
@@ -279,16 +260,7 @@ impl App {
                     // about the moment, and re-reading the page would lose the cursor's place.
                     Ok(snapshot) => {
                         let pinned = snapshot.is_pinned;
-                        for history in self.channel_history.values_mut() {
-                            if let Ok(history) = history
-                                && let Some(held) = history.snapshots.iter().position(|s| s.id == id)
-                            {
-                                let mut now = (**history).clone();
-                                now.snapshots[held] = (*snapshot).clone();
-                                *history = Arc::new(now);
-                                break;
-                            }
-                        }
+                        self.saves.replace_snapshot(id, *snapshot);
                         self.say(if pinned {
                             "Pinned. RomM keeps this save however far the playthrough goes past it.".into()
                         } else {
@@ -301,19 +273,13 @@ impl App {
             }
             Message::SteamChanged { add, games, restarted, result } => self.steam_changed(add, games, restarted, result),
             Message::PlaythroughStarted(tile, from, result) => {
-                match &result {
-                    Ok(report) => self.watcher.wrote(&report.written),
-                    Err(_) => self.watcher.rebase(),
-                }
-                self.say(super::browse::started(from, &result));
+                self.watch.after_sync(&result);
+                self.say(super::saves::started(from, &result));
                 // The page reads RomM again: there is a playthrough that was not there before.
                 self.load_saves(tile)
             }
             Message::SaveRestored(tile, result) => {
-                match &result {
-                    Ok(report) => self.watcher.wrote(&report.written),
-                    Err(_) => self.watcher.rebase(),
-                }
+                self.watch.after_sync(&result);
                 self.say(match &result {
                     Ok(_) => "Restored. It's the save on this device now, and RomM's newest, so your other devices take it \
                               too. What was here is in save-backups."
@@ -365,12 +331,12 @@ impl App {
                 // Keep the game under the cursor if the new filter still contains it, so narrowing
                 // to "unplayed" from a game you were looking at does not also lose your place.
                 let anchor = self.focused_rom_id();
-                self.filter = filter;
+                self.browse.filter = filter;
                 self.refocus_browse(anchor)
             }
             Message::SortSelected(sort) => {
                 let anchor = self.focused_rom_id();
-                self.sort = sort;
+                self.browse.sort = sort;
                 self.refocus_browse(anchor)
             }
             Message::JumpToLetter(index) => {
@@ -378,12 +344,12 @@ impl App {
                     return Task::none();
                 };
                 let (spec, packing) = self.layout(scope);
-                self.browse_focus.focus_index(index, &packing);
+                self.browse.focus.focus_index(index, &packing);
                 // A letter is a heading, so its first row goes to the top and the games under it
                 // fill the page. A step of the cursor, by contrast, moves the page only as far as
                 // it has to — see `scroll_cursor_into_view`.
-                let y = crate::ui::browse::row_top(&spec, packing.row_of(self.browse_focus.index()));
-                self.grid_scroll = y;
+                let y = crate::ui::browse::row_top(&spec, packing.row_of(self.browse.focus.index()));
+                self.browse.grid_scroll = y;
                 Task::batch([
                     iced::widget::operation::scroll_to(
                         crate::ui::browse::grid_id(),
@@ -403,11 +369,11 @@ impl App {
             Message::Rescaled => self.ask_window_size(),
             Message::PanelDensity(density) => {
                 let density = density.max(0.1);
-                if (density - self.panel_density).abs() < 0.01 {
+                if (density - self.window.panel_density).abs() < 0.01 {
                     return Task::none();
                 }
-                let denser = density > self.panel_density;
-                self.panel_density = density;
+                let denser = density > self.window.panel_density;
+                self.window.panel_density = density;
                 // Art decoded for a coarser panel is short of rows for this one, and would be drawn
                 // soft for as long as it stayed held. Dropping it costs a re-decode off the disk
                 // cache; keeping it would be a permanently blurry page. The other direction needs
@@ -424,7 +390,7 @@ impl App {
             }
             Message::DetailScrolled(offset) => {
                 self.scrolls = self.scrolls.wrapping_add(1);
-                self.detail_offset = offset.max(0.0);
+                self.detail.offset = offset.max(0.0);
                 Task::none()
             }
             // The mouse in use is the page in use: the bar gives up the cursor.
@@ -451,8 +417,8 @@ impl App {
                 // it takes several events to cross one. Without this the art pipeline would be
                 // re-entered on every scrolled pixel — each one re-deriving the view and spawning a
                 // task — to discover it had nothing new to ask for.
-                let same_row = self.browse_row_at(self.grid_scroll) == self.browse_row_at(offset);
-                self.grid_scroll = offset;
+                let same_row = self.browse_row_at(self.browse.grid_scroll) == self.browse_row_at(offset);
+                self.browse.grid_scroll = offset;
                 if same_row {
                     return Task::none();
                 }
@@ -521,9 +487,9 @@ impl App {
                 // Inside a playthrough, back is out to the game's playthroughs: the Saves page has
                 // two levels, and leaving it from the second would skip the first.
                 if matches!(self.screen, Screen::Browsing(Route::Saves { .. }))
-                    && self.saves_focus.level == crate::sync::game_saves::Level::History
+                    && self.saves.focus.level == crate::pages::saves::Level::History
                 {
-                    self.saves_focus.leave();
+                    self.saves.focus.leave();
                     return self.scroll_cursor_into_view();
                 }
                 // Escape means "get me out of here" before it means "hide that message": from a
@@ -543,38 +509,38 @@ impl App {
             Message::SettingsClicked(index) => {
                 // No scroll: the row is already under the pointer, and moving the page would slide
                 // it out from there.
-                self.settings_focus.focus(index);
+                self.settings_page.focus.focus(index);
                 self.activate()
             }
             Message::SettingsPick(setting, option) => self.pick_setting(setting, option),
             Message::SettingsSection(section) => {
-                self.settings_focus.show(section);
+                self.settings_page.focus.show(section);
                 self.scroll_cursor_into_view()
             }
             Message::SyncNow => self.sync_saves(),
             Message::SyncFilter(filter) => self.show_sync_filter(filter),
             Message::ConnectionTested(result) => {
-                self.connection_check = match result {
+                self.settings_page.connection_check = match result {
                     Ok(user) => Check::Reachable(user),
                     Err(error) => Check::Failed(error),
                 };
                 Task::none()
             }
             Message::ImageCacheMeasured(bytes) => {
-                self.image_cache_bytes = Some(bytes);
+                self.settings_page.image_cache_bytes = Some(bytes);
                 Task::none()
             }
             Message::SaveFolderFound(config, folder, pictures) => {
-                self.retroarch_found = Some(config);
-                self.save_folder = Some(folder);
-                self.state_pictures = Some(pictures);
+                self.settings_page.retroarch_found = Some(config);
+                self.settings_page.save_folder = Some(folder);
+                self.settings_page.state_pictures = Some(pictures);
                 Task::none()
             }
             Message::StatePicturesFound(pictures) => self.state_pictures_found(pictures),
             Message::StatePicturesChanged(turned, now) => self.state_pictures_changed(turned, now),
             Message::OldRecordsCounted(found) => self.old_records_counted(found),
             Message::HooksRead(status) => {
-                self.hooks = Some(status);
+                self.settings_page.hooks = Some(status);
                 Task::none()
             }
             Message::HooksChanged(result, status) => {
@@ -583,7 +549,7 @@ impl App {
                     Ok(steps) => format!("ES-DE hooks: {}.", steps.join("; ")),
                     Err(why) => format!("ES-DE hooks: {why}."),
                 });
-                self.hooks = Some(status);
+                self.settings_page.hooks = Some(status);
                 Task::none()
             }
             Message::Download(rom_id) => self.download_game(rom_id),
@@ -697,12 +663,8 @@ impl App {
             }
             Message::WatchTick => self.watch_tick(),
             Message::WatchScanned(found, seen) => {
-                self.looking = false;
-                if let Some((folders, fingerprint)) = found {
-                    self.watch_folders = Some((folders, std::time::Instant::now(), fingerprint));
-                }
-                let settled = self.watcher.observe(seen, std::time::Instant::now());
-                if !settled.is_empty() && self.playing.is_none() && !self.library.is_empty() {
+                let settled = self.watch.scanned(found, seen);
+                if !settled.is_empty() && self.playback.rom_id.is_none() && !self.library.is_empty() {
                     return self.sync_saves_of(Some(settled));
                 }
                 Task::none()

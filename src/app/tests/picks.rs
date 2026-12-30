@@ -98,7 +98,7 @@ fn romms_picks_are_a_shelf_that_says_which_game_had_each_picked() {
     let _ = app.update(Message::ForYouLoaded(Err("404".into())));
     assert_eq!(app.shelves[at].games.len(), 2);
     let _ = app.update(Message::SignOut);
-    assert!(app.for_you.is_empty(), "the next account's are its own");
+    assert!(app.discovery.for_you.is_empty(), "the next account's are its own");
 }
 
 #[test]
@@ -136,22 +136,22 @@ fn the_games_like_one_are_a_row_on_its_page_and_back_returns_to_the_card() {
 
     let _ = app.update(Message::Nav(Direction::Down));
     let _ = app.update(Message::Nav(Direction::Left));
-    assert_eq!((app.detail_focus.zone, app.detail_focus.similar), (Zone::Similar, 0));
+    assert_eq!((app.detail.focus.zone, app.detail.focus.similar), (Zone::Similar, 0));
     let _ = app.update(Message::Nav(Direction::Right));
     let _ = app.view();
     let _ = app.update(Message::Activate);
     assert_eq!(page_open(&app), Some(second));
-    assert_eq!(app.detail_focus.zone, Zone::Actions, "another game's page opens on its actions");
+    assert_eq!(app.detail.focus.zone, Zone::Actions, "another game's page opens on its actions");
 
     let _ = app.update(Message::Dismiss);
     assert_eq!(page_open(&app), Some(game));
-    assert_eq!((app.detail_focus.zone, app.detail_focus.similar), (Zone::Similar, 1));
+    assert_eq!((app.detail.focus.zone, app.detail.focus.similar), (Zone::Similar, 1));
     for _ in 0..3 {
         let _ = app.update(Message::Nav(Direction::Right));
     }
-    assert_eq!(app.detail_focus.similar, 2, "the row ends");
+    assert_eq!(app.detail.focus.similar, 2, "the row ends");
     let _ = app.update(Message::Nav(Direction::Down));
-    assert_eq!(app.detail_focus.zone, Zone::Achievements);
+    assert_eq!(app.detail.focus.zone, Zone::Achievements);
     let _ = app.update(Message::Dismiss);
     assert!(matches!(app.screen, Screen::Browsing(Route::Home)), "one more back is out");
 
@@ -159,5 +159,5 @@ fn the_games_like_one_are_a_row_on_its_page_and_back_returns_to_the_card() {
     let _ = app.update(Message::OpenDetail(second));
     let _ = app.update(Message::SimilarLoaded(second, Err("404".into())));
     assert_eq!(app.detail_zones(), [Zone::Actions]);
-    assert!(!app.similar.contains_key(&second));
+    assert!(!app.discovery.similar.contains_key(&second));
 }

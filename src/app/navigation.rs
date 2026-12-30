@@ -29,14 +29,14 @@ impl App {
             Route::Collections => {
                 // Pinned to the cursor's row, and mirrored by hand: a scroll by operation fires no
                 // `on_scroll`, and the mirror is what the cover window is cut from.
-                let y = crate::ui::collections::row_offset(self.collections_focus.cards.index());
-                self.collections_scroll = y;
+                let y = crate::ui::collections::row_offset(self.collections_page.focus.cards.index());
+                self.collections_page.scroll = y;
                 scroll_to(crate::ui::collections::page_id(), AbsoluteOffset { x: 0.0, y })
             }
-            Route::Browse { scope } => match self.browse_focus.zone() {
+            Route::Browse { scope } => match self.browse.focus.zone() {
                 crate::pages::focus::BrowseZone::Grid => {
                     let (spec, packing) = self.layout(scope);
-                    let top = crate::ui::browse::row_top(&spec, packing.row_of(self.browse_focus.index()));
+                    let top = crate::ui::browse::row_top(&spec, packing.row_of(self.browse.focus.index()));
                     let bottom = top + spec.tile_h + crate::pages::grid::LABEL_H;
                     // Only as far as it takes to show the whole row, rather than pinning it to the
                     // top: a cursor walking inside what is already on screen leaves the page where
@@ -49,7 +49,7 @@ impl App {
                     reveal::reveal(crate::ui::browse::grid_id(), top, bottom, 0.0)
                         .map(Message::GridScrolled)
                 }
-                crate::pages::focus::BrowseZone::SystemList => reveal_system_row(self.browse_focus.system),
+                crate::pages::focus::BrowseZone::SystemList => reveal_system_row(self.browse.focus.system),
                 // On the chips or the rail the cursor has left the grid, and the grid stays where
                 // it was.
                 crate::pages::focus::BrowseZone::Chips | crate::pages::focus::BrowseZone::Rail => Task::none(),
@@ -57,15 +57,15 @@ impl App {
             Route::Detail { .. } => self.reveal_detail_cursor(),
             Route::Sync { .. } => self.reveal_sync_cursor(),
             Route::Saves { rom_id, .. } => {
-                let row = self.saves_focus.row(self.saves_rows(*rom_id));
+                let row = self.saves.focus.row(self.saves.rows(*rom_id));
                 // Under the heading and the tabs, the list has most of the page.
-                let y = crate::ui::saves::scroll_offset(row, self.content_height * 0.7);
+                let y = crate::ui::saves::scroll_offset(row, self.window.content_height * 0.7);
                 scroll_to(crate::ui::saves::list_id(), AbsoluteOffset { x: 0.0, y })
             }
             Route::Search { .. } => {
                 let results = self.search_results().len();
                 // Beside the keyboard, the list has the page's height but for its count and the hints.
-                let y = crate::ui::search::scroll_offset(self.search_focus.result(results), self.content_height - 100.0);
+                let y = crate::ui::search::scroll_offset(self.search_focus.result(results), self.window.content_height - 100.0);
                 scroll_to(crate::ui::search::results_id(), AbsoluteOffset { x: 0.0, y })
             }
             Route::Downloads => {
@@ -75,13 +75,13 @@ impl App {
                     crate::ui::downloads::downloads_id(),
                     AbsoluteOffset {
                         x: 0.0,
-                        y: crate::ui::downloads::scroll_offset(&rows, index, self.content_height),
+                        y: crate::ui::downloads::scroll_offset(&rows, index, self.window.content_height),
                     },
                 )
             }
             // A section's first row is shown with the section's heading over it; any other, by as
             // little as brings it into view under a heading whose height its words decide.
-            Route::Settings if self.settings_focus.at_top() => {
+            Route::Settings if self.settings_page.focus.at_top() => {
                 scroll_to(crate::ui::settings::settings_id(), AbsoluteOffset { x: 0.0, y: 0.0 })
             }
             Route::Settings => reveal::reveal_part(crate::ui::settings::settings_id(), crate::ui::settings::cursor_id(), 24.0).discard(),
@@ -149,12 +149,12 @@ impl App {
                 if moved { self.scroll_cursor_into_view() } else { Task::none() }
             }
             Route::Collections => {
-                let kinds = self.all_collections.kinds();
+                let kinds = self.collections_page.resolved.kinds();
                 let cards = self.collection_cards().len();
-                let kind = self.collections_focus.kind;
-                if self.collections_focus.step(direction, kinds.len(), cards) {
+                let kind = self.collections_page.focus.kind;
+                if self.collections_page.focus.step(direction, kinds.len(), cards) {
                     // A new kind is a new set of covers.
-                    let art = if self.collections_focus.kind != kind { self.fetch_art() } else { Task::none() };
+                    let art = if self.collections_page.focus.kind != kind { self.fetch_art() } else { Task::none() };
                     Task::batch([self.scroll_cursor_into_view(), art])
                 } else {
                     self.up_stopped = up;
@@ -164,7 +164,7 @@ impl App {
             Route::Browse { scope } => {
                 // Right out of the list is the way back to the grid, and whether that means opening
                 // another system or collection depends on which one the list's cursor is on.
-                if self.browse_focus.zone() == crate::pages::focus::BrowseZone::SystemList
+                if self.browse.focus.zone() == crate::pages::focus::BrowseZone::SystemList
                     && direction == Direction::Right
                 {
                     return self.leave_system_list(&scope);
@@ -174,7 +174,7 @@ impl App {
                 let letters = view.letters.len();
                 let packing = self.packing(&view, &spec);
                 let places = self.places(&scope).len();
-                if self.browse_focus.step(direction, &packing, CHIP_COUNT, letters, places) {
+                if self.browse.focus.step(direction, &packing, CHIP_COUNT, letters, places) {
                     self.scroll_cursor_into_view()
                 } else {
                     self.up_stopped = up;
@@ -193,8 +193,8 @@ impl App {
                 }
             }
             Route::Saves { rom_id, .. } => {
-                let rows = self.saves_rows(rom_id);
-                if self.saves_focus.step(direction, rows) {
+                let rows = self.saves.rows(rom_id);
+                if self.saves.focus.step(direction, rows) {
                     // Walking to the end of a history asks for the page behind it, so a long
                     // playthrough reads on without a button for it.
                     Task::batch([self.scroll_cursor_into_view(), self.more_history(rom_id)])
@@ -218,7 +218,7 @@ impl App {
             Route::Settings => match direction {
                 Direction::Up | Direction::Down => {
                     let delta = if direction == Direction::Up { -1 } else { 1 };
-                    if self.settings_focus.step(delta) {
+                    if self.settings_page.focus.step(delta) {
                         self.scroll_cursor_into_view()
                     } else {
                         self.up_stopped = up;
@@ -228,7 +228,7 @@ impl App {
                 // Left/Right adjust a stepped row in place. They stop at its ends rather than
                 // wrapping: holding Right should settle on Huge, not cycle through Normal again.
                 Direction::Left | Direction::Right => {
-                    let setting = self.settings_focus.row();
+                    let setting = self.settings_page.focus.row();
                     let Some((options, selected)) = setting.stepped(&self.settings) else {
                         return Task::none();
                     };
@@ -266,13 +266,13 @@ impl App {
                 Some(rom_id) => self.update(Message::OpenDetail(rom_id)),
                 None => Task::none(),
             },
-            Route::Collections => match self.collections_focus.zone {
+            Route::Collections => match self.collections_page.focus.zone {
                 crate::pages::collections::Zone::Kinds => {
-                    self.collections_focus.zone = crate::pages::collections::Zone::Cards;
+                    self.collections_page.focus.zone = crate::pages::collections::Zone::Cards;
                     Task::none()
                 }
                 crate::pages::collections::Zone::Cards => {
-                    let open = self.collection_cards().get(self.collections_focus.cards.index()).map(|c| c.open.clone());
+                    let open = self.collection_cards().get(self.collections_page.focus.cards.index()).map(|c| c.open.clone());
                     match open {
                         Some(message) => self.update(message),
                         None => Task::none(),
@@ -281,16 +281,16 @@ impl App {
             },
             Route::Browse { scope } => {
                 use crate::pages::focus::BrowseZone;
-                match self.browse_focus.zone() {
+                match self.browse.focus.zone() {
                     BrowseZone::Grid => {
                         let (view, _) = self.scope_view(&scope);
-                        match view.games.get(self.browse_focus.index()).map(|g| g.rom_id) {
+                        match view.games.get(self.browse.focus.index()).map(|g| g.rom_id) {
                             Some(id) => self.update(Message::OpenDetail(id)),
                             None => Task::none(),
                         }
                     }
                     BrowseZone::Chips => {
-                        let chip = self.browse_focus.chip;
+                        let chip = self.browse.focus.chip;
                         if chip < crate::pages::view_model::Filter::ALL.len() {
                             self.update(Message::FilterSelected(crate::pages::view_model::Filter::ALL[chip]))
                         } else {
@@ -300,7 +300,7 @@ impl App {
                     }
                     BrowseZone::Rail => {
                         let (view, _) = self.scope_view(&scope);
-                        match view.letters.get(self.browse_focus.letter).map(|(_, i)| *i) {
+                        match view.letters.get(self.browse.focus.letter).map(|(_, i)| *i) {
                             Some(index) => self.update(Message::JumpToLetter(index)),
                             None => Task::none(),
                         }
@@ -341,7 +341,7 @@ impl App {
                     self.update(Message::OpenDetail(tile))
                 }
             }
-            Route::Settings => self.activate_setting(self.settings_focus.row()),
+            Route::Settings => self.activate_setting(self.settings_page.focus.row()),
         }
     }
 
@@ -352,7 +352,7 @@ impl App {
     /// the ordinary way into the list, and Right has to undo it.
     pub(super) fn leave_system_list(&mut self, open: &Scope) -> Task<Message> {
         use crate::pages::focus::BrowseZone;
-        let Some(target) = self.places(open).get(self.browse_focus.system).map(|p| p.scope.clone()) else {
+        let Some(target) = self.places(open).get(self.browse.focus.system).map(|p| p.scope.clone()) else {
             return Task::none();
         };
         if target != *open {
@@ -360,7 +360,7 @@ impl App {
         }
         // An empty grid — a filter that left nothing — has no tile to go back to.
         let zone = if self.scope_view(open).0.is_empty() { BrowseZone::Chips } else { BrowseZone::Grid };
-        self.browse_focus.set_zone(zone);
+        self.browse.focus.set_zone(zone);
         Task::none()
     }
 
@@ -392,7 +392,7 @@ impl App {
             match tab {
                 Tab::Home => self.focus.reset_to_top(&self.shelves),
                 Tab::Downloads => self.downloads_focus = Default::default(),
-                Tab::Settings => self.settings_focus = Default::default(),
+                Tab::Settings => self.settings_page.focus = Default::default(),
                 _ => {}
             }
             return Task::batch([self.scroll_page_to_top(), self.scroll_cursor_into_view()]);
@@ -456,12 +456,12 @@ impl App {
                 }
             }
             Tab::Settings => {
-                self.settings_focus = Default::default();
-                self.connection_check = Check::default();
+                self.settings_page.focus = Default::default();
+                self.settings_page.connection_check = Check::default();
                 // The last sync's outcome stays: it is where the header's saves icon stands.
                 self.screen = Screen::Browsing(Route::Settings);
                 self.retrodeck = crate::emulators::RetroDeck::detect().is_some();
-                self.steam_found = crate::steam::Steam::find().is_some();
+                self.settings_page.steam_found = crate::steam::Steam::find().is_some();
                 Task::batch([
                     self.scroll_page_to_top(),
                     self.measure_image_cache(),
@@ -483,7 +483,7 @@ impl App {
         use crate::input::gamepad::Pad;
         // A game has the pad while it runs, and RetroDECK while it is open for its setup.
         // Without this every button pressed there would also walk the grid behind it.
-        if self.playing.is_some() || self.retrodeck_setup == RetroDeckSetup::SettingUp {
+        if self.playback.rom_id.is_some() || self.retrodeck_setup == RetroDeckSetup::SettingUp {
             return Task::none();
         }
         let message = match pad {
@@ -497,7 +497,7 @@ impl App {
             // On Saves in Settings and on the save sync page, Sync now: the X their buttons show.
             Pad::Erase
                 if matches!(self.screen, Screen::Browsing(Route::Settings))
-                    && self.settings_focus.section() == crate::ui::settings::Section::Saves =>
+                    && self.settings_page.focus.section() == crate::ui::settings::Section::Saves =>
             {
                 Message::SyncNow
             }
@@ -556,7 +556,7 @@ impl App {
         // Settings has no system to step; the same keys walk its sections instead, which is
         // what the Kotlin app's shoulder buttons do there.
         if *route == Route::Settings {
-            if self.settings_focus.jump_section(delta) {
+            if self.settings_page.focus.jump_section(delta) {
                 return self.scroll_cursor_into_view();
             }
             return Task::none();
@@ -572,12 +572,12 @@ impl App {
         }
         // Nor has Collections: they walk its kinds, the cursor staying in the band it is in.
         if *route == Route::Collections {
-            let kinds = self.all_collections.kinds().len();
-            let to = self.collections_focus.kind.saturating_add_signed(delta).min(kinds.saturating_sub(1));
-            if to == self.collections_focus.kind || kinds == 0 {
+            let kinds = self.collections_page.resolved.kinds().len();
+            let to = self.collections_page.focus.kind.saturating_add_signed(delta).min(kinds.saturating_sub(1));
+            if to == self.collections_page.focus.kind || kinds == 0 {
                 return Task::none();
             }
-            self.collections_focus.show(to);
+            self.collections_page.focus.show(to);
             return Task::batch([self.scroll_page_to_top(), self.fetch_art()]);
         }
         // A collection's grid steps through its kind's collections; anything else through

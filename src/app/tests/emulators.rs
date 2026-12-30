@@ -59,7 +59,7 @@ fn a_switch_game_with_no_emulator_offers_eden_and_starts_once_it_is_in() {
     )));
 
     // It could not start for want of a Switch emulator: Eden is offered, to start it once it is in.
-    app.playing = Some(game.rom_id);
+    app.playback.rom_id = Some(game.rom_id);
     let _ = app.update(Message::LaunchEvent(crate::launch::Event::Ended(game.rom_id, Err(crate::emulators::NO_SWITCH_EMULATOR.into()))));
     let pick = app.pick.as_ref().expect("the offer");
     assert_eq!(pick.picker.title, "Install Eden?");
@@ -76,16 +76,16 @@ fn a_switch_game_with_no_emulator_offers_eden_and_starts_once_it_is_in() {
     assert_eq!(app.banner.as_deref(), Some("Installing Eden · 2 of 2 · 45%"));
     let _ = app.update(Message::EdenEvent(EdenEvent::Done(Ok(()))));
     assert!(app.eden_install.is_none());
-    assert_eq!(app.playing, Some(game.rom_id), "the game that asked for it");
-    app.playing = None;
-    app.handover = None;
+    assert_eq!(app.playback.rom_id, Some(game.rom_id), "the game that asked for it");
+    app.playback.rom_id = None;
+    app.playback.handover = None;
 
     // With a command of the player's own for Switch, that one still starts them, and says so.
     app.settings.system_commands.insert("switch".into(), vec!["eden".into()]);
     app.eden_install = Some(EdenInstall { play: Some(game.rom_id) });
     let _ = app.update(Message::EdenEvent(EdenEvent::Done(Ok(()))));
     assert!(app.banner.as_deref().is_some_and(|b| b.contains("your own command")), "{:?}", app.banner);
-    assert_eq!(app.playing, None);
+    assert_eq!(app.playback.rom_id, None);
 
     // Failed: why.
     app.eden_install = Some(EdenInstall { play: None });
@@ -175,9 +175,9 @@ fn state_pictures_are_offered_once_and_a_no_is_remembered() {
         report: Some(Box::new(crate::sync::Report { pictureless: 1, ..Default::default() })),
     };
     let game = app.library.all_games()[0].rom_id;
-    app.playing = Some(game);
+    app.playback.rom_id = Some(game);
     let _ = app.update(Message::LaunchEvent(crate::launch::Event::Ended(game, Ok(session))));
-    assert!(app.state_pictures_offered, "a sync without a picture asks where they stand");
+    assert!(app.settings_page.state_pictures_offered, "a sync without a picture asks where they stand");
     let _ = app.update(Message::StatePicturesFound(off()));
     let pick = app.pick.as_ref().expect("the offer");
     assert_eq!(pick.picker.title, "Keep a picture with each save state?");
@@ -186,9 +186,9 @@ fn state_pictures_are_offered_once_and_a_no_is_remembered() {
     // No: remembered, and not asked again — the Settings row still turns them on.
     let _ = app.update(Message::Picked(1));
     assert!(app.settings.state_pictures_declined);
-    app.state_pictures_offered = false;
+    app.settings_page.state_pictures_offered = false;
     let _ = app.offer_state_pictures();
-    assert!(!app.state_pictures_offered, "declined for good");
+    assert!(!app.settings_page.state_pictures_offered, "declined for good");
 
     // Already on: nothing to offer.
     let mut app = paired_fixtures(12);
@@ -201,7 +201,7 @@ fn the_state_pictures_row_turns_them_on_or_names_the_override_that_turns_them_of
     use crate::sync::retroarch::StatePictures;
     let mut app = paired_fixtures(12);
     app.screen = Screen::Browsing(Route::Settings);
-    app.state_pictures = Some(Ok(StatePictures { on: false, off_in: Vec::new() }));
+    app.settings_page.state_pictures = Some(Ok(StatePictures { on: false, off_in: Vec::new() }));
     let _ = app.view();
     assert!(app.update(Message::SettingsClicked(settings_row(SettingRow::StatePictures))).units() > 0, "turning them on is under way");
 

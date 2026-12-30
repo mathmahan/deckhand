@@ -96,19 +96,17 @@ impl App {
         cache::clear();
         self.system_counts.clear();
         self.library_read_at = None;
-        self.installs = Installs::Unknown;
-        self.install_requests.clear();
+        self.remote_installs.status = Installs::Unknown;
+        self.remote_installs.requests.clear();
         self.library = Arc::new(Library::default());
         self.collections.clear();
-        self.collection_sources = None;
+        self.collections_page.sources = None;
         self.rebuild_collections();
         self.shelves.clear();
         self.covers = Covers::default();
         self.backdrop = Default::default();
         self.awarded = None;
-        self.for_you.clear();
-        self.similar.clear();
-        self.last_random = None;
+        self.discovery = Default::default();
         self.say("Signed out locally. The token is still valid in RomM — revoke it there. Downloaded games are left on disk.".into());
         self.screen = Screen::Login(LoginState::new("https://".into()));
         Task::none()

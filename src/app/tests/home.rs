@@ -14,12 +14,12 @@ fn the_library_spotlight_follows_the_grid_cursor_and_makes_way_in_a_short_window
     let _ = app.view();
 
     // Up on the chips, it stays on the game the grid's cursor rests on.
-    while app.browse_focus.zone() != crate::pages::focus::BrowseZone::Chips {
+    while app.browse.focus.zone() != crate::pages::focus::BrowseZone::Chips {
         let _ = app.update(Message::Nav(Direction::Up));
     }
     assert_eq!(app.spotlit_id(), Some(grid[1]));
 
-    app.content_height = crate::ui::tab_bar::TAB_BAR_HEIGHT + crate::ui::browse::HERO_BELOW - 1.0;
+    app.window.content_height = crate::ui::tab_bar::TAB_BAR_HEIGHT + crate::ui::browse::HERO_BELOW - 1.0;
     assert_eq!(app.spotlit_id(), None, "a short window gives the grid the room");
     let _ = app.view();
 }
@@ -127,13 +127,13 @@ fn confirm_on_a_card_opens_its_page_on_any_shelf_whether_or_not_the_game_is_here
     let _ = app.view();
     let _ = app.update(Message::Activate);
     assert!(opened(&app, card), "got {:?}", app.screen_name());
-    assert_eq!(app.playing, None, "nothing was started");
+    assert_eq!(app.playback.rom_id, None, "nothing was started");
     let _ = app.update(Message::Back);
 
     // X is Random, whichever card the cursor is on: its saves are on the game's own page.
     let _ = app.update(Message::Pad(Pad::Erase));
     assert!(matches!(app.screen, Screen::Browsing(Route::Detail { .. })), "got {:?}", app.screen_name());
-    assert!(!matches!(app.save_sync, SaveSync::Running), "and no save was touched");
+    assert!(!matches!(app.sync.status, SaveSync::Running), "and no save was touched");
 }
 
 #[test]
@@ -181,9 +181,9 @@ fn the_header_says_what_is_coming_and_where_the_saves_stand() {
     assert_eq!(count, 2);
     assert!((done - 0.25).abs() < 1e-4, "half of one of two: {done}");
 
-    app.save_sync = SaveSync::Running;
+    app.sync.status = SaveSync::Running;
     assert_eq!(app.header_status().saves, Saves::Syncing);
-    app.save_sync = SaveSync::Failed("no RetroArch".into());
+    app.sync.status = SaveSync::Failed("no RetroArch".into());
     assert_eq!(app.header_status().saves, Saves::Failed);
     let _ = app.view();
 }
@@ -208,7 +208,7 @@ fn a_cover_opened_from_its_grid_is_a_copy_of_its_own_not_the_tiles() {
     // Drawn as tall as the facts beside it: RomM's small copy has the rows for that on a 1x panel,
     // and only its big copy on a 2x one.
     assert_eq!(covers::source_url(&url, *target), url.replace("big.png", "small.png"), "from RomM's small copy at 1x");
-    app.panel_density = 2.0;
+    app.window.panel_density = 2.0;
     let wanted = app.wanted_art();
     let (_, target, _) = wanted.iter().find(|(u, _, _)| *u == url).expect("the cover is asked for");
     assert_eq!(covers::source_url(&url, *target), url, "from RomM's big copy at 2x");

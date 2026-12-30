@@ -34,47 +34,57 @@ pub(super) struct Taken {
     pub started: bool,
 }
 
+#[derive(Default)]
+pub(super) struct RemoteInstalls {
+    /// Whether this device takes installs from RomM's web app — see [`installs`].
+    pub(super) status: Installs,
+    /// The installs RomM asked of this device that it has taken and not yet answered, by request id.
+    pub(super) requests: HashMap<String, Taken>,
+    /// A claim is on its way to RomM.
+    claiming: bool,
+}
+
 impl App {
     /// Ask RomM for the installs waiting for this device, unless one ask is already out or RomM has
     /// said it will not hand any over.
     pub(super) fn claim_installs(&mut self) -> Task<Message> {
-        if self.claiming || self.watch_lock.is_none() || !self.installs.taking() {
+        if self.remote_installs.claiming || !self.watch.holds_lock() || !self.remote_installs.status.taking() {
             return Task::none();
         }
         let Some(connection) = self.settings.connection.clone() else { return Task::none() };
         let Some(device) = connection.device_id.clone() else { return Task::none() };
-        self.claiming = true;
+        self.remote_installs.claiming = true;
         let client = self.client.clone();
         Task::perform(async move { client.claim_installs(&connection, &device).await }, Message::InstallsClaimed)
     }
 
     /// What RomM holds taken by this device: take what is new, and stop what RomM has called off.
     pub(super) fn on_installs_claimed(&mut self, result: Result<Vec<InstallRequest>, ApiError>) -> Task<Message> {
-        self.claiming = false;
+        self.remote_installs.claiming = false;
         let taken = match result {
             Ok(taken) => taken,
             Err(e) => {
-                self.installs = match e.status {
+                self.remote_installs.status = match e.status {
                     403 => Installs::NotTied,
                     404 | 405 => Installs::Unavailable,
                     // Out of reach for now: asked again on the next tick.
-                    _ => self.installs,
+                    _ => self.remote_installs.status,
                 };
                 return Task::none();
             }
         };
         let mut tasks = Vec::new();
-        if self.installs != Installs::Taking {
-            self.installs = Installs::Taking;
+        if self.remote_installs.status != Installs::Taking {
+            self.remote_installs.status = Installs::Taking;
             tasks.push(self.accept_installs());
         }
 
         let live: HashSet<&str> = taken.iter().map(|r| r.id.as_str()).collect();
         let gone: Vec<(String, Taken)> =
-            self.install_requests.iter().filter(|(id, _)| !live.contains(id.as_str())).map(|(id, t)| (id.clone(), *t)).collect();
+            self.remote_installs.requests.iter().filter(|(id, _)| !live.contains(id.as_str())).map(|(id, t)| (id.clone(), *t)).collect();
         for (id, was) in gone {
-            self.install_requests.remove(&id);
-            let still_wanted = self.install_requests.values().any(|t| t.rom_id == was.rom_id);
+            self.remote_installs.requests.remove(&id);
+            let still_wanted = self.remote_installs.requests.values().any(|t| t.rom_id == was.rom_id);
             if was.started && !still_wanted && self.downloads.is_queued(was.rom_id) {
                 let title = self.title_of(was.rom_id);
                 tasks.push(self.remove_download(was.rom_id));
@@ -83,7 +93,7 @@ impl App {
         }
 
         for request in taken {
-            if !self.install_requests.contains_key(&request.id) {
+            if !self.remote_installs.requests.contains_key(&request.id) {
                 tasks.push(self.take_install(request));
             }
         }
@@ -95,7 +105,7 @@ impl App {
         let rom_id = request.rom_id;
         if self.downloads.is_queued(rom_id) {
             // Already on its way, asked for here: answered when it lands, but not this request's to stop.
-            self.install_requests.insert(request.id, Taken { rom_id, started: false });
+            self.remote_installs.requests.insert(request.id, Taken { rom_id, started: false });
             return Task::none();
         }
         if self.downloads.installed(rom_id).is_some_and(|i| i.subset.is_none()) {
@@ -104,7 +114,7 @@ impl App {
         let Some(game) = self.game_of(rom_id).cloned() else {
             // Not in the library as this device last read it — added to RomM since, most likely.
             // Held while RomM is asked what it is, so the next claim does not take it again.
-            self.install_requests.insert(request.id.clone(), Taken { rom_id, started: false });
+            self.remote_installs.requests.insert(request.id.clone(), Taken { rom_id, started: false });
             let Some(connection) = self.settings.connection.clone() else { return Task::none() };
             let client = self.client.clone();
             return Task::perform(
@@ -117,7 +127,7 @@ impl App {
         let Some(choice) = whole else {
             return self.report_install(request.id, Outcome::Failed("RomM has no file for it on its disk".into()));
         };
-        self.install_requests.insert(request.id, Taken { rom_id, started: true });
+        self.remote_installs.requests.insert(request.id, Taken { rom_id, started: true });
         let task = self.enqueue_choice(&game, &choice);
         self.say(format!("RomM sent \"{}\" to this device — downloading it.", game.title));
         task
@@ -126,22 +136,22 @@ impl App {
     /// RomM's word on a rom it asked for that the library does not have: downloaded from that.
     pub(super) fn on_install_detail(&mut self, request: InstallRequest, result: Result<Box<RomDetail>, String>) -> Task<Message> {
         // Called off in RomM while it was being asked about.
-        if !self.install_requests.contains_key(&request.id) {
+        if !self.remote_installs.requests.contains_key(&request.id) {
             return Task::none();
         }
         let detail = match result {
             Ok(detail) => detail,
             Err(why) => {
-                self.install_requests.remove(&request.id);
+                self.remote_installs.requests.remove(&request.id);
                 return self.report_install(request.id, Outcome::Failed(format!("RomM could not say what it is: {why}")));
             }
         };
         let title = detail.name.clone().or_else(|| detail.fs_name.clone()).unwrap_or_else(|| format!("Game #{}", detail.id));
         let Some(system_id) = detail.platform_slug.clone() else {
-            self.install_requests.remove(&request.id);
+            self.remote_installs.requests.remove(&request.id);
             return self.report_install(request.id, Outcome::Failed("RomM did not say which system it is for".into()));
         };
-        self.install_requests.insert(request.id, Taken { rom_id: request.rom_id, started: true });
+        self.remote_installs.requests.insert(request.id, Taken { rom_id: request.rom_id, started: true });
         let task = self.enqueue_item(QueueItem {
             host: String::new(),
             rom_id: request.rom_id,
@@ -162,11 +172,11 @@ impl App {
     /// Tell RomM how every install it asked for of `rom_id` ended — a download finished, failed or
     /// was cancelled here.
     pub(super) fn answer_installs(&mut self, rom_id: i64, outcome: Outcome) -> Task<Message> {
-        let answered: Vec<String> = self.install_requests.iter().filter(|(_, t)| t.rom_id == rom_id).map(|(id, _)| id.clone()).collect();
+        let answered: Vec<String> = self.remote_installs.requests.iter().filter(|(_, t)| t.rom_id == rom_id).map(|(id, _)| id.clone()).collect();
         let tasks: Vec<_> = answered
             .into_iter()
             .map(|id| {
-                self.install_requests.remove(&id);
+                self.remote_installs.requests.remove(&id);
                 self.report_install(id, outcome.clone())
             })
             .collect();

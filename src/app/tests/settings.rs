@@ -21,13 +21,13 @@ fn the_settings_page_builds_whatever_it_has_to_report() {
         token_name: Some("Steam Deck".into()),
         device_id: None,
     });
-    app.image_cache_bytes = Some(412 * 1024 * 1024);
+    app.settings_page.image_cache_bytes = Some(412 * 1024 * 1024);
     for check in [
         Check::Testing,
         Check::Reachable("mattias".into()),
         Check::Failed("Could not reach the server.".into()),
     ] {
-        app.connection_check = check;
+        app.settings_page.connection_check = check;
         let _ = app.view();
     }
 
@@ -36,8 +36,8 @@ fn the_settings_page_builds_whatever_it_has_to_report() {
         (Some("/home/deck/retrodeck/retroarch.cfg".into()), Ok("/home/deck/retrodeck/saves".into())),
         (None, Err("No RetroArch install found.".into())),
     ] {
-        app.retroarch_found = Some(config);
-        app.save_folder = Some(folder);
+        app.settings_page.retroarch_found = Some(config);
+        app.settings_page.save_folder = Some(folder);
         let _ = app.view();
     }
     let report = crate::sync::Report {
@@ -51,7 +51,7 @@ fn the_settings_page_builds_whatever_it_has_to_report() {
         SaveSync::Done(Default::default()),
         SaveSync::Failed("Could not read the saves on RomM.".into()),
     ] {
-        app.save_sync = state;
+        app.sync.status = state;
         let _ = app.view();
     }
 }
@@ -62,22 +62,22 @@ fn settings_shows_a_section_at_a_time_walked_with_the_triggers() {
     let (mut app, _) = App::new(Some(60));
     app.banner = None;
     let _ = app.update(Message::TabSelected(Tab::Settings));
-    assert_eq!(app.settings_focus.section(), Section::Server);
+    assert_eq!(app.settings_page.focus.section(), Section::Server);
     let _ = app.view();
 
     // Down stops at the section's last row: the next section is the triggers'.
     for _ in 0..10 {
         let _ = app.update(Message::Nav(Direction::Down));
     }
-    assert_eq!(app.settings_focus.row(), Row::SignOut);
+    assert_eq!(app.settings_page.focus.row(), Row::SignOut);
     let _ = app.update(Message::CycleSystem(1));
-    assert_eq!((app.settings_focus.section(), app.settings_focus.row()), (Section::Playing, Row::Launcher), "R2: the next section, at its top");
+    assert_eq!((app.settings_page.focus.section(), app.settings_page.focus.row()), (Section::Playing, Row::Launcher), "R2: the next section, at its top");
     let _ = app.update(Message::CycleSystem(-1));
-    assert_eq!(app.settings_focus.row(), Row::ServerAddress);
+    assert_eq!(app.settings_page.focus.row(), Row::ServerAddress);
 
     // A click on the strip shows a section too; Up off its first row is Up into the bar.
     let _ = app.update(Message::SettingsSection(Section::Storage));
-    assert_eq!(app.settings_focus.row(), Row::RomsFolder);
+    assert_eq!(app.settings_page.focus.row(), Row::RomsFolder);
     let _ = app.view();
     let _ = app.update(Message::Nav(Direction::Up));
     assert_eq!(app.chrome, Some(Chrome::Tabs));
@@ -263,7 +263,7 @@ fn arrows_walk_the_settings_rows_and_step_the_one_under_the_cursor() {
     let (mut app, _) = App::new(Some(60));
     app.settings.grid_density = 0;
     let _ = app.update(Message::TabSelected(Tab::Settings));
-    assert_eq!(app.settings_focus.row(), SettingRow::ServerAddress, "opens on the first row");
+    assert_eq!(app.settings_page.focus.row(), SettingRow::ServerAddress, "opens on the first row");
 
     // `]` jumps a section at a time — past Server, Playing and Saves — to Display; Down lands on
     // grid density.
@@ -271,7 +271,7 @@ fn arrows_walk_the_settings_rows_and_step_the_one_under_the_cursor() {
         let _ = app.update(Message::CycleSystem(1));
     }
     let _ = app.update(Message::Nav(Direction::Down));
-    assert_eq!(app.settings_focus.row(), SettingRow::GridDensity);
+    assert_eq!(app.settings_page.focus.row(), SettingRow::GridDensity);
 
     let _ = app.update(Message::Nav(Direction::Right));
     assert_eq!(app.settings.grid_density, 1, "Right steps to More");
@@ -285,7 +285,7 @@ fn arrows_walk_the_settings_rows_and_step_the_one_under_the_cursor() {
 
     // Left/Right on a row with nothing to step is a no-op, not a cursor move.
     let _ = app.update(Message::CycleSystem(1));
-    assert_eq!(app.settings_focus.row(), SettingRow::RomsFolder, "the first row of Storage");
+    assert_eq!(app.settings_page.focus.row(), SettingRow::RomsFolder, "the first row of Storage");
     let _ = app.update(Message::Nav(Direction::Left));
-    assert_eq!(app.settings_focus.row(), SettingRow::RomsFolder);
+    assert_eq!(app.settings_page.focus.row(), SettingRow::RomsFolder);
 }
